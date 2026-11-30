@@ -1542,6 +1542,11 @@ kg 'key off argv: -R named endpoint' offargv 'POST /v1/rerank' $_k other.invalid
     argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
 kg 'key off argv: -R named /v1 endpoint' offargv 'POST /v1/embeddings' $_k other.invalid \
     argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid/v1 "${_kgR[@]}"
+# A named https:// endpoint gets the key too. The wrapper sends it to the stub as http.
+kg 'key gate: -F named https endpoint gets the key that is set, off argv' offargv 'POST /api/generate' $_k other.invalid \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=https://other.invalid "${_kgF[@]}"
+kg 'key gate: -R named https endpoint gets the key that is set, off argv' offargv 'POST /v1/rerank' $_k other.invalid \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=https://other.invalid "${_kgR[@]}"
 # ---- -F and -R use one HTTP endpoint each. The socket, API and Tiiny settings are gone:
 # a set one refuses (64), names its replacement, and nothing is sent.
 _one=("${_kg_env[@]}" env -u DUCKEYE_LLM_SOCKET -u DUCKEYE_RERANK_SOCKET)
@@ -1552,7 +1557,10 @@ onereqs() { : >"$TMP/kg.log"; : >"$TMP/kg.argv"
 for _c in "-F|DUCKEYE_LLM_SOCKET|/nonexistent.sock|DUCKEYE_LLM_ENDPOINT" \
           "-F|DUCKEYE_LLM_API|openai|DUCKEYE_LLM_ENDPOINT" \
           "-F|DUCKEYE_TIINY_HOST|$_th|DUCKEYE_LLM_ENDPOINT" \
+          "-F|DUCKEYE_RERANK_SOCKET|/nonexistent.sock|DUCKEYE_RERANK_ENDPOINT" \
           "-R|DUCKEYE_RERANK_SOCKET|/nonexistent.sock|DUCKEYE_RERANK_ENDPOINT" \
+          "-R|DUCKEYE_LLM_SOCKET|/nonexistent.sock|DUCKEYE_LLM_ENDPOINT" \
+          "-R|DUCKEYE_LLM_API|openai|DUCKEYE_LLM_ENDPOINT" \
           "-R|DUCKEYE_TIINY_HOST|$_th|DUCKEYE_RERANK_ENDPOINT"; do
   IFS='|' read -r _f _old _val _new <<<"$_c"
   _cmd=($DUCKEYE "$_f" "alpha details" "$TMP/doc.md")
@@ -1561,6 +1569,14 @@ for _c in "-F|DUCKEYE_LLM_SOCKET|/nonexistent.sock|DUCKEYE_LLM_ENDPOINT" \
   kg "gone setting: $_f with $_old sends nothing" no_leak 'auth=' \
       onereqs "$_old=$_val" "${_cmd[@]}"
 done
+# nocurl NAME ENV... CMD... -- CMD exits 64 and curl is never called: the check runs
+# before -F sends its request, not when -R starts.
+nocurl() { local n=$1 rc=0; shift; : >"$TMP/kg.argv"
+  "${_one[@]}" KG_ARGV="$TMP/kg.argv" "$@" >/dev/null 2>&1 || rc=$?
+  if (( rc == 64 )) && [[ ! -s $TMP/kg.argv ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (rc %s, curl argv %q)\n' "$n" "$rc" "$(head -c 200 "$TMP/kg.argv")"; fi; }
+kg 'gone setting: -F -R with DUCKEYE_RERANK_SOCKET exits 64 before curl runs' nocurl \
+    DUCKEYE_RERANK_SOCKET=/nonexistent.sock $DUCKEYE -F "level two headings" -R "alpha details" "$TMP/doc.md"
 # only NAME LOG CMD... -- the log is EXACTLY these lines: no probe, no second request.
 only() { local n=$1 want=$2; shift 2; _run "$@"
   if [[ $_out == "$want" ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"

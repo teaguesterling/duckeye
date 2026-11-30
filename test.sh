@@ -1531,14 +1531,16 @@ socked 'key gate: -R socket gets the key that is set' keyed 'POST /v1/rerank' 'a
 # The HTTP cases put a curl wrapper first on PATH. It connects EVERY request to a TCP
 # stub, so no case touches a real port or host, the default ports included. It also
 # sends https:// as plain http, so the stub can record that request's headers.
-# KG_NOLOCAL=1 makes the local default ports look closed.
+# KG_NOLOCAL=1 makes the local default ports look closed. KG_ARGV names a file that
+# gets the argv of every call, as `ps` would show it.
 mkdir -p "$TMP/kgbin"
 cat >"$TMP/kgbin/curl" <<'SHEOF'
 #!/usr/bin/env bash
+[[ -z ${KG_ARGV:-} ]] || printf '%s\n' "$*" >>"$KG_ARGV"
 a=()
 for x; do
   if [[ -n ${KG_NOLOCAL:-} && ( $x == http://localhost:11434/api/tags || $x == http://localhost:8001/health ) ]]; then
-    [[ $* == *Authorization:* ]] && printf 'closed-port %s auth=Bearer\n' "$x" >>"$KG_LOG"
+    [[ $* == *Authorization:* || $* == *'-H @'* ]] && printf 'closed-port %s auth=Bearer\n' "$x" >>"$KG_LOG"
     exit 7
   fi
   a+=("${x/#https:\/\//http://}")
@@ -1687,6 +1689,43 @@ for _s in http https; do
       defreqs DUCKEYE_LLM_KEY=dummy DUCKEYE_RERANK_ENDPOINT="$_s://other.invalid" "${_kgR[@]}"
 done
 defstop
+# The key stays off curl's argv, which `ps` shows to every local user, and its header
+# still arrives: both stubs record the Authorization header they receive.
+# argvreqs ENV... CMD... -- run CMD, log each curl argv, print what both stubs saw.
+argvreqs() { : >"$TMP/kg.log"; : >"$TMP/llmsock.log"; : >"$TMP/kg.argv"
+  "${_kg_env[@]}" KG_ARGV="$TMP/kg.argv" "$@" >/dev/null 2>&1; cat "$TMP/kg.log" "$TMP/llmsock.log"; }
+# offargv NAME REQ KEY HOST CMD... -- every request carries KEY to HOST, one of them is
+# REQ, and no curl argv holds KEY. An empty argv log fails: it proves nothing.
+offargv() { local n=$1 req=$2 key=$3 tail="auth=Bearer $3 host=$4" l bad=; shift 4; _run "$@"
+  while IFS= read -r l; do [[ $l == *" $tail" ]] || bad='a request lacks the header'; done <<<"$_out"
+  [[ $_out == *"$req $tail"* ]] || bad='the header did not arrive'
+  if [[ ! -s $TMP/kg.argv ]]; then bad='no curl argv was logged'
+  elif [[ $(<"$TMP/kg.argv") == *"$key"* ]]; then bad="${bad:+$bad; }the key is on a curl argv"; fi
+  if [[ -z $bad ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (%s, log %q)\n' "$n" "$bad" "${_out:0:300}"; fi; }
+_k=test-key-not-real
+kg 'key off argv: -F named endpoint' offargv 'POST /api/generate' $_k other.invalid \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+kg 'key off argv: -F named /v1 endpoint' offargv 'POST /v1/chat/completions' $_k other.invalid \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid/v1 "${_kgF[@]}"
+kg 'key off argv: -R named endpoint' offargv 'POST /v1/rerank' $_k other.invalid \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+kg 'key off argv: -R named /v1 endpoint' offargv 'POST /v1/embeddings' $_k other.invalid \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid/v1 "${_kgR[@]}"
+socked 'key off argv: -F named ollama socket' offargv 'POST /api/generate' $_k localhost \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_SOCKET="$_sockdir/llm.sock" "${_kgF[@]}"
+socked 'key off argv: -F named openai socket' offargv 'POST /v1/chat/completions' $_k localhost \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_API=openai DUCKEYE_LLM_SOCKET="$_sockdir/llm.sock" "${_kgF[@]}"
+socked 'key off argv: -R named socket' offargv 'POST /v1/rerank' $_k localhost \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_SOCKET="$_sockdir/llm.sock" "${_kgR[@]}"
+# The device probe and the request after it, with a set key and with the discovered one.
+for _key in $_k fake-tiiny-key; do
+  _set=(); [[ $_key == "$_k" ]] && _set=(DUCKEYE_LLM_KEY=$_k)
+  kg "key off argv: -F probed Tiiny device, $_key" offargv 'GET /v1/models' $_key $_th \
+      argvreqs "${_set[@]}" KG_NOLOCAL=1 DUCKEYE_TIINY_HOST=$_th "${_kgF[@]}"
+  kg "key off argv: -R probed Tiiny device, $_key" offargv 'GET /v1/models' $_key $_th \
+      argvreqs "${_set[@]}" KG_NOLOCAL=1 DUCKEYE_TIINY_HOST=$_th "${_kgR[@]}"
+done
 kill "$_kgd" 2>/dev/null; wait "$_kgd" 2>/dev/null
 kill "$_llmd" 2>/dev/null; wait "$_llmd" 2>/dev/null
 has 'outline --json'            '"title":"Alpha"' $DUCKEYE -T --json "$TMP/doc.md"

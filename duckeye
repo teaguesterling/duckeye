@@ -471,6 +471,8 @@ Env:
                      model name for -R
   DUCKEYE_LLM_KEY    Bearer token for -F and -R (or DUCKEYE_API_KEY). Sent only to
                      an endpoint you set, never to a default.
+  The old socket, DUCKEYE_LLM_API and DUCKEYE_TIINY_HOST settings are gone. With
+  any of them set, -F and -R exit 64 and name the replacement.
   DUCKEYE_OFFICIAL   --init installs these from the core repo
   DUCKEYE_COMMUNITY  --init installs these from the community repo
                      (default: duck_block_utils markdown webbed zim pdf yaml
@@ -718,9 +720,6 @@ curl_key() { local k=$1; shift
   else curl "$@"; fi; }
 
 compile_astcss() {
-  gone_setting DUCKEYE_LLM_SOCKET DUCKEYE_LLM_ENDPOINT
-  gone_setting DUCKEYE_LLM_API DUCKEYE_LLM_ENDPOINT
-  gone_setting DUCKEYE_TIINY_HOST DUCKEYE_LLM_ENDPOINT
   local query=$1 dialect=${2:-auto}
   local endpoint=${DUCKEYE_LLM_ENDPOINT:-}
   local model=${DUCKEYE_LLM_MODEL:-}
@@ -764,8 +763,6 @@ compile_astcss() {
 }
 
 rerank_candidates() {
-  gone_setting DUCKEYE_RERANK_SOCKET DUCKEYE_RERANK_ENDPOINT
-  gone_setting DUCKEYE_TIINY_HOST DUCKEYE_RERANK_ENDPOINT
   local query=$1 threshold=$2 topk=$3 cand_file=$4
   local endpoint=${DUCKEYE_RERANK_ENDPOINT:-}
   local model=${DUCKEYE_RERANK_MODEL:-}
@@ -1111,6 +1108,15 @@ while (( $# )); do
   shift
 done
 set -- "${positional[@]}"
+
+# A run with -F or -R refuses every gone setting here, before any request is sent. The
+# Tiiny host served both options: its replacement is the one for -F, else the one for -R.
+if [[ -n $find_query$rank_criterion ]]; then
+  gone_setting DUCKEYE_LLM_SOCKET DUCKEYE_LLM_ENDPOINT
+  gone_setting DUCKEYE_RERANK_SOCKET DUCKEYE_RERANK_ENDPOINT
+  gone_setting DUCKEYE_LLM_API DUCKEYE_LLM_ENDPOINT
+  gone_setting DUCKEYE_TIINY_HOST "DUCKEYE_$([[ -n $find_query ]] && echo LLM || echo RERANK)_ENDPOINT"
+fi
 
 # -E is shorthand for a selection plus -x. KIND#ID and a bare KIND are already CSS
 # selectors, so they become -Q. KIND:N is sitting_duck's :nth-of-type(N), which it does

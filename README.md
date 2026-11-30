@@ -537,7 +537,7 @@ no `list_item` for `-Q li` to find. That is a property of the file, not the quer
 2. **Local cross-encoder semantic re-ranking (`-R, --rank`)** via `Qwen3-Reranker-0.6B`, scoring matching candidates and filtering noise with score thresholds (`--threshold`) and top-k limits (`--top-k`).
 3. **Machine-readable structured JSON serialization (`--json`)** for AI agent workflows and MCP servers.
 
-Inference is decoupled: `-F` and `-R` each use one HTTP endpoint, an OpenAI- or Ollama-compatible server for `-F` and a rerank or embeddings server for `-R` (`$DUCKEYE_LLM_ENDPOINT` / `$DUCKEYE_RERANK_ENDPOINT`, default `http://localhost:11434` and `http://localhost:8001`). Standard queries contact neither.
+Inference is decoupled: `-F` and `-R` each use one HTTP endpoint, an OpenAI- or Ollama-compatible server for `-F` and a rerank or embeddings server for `-R` (`$DUCKEYE_LLM_ENDPOINT` / `$DUCKEYE_RERANK_ENDPOINT`, default `http://localhost:11434` and `http://localhost:8001`). Standard queries contact neither. The old socket, `DUCKEYE_LLM_API` and `DUCKEYE_TIINY_HOST` settings are gone. With any of them set, `-F` and `-R` exit 64 and name the replacement.
 
 ### 1. Code Intelligence (Tree-sitter ASTs via `sitting_duck`)
 

@@ -71,6 +71,8 @@ usage: duckeye [OPTION]... [FILE]
 | `COLUMNS` | `auto` (from `tput cols`) | Overrides terminal column width for table rendering and profiling |
 | `NO_COLOR` | `""` | Standard convention: when set, disables ANSI color output |
 
+The old socket, `DUCKEYE_LLM_API` and `DUCKEYE_TIINY_HOST` settings are gone. With any of them set, `-F` and `-R` exit 64 and name the replacement.
+
 ---
 
 ## Exit Codes

@@ -360,6 +360,8 @@ is the answer.
 `-F` and `-R` are independent: configuring one does not configure the other, and a selector
 query (`-Q`) needs neither.
 
+The old socket, `DUCKEYE_LLM_API` and `DUCKEYE_TIINY_HOST` settings are gone. With any of them set, `-F` and `-R` exit 64 and name the replacement.
+
 ### Test hooks
 
 | Variable | Purpose |

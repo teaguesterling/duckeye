@@ -460,8 +460,19 @@ Env:
   DUCKEYE_BASE       extensions always loaded  (default: duck_block_utils)
   DUCKEYE_EXTS       extra extensions to LOAD  (space-separated)
   DUCKEYE_PAGER      pager used by -p          (default: less -R)
-  DUCKEYE_LLM_API    request shape -F sends to a socket: ollama or openai
-                     (default: ollama)
+  DUCKEYE_LLM_ENDPOINT
+                     HTTP server for -F (default: http://localhost:11434). A URL
+                     with /v1 is OpenAI-shaped; anything else is Ollama-shaped.
+  DUCKEYE_LLM_MODEL  model name for -F
+  DUCKEYE_RERANK_ENDPOINT
+                     HTTP server for -R (default: http://localhost:8001). A URL
+                     with /v1 gets /embeddings; anything else gets /v1/rerank.
+  DUCKEYE_RERANK_MODEL
+                     model name for -R
+  DUCKEYE_LLM_KEY    Bearer token for -F and -R (or DUCKEYE_API_KEY). Sent only to
+                     an endpoint you set, never to a default.
+  The old socket, DUCKEYE_LLM_API and DUCKEYE_TIINY_HOST settings are gone. With
+  any of them set, -F and -R exit 64 and name the replacement.
   DUCKEYE_OFFICIAL   --init installs these from the core repo
   DUCKEYE_COMMUNITY  --init installs these from the community repo
                      (default: duck_block_utils markdown webbed zim pdf yaml
@@ -697,29 +708,10 @@ in_file= out_file= data_fmt= columns= as_data= extract= explicit_doc= positional
 find_query= rank_criterion= rank_threshold= top_k= dialect= json_out= number_lines= reader= sheet= sheet_sql= html_args=
 
 # ---------------------------------------------------------------- intelligence layer
-# url_host URL -> its host[:port], no scheme and no path. DUCKEYE_TIINY_HOST is compared
-# with this EXACTLY: a substring test made host a.b.c.1 match endpoint a.b.c.12.
-url_host() { local h=${1#*://}; printf '%s' "${h%%/*}"; }
-# tiiny_host -> DUCKEYE_TIINY_HOST as host[:port]. The device is probed over plain
-# http:// with the Bearer key, so the value is an ALLOWLIST: <host>[:<port>], after one
-# optional lowercase http:// and one optional trailing /. Anything else refuses (64):
-# a denylist of "://" let https:/<host> through, cut to the host "https", and sent the
-# key there in clear text. Userinfo (@), a path, a second scheme and spaces refuse too.
-tiiny_host() { local v=${DUCKEYE_TIINY_HOST:-} h
-  [[ -z $v ]] && return 0
-  h=${v#http://}; h=${h%/}
-  if [[ ! $h =~ ^[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]]; then
-    die "DUCKEYE_TIINY_HOST='$v': give <host>[:<port>] or http://<host>[:<port>]; the device is probed over plain http://" 64
-  fi
-  if [[ $h =~ ^[Hh][Tt][Tt][Pp][Ss]?$ ]]; then
-    die "DUCKEYE_TIINY_HOST='$v': '$h' is a URL scheme, not a host; give <host>[:<port>]" 64
-  fi
-  printf '%s' "$h"; }
-# tiiny_url URL HOST -> true only for a plain http:// URL whose whole authority is HOST
-# (from tiiny_host). The discovered Tiiny key goes nowhere else: userinfo, another
-# scheme, no scheme or another host is false.
-tiiny_url() { local re='^http://([^@/?#]+)(/|$)'
-  [[ -n $2 && $1 =~ $re && ${BASH_REMATCH[1]} == "$2" ]]; }
+# gone_setting OLD NEW -- a setting that no longer exists refuses (64) and names its
+# replacement. It is never silently ignored.
+gone_setting() {
+  [[ -z ${!1:-} ]] || die "$1 is gone: set $2 to the URL of an HTTP server (see --help)" 64; }
 # curl_key KEY ARGS... -- curl ARGS, with a non-empty KEY as the Bearer header. curl
 # reads that header from a pipe (-H @file, curl 7.55+), because `ps` shows an argv to
 # every local user. printf is a builtin, so the key is on no argv there either.
@@ -729,29 +721,17 @@ curl_key() { local k=$1; shift
 
 compile_astcss() {
   local query=$1 dialect=${2:-auto}
-  local socket=${DUCKEYE_LLM_SOCKET:-}
   local endpoint=${DUCKEYE_LLM_ENDPOINT:-}
-  # The default socket path counts only when you name neither a socket nor an endpoint.
-  [[ -z $socket && -z $endpoint ]] && socket=/tmp/woollama.sock
   local model=${DUCKEYE_LLM_MODEL:-}
   local key=${DUCKEYE_LLM_KEY:-${DUCKEYE_API_KEY:-}}
-  # The request shape for a socket. It is named, never probed.
-  local api=${DUCKEYE_LLM_API:-ollama}
-  [[ $api == ollama || $api == openai ]] || die "DUCKEYE_LLM_API='$api': give ollama or openai" 64
-  # A socket gets only a key you set, and only when you name the socket: never the
-  # auto-discovered Tiiny key, so this is built before the discovery below.
-  local sock_key=''
-  [[ -n ${DUCKEYE_LLM_SOCKET:-} ]] && sock_key=$key
-  # A Tiiny device is probed only at the address you give: a LAN address in a public
-  # script would publish one network, and be wrong on every other.
-  local tiiny; tiiny=$(tiiny_host) || exit $?
-  # Initialised, not just declared: `set -u` is on, and on the paths where no transport is
-  # reached (no socket, no endpoint, no ollama) or one answers with an empty body, the
-  # assignments below never run. A bare `local payload resp compiled` leaves them UNSET,
-  # so `[[ -n "$resp" ]]` and `[[ -z "$compiled" ]]` died with `unbound variable` --
-  # which meant the die() at the end of this function, whose whole job is to tell the user
-  # to set DUCKEYE_LLM_SOCKET or DUCKEYE_LLM_ENDPOINT, was unreachable on exactly the
-  # machines that needed it.
+  # A key goes only to an endpoint you name: the default local port gets none.
+  [[ -n $endpoint ]] || { endpoint=http://localhost:11434; key=; }
+  # Initialised, not just declared: `set -u` is on, and when the endpoint does not answer
+  # or answers with an empty body, an assignment below can be skipped. A bare
+  # `local payload resp compiled` leaves them UNSET, so `[[ -n "$resp" ]]` and
+  # `[[ -z "$compiled" ]]` died with `unbound variable` -- which meant the die() at the
+  # end of this function, whose whole job is to tell the user to set
+  # DUCKEYE_LLM_ENDPOINT, was unreachable on exactly the machines that needed it.
   local payload='' resp='' compiled=''
 
   if [[ -n ${DUCKEYE_MOCK_ASTCSS:-} ]]; then
@@ -759,80 +739,37 @@ compile_astcss() {
     return 0
   fi
 
-  # Auto-discover Tiiny API key if present and no key is explicitly set
-  local found=''
-  if [[ -z $key && -d "$HOME/.local/share/tiiny-pcsvr/auth_data" ]]; then
-    local key_file
-    key_file=$(ls -t "$HOME/.local/share/tiiny-pcsvr/auth_data/"*.json 2>/dev/null | head -n 1)
-    if [[ -n $key_file && -f $key_file ]]; then
-      found=$(sed -n 's/.*"auth_key":[[:space:]]*"\([^"]*\)".*/\1/p' "$key_file" 2>/dev/null || true)
-    fi
-  fi
-
-  # Auto-detect Tiiny device if no endpoint or socket is active
-  if [[ ! -S "$socket" && -z "$endpoint" ]]; then
-    if ! curl -s --connect-timeout 0.2 "http://localhost:11434/api/tags" >/dev/null 2>&1; then
-      if [[ -n $tiiny && -n ${key:-$found} ]] && curl_key "${key:-$found}" -s --connect-timeout 0.3 "http://$tiiny/v1/models" >/dev/null 2>&1; then
-        endpoint="http://$tiiny"
-      fi
-    fi
-  fi
-
-  # For the endpoint: the key you set, else the discovered key if the endpoint is the
-  # Tiiny host. The default local ports below get no key.
-  if [[ -z $key ]] && tiiny_url "$endpoint" "$tiiny"; then key=$found; fi
-
-  local via_endpoint=
-  [[ $endpoint == *"/v1"* || ( -n $tiiny && $(url_host "$endpoint") == "$tiiny" ) ]] && via_endpoint=1
-
-  if [[ -n $via_endpoint || ( $api == openai && -S $socket ) ]]; then
+  # A URL with /v1 is OpenAI-shaped; anything else is Ollama-shaped.
+  if [[ $endpoint == *"/v1"* ]]; then
     payload=$(printf '{"model":"%s","messages":[{"role":"system","content":"You are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs or document blocks (e.g. .func#name, .class#name, h2, p, li, blockquote). Emit ONLY the bare CSS selector, with no quotes, markdown, or explanation.\\nLanguage: %s"},{"role":"user","content":"%s"}],"max_tokens":50,"chat_template_kwargs":{"enable_thinking":false}}' "${model:-default}" "$dialect" "$query")
-    if [[ -n $via_endpoint ]]; then
-      local ep_clean="${endpoint%/}"
-      [[ $ep_clean != */v1 ]] && ep_clean+="/v1"
-      resp=$(curl_key "$key" -s -H "Content-Type: application/json" -d "$payload" "$ep_clean/chat/completions" 2>/dev/null || true)
-    else
-      resp=$(curl_key "$sock_key" -s --unix-socket "$socket" -H "Content-Type: application/json" -d "$payload" "http://localhost/v1/chat/completions" 2>/dev/null || true)
-    fi
+    local ep_clean="${endpoint%/}"
+    [[ $ep_clean != */v1 ]] && ep_clean+="/v1"
+    resp=$(curl_key "$key" -s -H "Content-Type: application/json" -d "$payload" "$ep_clean/chat/completions" 2>/dev/null || true)
     if [[ -n $resp ]]; then
       compiled=$(printf '%s' "$resp" | sed -n 's/.*"content":[[:space:]]*"\([^"]*\)".*/\1/p' | tr -d '\n\r' | sed -E 's/^[[:space:]`]+|[[:space:]`]+$//g; s/\\n//g')
     fi
   else
     payload=$(printf '{"model":"%s","prompt":"<|im_start|>system\\nYou are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs. Emit only the selector.\\nLanguage: %s\\n<|im_end|>\\n<|im_start|>user\\n%s\\n<|im_end|>\\n<|im_start|>assistant\\n","stream":false}' "${model:-qwen3.5-0.8b-astcss}" "$dialect" "$query")
-    if [[ -S "$socket" ]]; then
-      resp=$(curl_key "$sock_key" -s --unix-socket "$socket" -H "Content-Type: application/json" -d "$payload" "http://localhost/api/generate" 2>/dev/null || true)
-    elif [[ -n "$endpoint" ]]; then
-      resp=$(curl_key "$key" -s -H "Content-Type: application/json" -d "$payload" "$endpoint/api/generate" 2>/dev/null || true)
-    elif curl -s --connect-timeout 0.3 "http://localhost:11434/api/tags" >/dev/null 2>&1; then
-      resp=$(curl -s -H "Content-Type: application/json" -d "$payload" "http://localhost:11434/api/generate" 2>/dev/null || true)
-    fi
+    resp=$(curl_key "$key" -s -H "Content-Type: application/json" -d "$payload" "$endpoint/api/generate" 2>/dev/null || true)
     if [[ -n "$resp" ]]; then
       compiled=$(printf '%s' "$resp" | sed -n 's/.*"response":"\([^"]*\)".*/\1/p' | tr -d '\n\r' | sed -E 's/^[[:space:]`]+|[[:space:]`]+$//g; s/\\n//g')
     fi
   fi
 
   if [[ -z "$compiled" ]]; then
-    die "could not connect to LLM daemon for --find ($query). Set DUCKEYE_LLM_SOCKET or DUCKEYE_LLM_ENDPOINT." 1
+    die "could not connect to LLM daemon for --find ($query). Set DUCKEYE_LLM_ENDPOINT." 1
   fi
   printf '%s' "$compiled"
 }
 
 rerank_candidates() {
   local query=$1 threshold=$2 topk=$3 cand_file=$4
-  local socket=${DUCKEYE_RERANK_SOCKET:-}
   local endpoint=${DUCKEYE_RERANK_ENDPOINT:-}
-  # The default socket path counts only when you name neither a socket nor an endpoint.
-  [[ -z $socket && -z $endpoint ]] && socket=/tmp/reranker.sock
   local model=${DUCKEYE_RERANK_MODEL:-}
   local key=${DUCKEYE_LLM_KEY:-${DUCKEYE_API_KEY:-}}
-  # A Tiiny device is probed only at the address you give: a LAN address in a public
-  # script would publish one network, and be wrong on every other.
-  local tiiny; tiiny=$(tiiny_host) || exit $?
+  # A key goes only to an endpoint you name: the default local port gets none.
+  [[ -n $endpoint ]] || { endpoint=http://localhost:8001; key=; }
   local payload_file=$tmp/rerank_payload.json resp_file=$tmp/scored.json
-  # A socket gets only a key you set, and only when you name the socket, so this is
-  # built before the discovery below.
-  local sock_key=''
-  [[ -n ${DUCKEYE_RERANK_SOCKET:-} ]] && sock_key=$key
   # Each request below uses curl -f: an endpoint that answers an HTTP error (a 404 for a
   # route it lacks) then writes nothing, and the empty-response check at the end dies.
   # Without -f the error body was ranked, and -R exited 0 printing only NULL.
@@ -842,30 +779,7 @@ rerank_candidates() {
     return 0
   fi
 
-  # Auto-discover Tiiny API key if present and no key is explicitly set
-  local found=''
-  if [[ -z $key && -d "$HOME/.local/share/tiiny-pcsvr/auth_data" ]]; then
-    local key_file
-    key_file=$(ls -t "$HOME/.local/share/tiiny-pcsvr/auth_data/"*.json 2>/dev/null | head -n 1)
-    if [[ -n $key_file && -f $key_file ]]; then
-      found=$(sed -n 's/.*"auth_key":[[:space:]]*"\([^"]*\)".*/\1/p' "$key_file" 2>/dev/null || true)
-    fi
-  fi
-
-  # Auto-detect Tiiny device if no endpoint or socket is active
-  if [[ ! -S "$socket" && -z "$endpoint" ]]; then
-    if ! curl -s --connect-timeout 0.2 "http://localhost:8001/health" >/dev/null 2>&1; then
-      if [[ -n $tiiny && -n ${key:-$found} ]] && curl_key "${key:-$found}" -s --connect-timeout 0.3 "http://$tiiny/v1/models" >/dev/null 2>&1; then
-        endpoint="http://$tiiny"
-      fi
-    fi
-  fi
-
-  # For the endpoint: the key you set, else the discovered key if the endpoint is the
-  # Tiiny host. The default local ports below get no key.
-  if [[ -z $key ]] && tiiny_url "$endpoint" "$tiiny"; then key=$found; fi
-
-  if [[ $endpoint == *"/v1"* || ( -n $tiiny && $(url_host "$endpoint") == "$tiiny" ) ]]; then
+  if [[ $endpoint == *"/v1"* ]]; then
     local ep_clean="${endpoint%/}"
     [[ $ep_clean != */v1 ]] && ep_clean+="/v1"
 
@@ -891,17 +805,11 @@ rerank_candidates() {
     cat "$cand_file" >>"$payload_file"
     printf '}' >>"$payload_file"
 
-    if [[ -S "$socket" ]]; then
-      curl_key "$sock_key" -sf --unix-socket "$socket" -H "Content-Type: application/json" --data-binary @"$payload_file" "http://localhost/v1/rerank" >"$resp_file" 2>/dev/null || true
-    elif [[ -n "$endpoint" ]]; then
-      curl_key "$key" -sf -H "Content-Type: application/json" --data-binary @"$payload_file" "$endpoint/v1/rerank" >"$resp_file" 2>/dev/null || true
-    elif curl -s --connect-timeout 0.3 "http://localhost:8001/v1/rerank" >/dev/null 2>&1; then
-      curl -sf -H "Content-Type: application/json" --data-binary @"$payload_file" "http://localhost:8001/v1/rerank" >"$resp_file" 2>/dev/null || true
-    fi
+    curl_key "$key" -sf -H "Content-Type: application/json" --data-binary @"$payload_file" "$endpoint/v1/rerank" >"$resp_file" 2>/dev/null || true
   fi
 
   if [[ ! -s "$resp_file" ]]; then
-    die "could not connect to reranker daemon for -R/--rank ($query). Set DUCKEYE_RERANK_SOCKET or DUCKEYE_RERANK_ENDPOINT." 1
+    die "could not connect to reranker daemon for -R/--rank ($query). Set DUCKEYE_RERANK_ENDPOINT." 1
   fi
 }
 
@@ -1200,6 +1108,15 @@ while (( $# )); do
   shift
 done
 set -- "${positional[@]}"
+
+# A run with -F or -R refuses every gone setting here, before any request is sent. The
+# Tiiny host served both options: its replacement is the one for -F, else the one for -R.
+if [[ -n $find_query$rank_criterion ]]; then
+  gone_setting DUCKEYE_LLM_SOCKET DUCKEYE_LLM_ENDPOINT
+  gone_setting DUCKEYE_RERANK_SOCKET DUCKEYE_RERANK_ENDPOINT
+  gone_setting DUCKEYE_LLM_API DUCKEYE_LLM_ENDPOINT
+  gone_setting DUCKEYE_TIINY_HOST "DUCKEYE_$([[ -n $find_query ]] && echo LLM || echo RERANK)_ENDPOINT"
+fi
 
 # -E is shorthand for a selection plus -x. KIND#ID and a bare KIND are already CSS
 # selectors, so they become -Q. KIND:N is sitting_duck's :nth-of-type(N), which it does

@@ -38,7 +38,7 @@ $ duckeye -S "Process" 'zim://wikipedia.zim/Photosynthesis'
 # Structural CSS selector slicing on article HTML blocks (e.g. paragraphs, headings, lists)
 $ duckeye -S "Process" -Q 'p' -t md 'zim://wikipedia.zim/Photosynthesis'
 
-# Semantic re-ranking inside an article using local cross-encoders or Tiiny Pocket
+# Semantic re-ranking inside an article using a rerank or embeddings endpoint
 $ duckeye -R "chemical energy conversion in chloroplasts" --top-k 3 'zim://wikipedia.zim/Photosynthesis'
 
 # Search text within one article

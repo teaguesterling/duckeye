@@ -1726,6 +1726,55 @@ for _key in $_k fake-tiiny-key; do
   kg "key off argv: -R probed Tiiny device, $_key" offargv 'GET /v1/models' $_key $_th \
       argvreqs "${_set[@]}" KG_NOLOCAL=1 DUCKEYE_TIINY_HOST=$_th "${_kgR[@]}"
 done
+# ---- -F and -R use one HTTP endpoint each. The socket, API and Tiiny settings are gone:
+# a set one refuses (64), names its replacement, and nothing is sent.
+_one=("${_kg_env[@]}" env -u DUCKEYE_LLM_SOCKET -u DUCKEYE_RERANK_SOCKET)
+# onereqs ENV... CMD... -- run CMD with none of the gone settings, log each curl argv,
+# print the requests the TCP stub saw.
+onereqs() { : >"$TMP/kg.log"; : >"$TMP/kg.argv"
+  "${_one[@]}" KG_ARGV="$TMP/kg.argv" "$@" >/dev/null 2>&1; cat "$TMP/kg.log"; }
+for _c in "-F|DUCKEYE_LLM_SOCKET|/nonexistent.sock|DUCKEYE_LLM_ENDPOINT" \
+          "-F|DUCKEYE_LLM_API|openai|DUCKEYE_LLM_ENDPOINT" \
+          "-F|DUCKEYE_TIINY_HOST|$_th|DUCKEYE_LLM_ENDPOINT" \
+          "-R|DUCKEYE_RERANK_SOCKET|/nonexistent.sock|DUCKEYE_RERANK_ENDPOINT" \
+          "-R|DUCKEYE_TIINY_HOST|$_th|DUCKEYE_RERANK_ENDPOINT"; do
+  IFS='|' read -r _f _old _val _new <<<"$_c"
+  _cmd=($DUCKEYE "$_f" "alpha details" "$TMP/doc.md")
+  kg "gone setting: $_f refuses $_old and names $_new" refuses64 "$_old is gone: set $_new" \
+      "${_one[@]}" "$_old=$_val" "${_cmd[@]}"
+  kg "gone setting: $_f with $_old sends nothing" no_leak 'auth=' \
+      onereqs "$_old=$_val" "${_cmd[@]}"
+done
+# only NAME LOG CMD... -- the log is EXACTLY these lines: no probe, no second request.
+only() { local n=$1 want=$2; shift 2; _run "$@"
+  if [[ $_out == "$want" ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (want %q, log %q)\n' "$n" "$want" "${_out:0:300}"; fi; }
+kg 'defaults: -F sends one request, to localhost:11434, with no key' only \
+    'POST /api/generate auth=none host=localhost:11434' \
+    onereqs DUCKEYE_LLM_KEY=test-key-not-real "${_kgF[@]}"
+kg 'defaults: -R sends one request, to localhost:8001, with no key' only \
+    'POST /v1/rerank auth=none host=localhost:8001' \
+    onereqs DUCKEYE_LLM_KEY=test-key-not-real "${_kgR[@]}"
+# A socket planted at an old default path (world-writable /tmp) gets nothing. The stub
+# binds the real path only while nothing is there.
+# nosock NAME URL CMD... -- CMD prints the curl argv log and what the socket stub saw:
+# URL is on an argv, no argv has --unix-socket, and the socket stub saw nothing.
+nosock() { local n=$1 url=$2; shift 2; _run "$@"
+  if [[ $_out == *"$url"* && $_out != *--unix-socket* && $_out != *socket-stub-got* ]]; then
+    pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (argv and socket log %q)\n' "$n" "${_out:0:300}"; fi; }
+sockargv() { : >"$TMP/def.log"; onereqs "$@" >/dev/null
+  cat "$TMP/kg.argv"; sed 's/^/socket-stub-got /' "$TMP/def.log"; }
+defstart /tmp/woollama.sock
+dflt 'no socket: -F ignores a socket at the old default path' nosock \
+    'http://localhost:11434/api/generate' sockargv "${_kgF[@]}"
+defstop
+defstart /tmp/reranker.sock
+dflt 'no socket: -R ignores a socket at the old default path' nosock \
+    'http://localhost:8001/v1/rerank' sockargv "${_kgR[@]}"
+defstop
+no_leak 'duckeye passes curl no socket'    '--unix-socket' cat "$DUCKEYE"
+no_leak 'duckeye reads no Tiiny key file'  'tiiny-pcsvr'   cat "$DUCKEYE"
 kill "$_kgd" 2>/dev/null; wait "$_kgd" 2>/dev/null
 kill "$_llmd" 2>/dev/null; wait "$_llmd" 2>/dev/null
 has 'outline --json'            '"title":"Alpha"' $DUCKEYE -T --json "$TMP/doc.md"

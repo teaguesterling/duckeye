@@ -720,6 +720,12 @@ tiiny_host() { local v=${DUCKEYE_TIINY_HOST:-} h
 # scheme, no scheme or another host is false.
 tiiny_url() { local re='^http://([^@/?#]+)(/|$)'
   [[ -n $2 && $1 =~ $re && ${BASH_REMATCH[1]} == "$2" ]]; }
+# curl_key KEY ARGS... -- curl ARGS, with a non-empty KEY as the Bearer header. curl
+# reads that header from a pipe (-H @file, curl 7.55+), because `ps` shows an argv to
+# every local user. printf is a builtin, so the key is on no argv there either.
+curl_key() { local k=$1; shift
+  if [[ -n $k ]]; then curl -H @<(printf 'Authorization: Bearer %s\n' "$k") "$@"
+  else curl "$@"; fi; }
 
 compile_astcss() {
   local query=$1 dialect=${2:-auto}
@@ -734,8 +740,8 @@ compile_astcss() {
   [[ $api == ollama || $api == openai ]] || die "DUCKEYE_LLM_API='$api': give ollama or openai" 64
   # A socket gets only a key you set, and only when you name the socket: never the
   # auto-discovered Tiiny key, so this is built before the discovery below.
-  local sock_auth=()
-  [[ -n ${DUCKEYE_LLM_SOCKET:-} && -n $key ]] && sock_auth=(-H "Authorization: Bearer $key")
+  local sock_key=''
+  [[ -n ${DUCKEYE_LLM_SOCKET:-} ]] && sock_key=$key
   # A Tiiny device is probed only at the address you give: a LAN address in a public
   # script would publish one network, and be wrong on every other.
   local tiiny; tiiny=$(tiiny_host) || exit $?
@@ -766,7 +772,7 @@ compile_astcss() {
   # Auto-detect Tiiny device if no endpoint or socket is active
   if [[ ! -S "$socket" && -z "$endpoint" ]]; then
     if ! curl -s --connect-timeout 0.2 "http://localhost:11434/api/tags" >/dev/null 2>&1; then
-      if [[ -n $tiiny && -n ${key:-$found} ]] && curl -s --connect-timeout 0.3 "http://$tiiny/v1/models" -H "Authorization: Bearer ${key:-$found}" >/dev/null 2>&1; then
+      if [[ -n $tiiny && -n ${key:-$found} ]] && curl_key "${key:-$found}" -s --connect-timeout 0.3 "http://$tiiny/v1/models" >/dev/null 2>&1; then
         endpoint="http://$tiiny"
       fi
     fi
@@ -775,8 +781,6 @@ compile_astcss() {
   # For the endpoint: the key you set, else the discovered key if the endpoint is the
   # Tiiny host. The default local ports below get no key.
   if [[ -z $key ]] && tiiny_url "$endpoint" "$tiiny"; then key=$found; fi
-  local auth_hdr=()
-  [[ -n $key ]] && auth_hdr=(-H "Authorization: Bearer $key")
 
   local via_endpoint=
   [[ $endpoint == *"/v1"* || ( -n $tiiny && $(url_host "$endpoint") == "$tiiny" ) ]] && via_endpoint=1
@@ -786,9 +790,9 @@ compile_astcss() {
     if [[ -n $via_endpoint ]]; then
       local ep_clean="${endpoint%/}"
       [[ $ep_clean != */v1 ]] && ep_clean+="/v1"
-      resp=$(curl -s -H "Content-Type: application/json" "${auth_hdr[@]}" -d "$payload" "$ep_clean/chat/completions" 2>/dev/null || true)
+      resp=$(curl_key "$key" -s -H "Content-Type: application/json" -d "$payload" "$ep_clean/chat/completions" 2>/dev/null || true)
     else
-      resp=$(curl -s --unix-socket "$socket" -H "Content-Type: application/json" "${sock_auth[@]}" -d "$payload" "http://localhost/v1/chat/completions" 2>/dev/null || true)
+      resp=$(curl_key "$sock_key" -s --unix-socket "$socket" -H "Content-Type: application/json" -d "$payload" "http://localhost/v1/chat/completions" 2>/dev/null || true)
     fi
     if [[ -n $resp ]]; then
       compiled=$(printf '%s' "$resp" | sed -n 's/.*"content":[[:space:]]*"\([^"]*\)".*/\1/p' | tr -d '\n\r' | sed -E 's/^[[:space:]`]+|[[:space:]`]+$//g; s/\\n//g')
@@ -796,9 +800,9 @@ compile_astcss() {
   else
     payload=$(printf '{"model":"%s","prompt":"<|im_start|>system\\nYou are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs. Emit only the selector.\\nLanguage: %s\\n<|im_end|>\\n<|im_start|>user\\n%s\\n<|im_end|>\\n<|im_start|>assistant\\n","stream":false}' "${model:-qwen3.5-0.8b-astcss}" "$dialect" "$query")
     if [[ -S "$socket" ]]; then
-      resp=$(curl -s --unix-socket "$socket" -H "Content-Type: application/json" "${sock_auth[@]}" -d "$payload" "http://localhost/api/generate" 2>/dev/null || true)
+      resp=$(curl_key "$sock_key" -s --unix-socket "$socket" -H "Content-Type: application/json" -d "$payload" "http://localhost/api/generate" 2>/dev/null || true)
     elif [[ -n "$endpoint" ]]; then
-      resp=$(curl -s -H "Content-Type: application/json" "${auth_hdr[@]}" -d "$payload" "$endpoint/api/generate" 2>/dev/null || true)
+      resp=$(curl_key "$key" -s -H "Content-Type: application/json" -d "$payload" "$endpoint/api/generate" 2>/dev/null || true)
     elif curl -s --connect-timeout 0.3 "http://localhost:11434/api/tags" >/dev/null 2>&1; then
       resp=$(curl -s -H "Content-Type: application/json" -d "$payload" "http://localhost:11434/api/generate" 2>/dev/null || true)
     fi
@@ -827,8 +831,8 @@ rerank_candidates() {
   local payload_file=$tmp/rerank_payload.json resp_file=$tmp/scored.json
   # A socket gets only a key you set, and only when you name the socket, so this is
   # built before the discovery below.
-  local sock_auth=()
-  [[ -n ${DUCKEYE_RERANK_SOCKET:-} && -n $key ]] && sock_auth=(-H "Authorization: Bearer $key")
+  local sock_key=''
+  [[ -n ${DUCKEYE_RERANK_SOCKET:-} ]] && sock_key=$key
   # Each request below uses curl -f: an endpoint that answers an HTTP error (a 404 for a
   # route it lacks) then writes nothing, and the empty-response check at the end dies.
   # Without -f the error body was ranked, and -R exited 0 printing only NULL.
@@ -851,7 +855,7 @@ rerank_candidates() {
   # Auto-detect Tiiny device if no endpoint or socket is active
   if [[ ! -S "$socket" && -z "$endpoint" ]]; then
     if ! curl -s --connect-timeout 0.2 "http://localhost:8001/health" >/dev/null 2>&1; then
-      if [[ -n $tiiny && -n ${key:-$found} ]] && curl -s --connect-timeout 0.3 "http://$tiiny/v1/models" -H "Authorization: Bearer ${key:-$found}" >/dev/null 2>&1; then
+      if [[ -n $tiiny && -n ${key:-$found} ]] && curl_key "${key:-$found}" -s --connect-timeout 0.3 "http://$tiiny/v1/models" >/dev/null 2>&1; then
         endpoint="http://$tiiny"
       fi
     fi
@@ -860,8 +864,6 @@ rerank_candidates() {
   # For the endpoint: the key you set, else the discovered key if the endpoint is the
   # Tiiny host. The default local ports below get no key.
   if [[ -z $key ]] && tiiny_url "$endpoint" "$tiiny"; then key=$found; fi
-  local auth_hdr=()
-  [[ -n $key ]] && auth_hdr=(-H "Authorization: Bearer $key")
 
   if [[ $endpoint == *"/v1"* || ( -n $tiiny && $(url_host "$endpoint") == "$tiiny" ) ]]; then
     local ep_clean="${endpoint%/}"
@@ -871,7 +873,7 @@ rerank_candidates() {
       SELECT to_json(struct_pack(model := '${model:-Qwen/Qwen3-Embedding-0.6B}', input := list_prepend('$(q "$query")', (SELECT list(text) FROM read_json('$cand_file', columns={'text': 'VARCHAR'})))))
     " >"$payload_file" 2>/dev/null || true
 
-    curl -sf -H "Content-Type: application/json" "${auth_hdr[@]}" --data-binary @"$payload_file" "$ep_clean/embeddings" >"$tmp/embed_resp.json" 2>/dev/null || true
+    curl_key "$key" -sf -H "Content-Type: application/json" --data-binary @"$payload_file" "$ep_clean/embeddings" >"$tmp/embed_resp.json" 2>/dev/null || true
 
     if [[ -s "$tmp/embed_resp.json" ]] && grep -q '"embedding"' "$tmp/embed_resp.json"; then
       duckdb -dark-mode -noheader -list -c "
@@ -890,9 +892,9 @@ rerank_candidates() {
     printf '}' >>"$payload_file"
 
     if [[ -S "$socket" ]]; then
-      curl -sf --unix-socket "$socket" -H "Content-Type: application/json" "${sock_auth[@]}" --data-binary @"$payload_file" "http://localhost/v1/rerank" >"$resp_file" 2>/dev/null || true
+      curl_key "$sock_key" -sf --unix-socket "$socket" -H "Content-Type: application/json" --data-binary @"$payload_file" "http://localhost/v1/rerank" >"$resp_file" 2>/dev/null || true
     elif [[ -n "$endpoint" ]]; then
-      curl -sf -H "Content-Type: application/json" "${auth_hdr[@]}" --data-binary @"$payload_file" "$endpoint/v1/rerank" >"$resp_file" 2>/dev/null || true
+      curl_key "$key" -sf -H "Content-Type: application/json" --data-binary @"$payload_file" "$endpoint/v1/rerank" >"$resp_file" 2>/dev/null || true
     elif curl -s --connect-timeout 0.3 "http://localhost:8001/v1/rerank" >/dev/null 2>&1; then
       curl -sf -H "Content-Type: application/json" --data-binary @"$payload_file" "http://localhost:8001/v1/rerank" >"$resp_file" 2>/dev/null || true
     fi

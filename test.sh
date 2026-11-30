@@ -1335,14 +1335,10 @@ has 'find with dialect'           'execute'        env DUCKEYE_MOCK_ASTCSS='.fun
 # while duckeye was crashing with `unbound variable` instead of refusing.
 # A fake HOME and no key variables: no real or exported key is read or sent to the port.
 mkdir -p "$TMP/nokeyhome"; ln -s "$HOME/.duckdb" "$TMP/nokeyhome/.duckdb"
-dies_with 'find offline refuses legibly'   'could not connect to LLM daemon' env -u DUCKEYE_MOCK_ASTCSS -u DUCKEYE_LLM_KEY -u DUCKEYE_API_KEY HOME="$TMP/nokeyhome" DUCKEYE_LLM_SOCKET=/nonexistent.sock DUCKEYE_LLM_ENDPOINT=http://127.0.0.1:59999 $DUCKEYE --find "find something" "$TMP/test_code.py"
-# The OTHER crash path -- no socket, no endpoint, no ollama, so `resp` is never assigned --
-# is deliberately NOT tested, because it cannot be made deterministic from the environment.
-# Clearing DUCKEYE_LLM_* is not enough: compile_astcss also auto-discovers a Tiiny key under
-# ~/.local/share/tiiny-pcsvr/auth_data and probes localhost:11434, either of which may be
-# present on a developer's machine. Measured here: with the env cleared, this box reached a
-# real LLM and rendered a result instead of refusing. The fix covers both paths with the same
-# one-line initialisation; the case above is the one an assertion can pin.
+dies_with 'find offline refuses legibly'   'could not connect to LLM daemon' env -u DUCKEYE_MOCK_ASTCSS -u DUCKEYE_LLM_KEY -u DUCKEYE_API_KEY HOME="$TMP/nokeyhome" DUCKEYE_LLM_ENDPOINT=http://127.0.0.1:59999 $DUCKEYE --find "find something" "$TMP/test_code.py"
+# With no endpoint set, -F asks localhost:11434, which a developer's machine may serve.
+# Measured here: with the env cleared, this box reached a real LLM and rendered a result
+# instead of refusing. The default port is tested below, through a curl wrapper.
 has 'find on document'            'Alpha'          env DUCKEYE_MOCK_ASTCSS='h2' $DUCKEYE --find "find h2 headings" "$TMP/doc.md"
 # These six go through -Q, so they need sitting_duck -- but when it is absent, -Q yields
 # nothing and duckeye reports "no candidates available to rank" instead of DuckDB's
@@ -1358,7 +1354,7 @@ has 'rank document prose'         'Alpha'          env DUCKEYE_MOCK_RERANK='[{"i
 # A local stub for the HTTP paths of -R. It answers EVERY request 404 with a JSON body
 # ({"detail":"Not Found"}, as FastAPI-style servers send for a route they lack), and
 # records "METHOD PATH" per request in http404.log, so a test can see which shape was
-# sent. DUCKEYE_LLM_KEY=dummy in each call: the real Tiiny key file is never read.
+# sent.
 cat >"$TMP/http404.py" <<'PYEOF'
 import http.server, sys
 log = sys.argv[1]
@@ -1395,56 +1391,12 @@ _ep="http://127.0.0.1:$_port"
 # curl -s wrote the error body to the response file, so the "could not connect" check
 # passed, and -R exited 0 printing only NULL.
 stubbed 'rank refuses an endpoint that answers an HTTP error' dies_with 'reranker' \
-    env DUCKEYE_LLM_KEY=dummy DUCKEYE_RERANK_ENDPOINT="$_ep" DUCKEYE_RERANK_SOCKET="$TMP/no.sock" \
+    env DUCKEYE_LLM_KEY=dummy DUCKEYE_RERANK_ENDPOINT="$_ep" \
     $DUCKEYE -R "alpha details" "$TMP/doc.md"
-# DUCKEYE_TIINY_HOST matches the endpoint's host EXACTLY. A substring test made a host
-# that is a prefix of the endpoint's host:port match it, and sent the device's
-# OpenAI shape (/v1/embeddings) to another server. Here the host is the endpoint's
-# host:port minus its last digit.
-stubbed 'tiiny host: a prefix of the endpoint host does not match' has 'POST /v1/rerank' \
-    reqs DUCKEYE_LLM_KEY=dummy DUCKEYE_TIINY_HOST="127.0.0.1:${_port%?}" DUCKEYE_RERANK_ENDPOINT="$_ep" \
-    DUCKEYE_RERANK_SOCKET="$TMP/no.sock" $DUCKEYE -R "alpha details" "$TMP/doc.md"
-stubbed 'tiiny host: a prefix of the endpoint host sends no device shape' no_leak '/v1/embeddings' \
-    reqs DUCKEYE_LLM_KEY=dummy DUCKEYE_TIINY_HOST="127.0.0.1:${_port%?}" DUCKEYE_RERANK_ENDPOINT="$_ep" \
-    DUCKEYE_RERANK_SOCKET="$TMP/no.sock" $DUCKEYE -R "alpha details" "$TMP/doc.md"
-# A host given as an http:// URL is cut to its host, so it still matches.
-stubbed 'tiiny host: an http:// URL matches its host' has 'POST /v1/embeddings' \
-    reqs DUCKEYE_LLM_KEY=dummy DUCKEYE_TIINY_HOST="http://127.0.0.1:$_port/" DUCKEYE_RERANK_ENDPOINT="$_ep" \
-    DUCKEYE_RERANK_SOCKET="$TMP/no.sock" $DUCKEYE -R "alpha details" "$TMP/doc.md"
-# Any other scheme REFUSES, and names the variable. The probe is plain http, so an
-# https:// value would send the key unencrypted to a host the user meant for TLS.
-stubbed 'tiiny host: https:// refuses before any request' refuses64 'DUCKEYE_TIINY_HOST' \
-    env DUCKEYE_LLM_KEY=dummy DUCKEYE_TIINY_HOST="https://127.0.0.1:$_port" \
-    DUCKEYE_RERANK_SOCKET="$TMP/no.sock" $DUCKEYE -R "alpha details" "$TMP/doc.md"
-stubbed 'tiiny host: https:// sends nothing' no_leak '/v1' \
-    reqs DUCKEYE_LLM_KEY=dummy DUCKEYE_TIINY_HOST="https://127.0.0.1:$_port" \
-    DUCKEYE_RERANK_SOCKET="$TMP/no.sock" $DUCKEYE -R "alpha details" "$TMP/doc.md"
-stubbed 'tiiny host: -F refuses https:// too' refuses64 'DUCKEYE_TIINY_HOST' \
-    env DUCKEYE_LLM_KEY=dummy DUCKEYE_TIINY_HOST="https://127.0.0.1:$_port" \
-    DUCKEYE_LLM_SOCKET="$TMP/no.sock" $DUCKEYE -F "find all functions" "$TMP/test_code.py"
-# The value is an ALLOWLIST: <host>[:<port>], after one optional http:// and one
-# optional trailing /. A denylist of "://" let a one-slash https:/<host> through: it
-# was cut to the host "https", and the key went to that name, port 80, in clear text.
-# Every other form refuses with 64: one slash, userinfo (@), a path, a bad port, and a
-# second scheme. For each, the stub must also see no request.
-# The no-request check guards only the forms that would reach the stub. For the
-# one-slash forms (https:/, HTTPS:/, http:/, http://https://) the key went to the
-# name "https" on port 80, never to the stub, so that check passes without the fix
-# too; there refuses64 is the guard. Same for ':' and ':x<port>' and a leading space.
-for _v in "https:/127.0.0.1:$_port" "HTTPS:/127.0.0.1:$_port" "http:/127.0.0.1:$_port" \
-          "https:@127.0.0.1:$_port" "user@127.0.0.1:$_port" "127.0.0.1:$_port/v1" \
-          "127.0.0.1:x$_port" "127.0.0.1:" "http://https://127.0.0.1:$_port" " 127.0.0.1:$_port"; do
-  stubbed "tiiny host: refuses '$_v'" refuses64 'DUCKEYE_TIINY_HOST' \
-      env DUCKEYE_LLM_KEY=dummy DUCKEYE_TIINY_HOST="$_v" \
-      DUCKEYE_RERANK_SOCKET="$TMP/no.sock" $DUCKEYE -R "alpha details" "$TMP/doc.md"
-  stubbed "tiiny host: '$_v' sends nothing" no_leak '/v1' \
-      reqs DUCKEYE_LLM_KEY=dummy DUCKEYE_TIINY_HOST="$_v" \
-      DUCKEYE_RERANK_SOCKET="$TMP/no.sock" $DUCKEYE -R "alpha details" "$TMP/doc.md"
-done
 kill "$_httpd" 2>/dev/null; wait "$_httpd" 2>/dev/null
-# A stub OpenAI server on a Unix socket, for -F with DUCKEYE_LLM_API. It answers POST
-# /v1/chat/completions with the selector h2, every other request 404, and records
-# "METHOD PATH auth=<Authorization or none>" per request.
+# A stub LLM server: TCP, or a Unix socket to plant at an old default path. It answers
+# POST /v1/chat/completions with the selector h2, every other request 404, and records
+# "METHOD PATH auth=<Authorization or none> host=<Host>" per request.
 cat >"$TMP/llmsock.py" <<'PYEOF'
 import http.server, socketserver, sys
 sock, log = sys.argv[1], sys.argv[2]
@@ -1468,52 +1420,26 @@ else:
     print("up", flush=True)
     s.serve_forever()
 PYEOF
-# The socket gets its own short folder: an AF_UNIX path holds at most 107 bytes, and a
-# long TMPDIR passes that.
-_sockdir=$(mktemp -d /tmp/de.XXXXXX) || exit 1
-_defsock= _defpid= _defino= _defbusy=
+_defsock=_defpid= _defino= _defbusy=
 inode() { ls -di "$1" 2>/dev/null | awk '{print $1}'; }
 # Stop the default-path stub (see below) and remove the socket only if it is still ours.
 defstop() {
   if [[ -n $_defpid ]]; then kill "$_defpid" 2>/dev/null; wait "$_defpid" 2>/dev/null; fi
   if [[ -n $_defino && $(inode "$_defsock") == "$_defino" ]]; then rm -f "$_defsock"; fi
   _defpid= _defino=; }
-trap 'defstop; rm -rf "$TMP" "$_sockdir"' EXIT
-python3 -I "$TMP/llmsock.py" "$_sockdir/llm.sock" "$TMP/llmsock.log" >/dev/null 2>"$TMP/llmsock.err" &
-_llmd=$!
-for _i in $(seq 1 25); do [[ -S $_sockdir/llm.sock ]] && break; sleep 0.2; done
-_sock_up=
-[[ $(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$_sockdir/llm.sock" http://localhost/) == 404 ]] && _sock_up=1
-# A HOME holding a FAKE Tiiny key, so "the Tiiny key never goes to a socket" is testable
-# and the real key file is never read. DuckDB still finds its extensions through the link.
+trap 'defstop; rm -rf "$TMP"' EXIT
+# A HOME holding a FAKE key file where duckeye once looked for one, so "that file is
+# never sent" is testable. DuckDB still finds its extensions through the link.
 mkdir -p "$TMP/llmhome/.local/share/tiiny-pcsvr/auth_data"
 printf '{"auth_key": "fake-tiiny-key"}\n' >"$TMP/llmhome/.local/share/tiiny-pcsvr/auth_data/k.json"
 ln -s "$HOME/.duckdb" "$TMP/llmhome/.duckdb"
 _llm_env=(env -u DUCKEYE_MOCK_ASTCSS -u DUCKEYE_LLM_ENDPOINT -u DUCKEYE_LLM_KEY -u DUCKEYE_API_KEY
           -u DUCKEYE_MOCK_RERANK -u DUCKEYE_RERANK_ENDPOINT -u DUCKEYE_RERANK_MODEL
           -u DUCKEYE_TIINY_HOST -u DUCKEYE_LLM_API -u DUCKEYE_LLM_MODEL
-          HOME="$TMP/llmhome" DUCKEYE_LLM_SOCKET="$_sockdir/llm.sock")
-socked() { local n=$1 h=$2; shift 2
-  if [[ -n $_sock_up ]]; then "$h" "$n" "$@"
-  else fail=$((fail+1)); printf '  FAIL %s (the socket stub did not start: %s)\n' "$n" "$(tail -n 1 "$TMP/llmsock.err")"; fi; }
-# sockreqs ENV... CMD... -- run CMD, then print the requests the socket stub saw.
-sockreqs() { : >"$TMP/llmsock.log"; "${_llm_env[@]}" "$@" >/dev/null 2>&1; cat "$TMP/llmsock.log"; }
-socked 'find over an openai socket uses the returned selector' has 'Alpha' \
-    "${_llm_env[@]}" DUCKEYE_LLM_API=openai $DUCKEYE -F "level two headings" "$TMP/doc.md"
-socked 'find over an openai socket posts to chat completions' has 'POST /v1/chat/completions' \
-    sockreqs DUCKEYE_LLM_API=openai $DUCKEYE -F "level two headings" "$TMP/doc.md"
-socked 'openai socket gets no Authorization without a key' has 'POST /v1/chat/completions auth=none' \
-    sockreqs DUCKEYE_LLM_API=openai $DUCKEYE -F "level two headings" "$TMP/doc.md"
-socked 'openai socket gets the key that is set' has 'POST /v1/chat/completions auth=Bearer dummy' \
-    sockreqs DUCKEYE_LLM_API=openai DUCKEYE_LLM_KEY=dummy $DUCKEYE -F "level two headings" "$TMP/doc.md"
-socked 'ollama socket gets no Authorization without a key' has 'POST /api/generate auth=none' \
-    sockreqs $DUCKEYE -F "level two headings" "$TMP/doc.md"
-socked 'find refuses a bad DUCKEYE_LLM_API' refuses64 'DUCKEYE_LLM_API' \
-    "${_llm_env[@]}" DUCKEYE_LLM_API=bogus $DUCKEYE -F "level two headings" "$TMP/doc.md"
-# ---- key routing: a discovered key is sent only to its own endpoint. A default or
-# fallback port gets no key. A key you set goes to the endpoint or socket you name.
-# Both helpers read EVERY logged request, so a key on a side request (a health check,
-# the device probe) fails too.
+          -u DUCKEYE_LLM_SOCKET -u DUCKEYE_RERANK_SOCKET HOME="$TMP/llmhome")
+# ---- key routing: a key goes only to an endpoint you name. A default port gets none,
+# and a key file in HOME is never sent.
+# Both helpers read EVERY logged request, so a key on a side request fails too.
 # nokey NAME REQ CMD... -- the log holds REQ, and no request carries a Bearer key.
 nokey() { local n=$1 req=$2; shift 2; _run "$@"
   if [[ $_out == *"$req"* && $_out != *Bearer* ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
@@ -1524,27 +1450,16 @@ keyed() { local n=$1 req=$2 tail=$3 l bad=; shift 3; _run "$@"
   while IFS= read -r l; do [[ $l == *" $tail" ]] || bad=1; done <<<"$_out"
   if [[ -z $bad && $_out == *"$req $tail"* ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
   else fail=$((fail+1)); printf '  FAIL %s (want every request to end %q, log %q)\n' "$n" "$tail" "${_out:0:300}"; fi; }
-socked 'key gate: -R socket gets no discovered key' nokey 'POST /v1/rerank auth=none' \
-    sockreqs DUCKEYE_RERANK_SOCKET="$_sockdir/llm.sock" $DUCKEYE -R "alpha details" "$TMP/doc.md"
-socked 'key gate: -R socket gets the key that is set' keyed 'POST /v1/rerank' 'auth=Bearer dummy host=localhost' \
-    sockreqs DUCKEYE_RERANK_SOCKET="$_sockdir/llm.sock" DUCKEYE_LLM_KEY=dummy $DUCKEYE -R "alpha details" "$TMP/doc.md"
 # The HTTP cases put a curl wrapper first on PATH. It connects EVERY request to a TCP
 # stub, so no case touches a real port or host, the default ports included. It also
 # sends https:// as plain http, so the stub can record that request's headers.
-# KG_NOLOCAL=1 makes the local default ports look closed. KG_ARGV names a file that
-# gets the argv of every call, as `ps` would show it.
+# KG_ARGV names a file that gets the argv of every call, as `ps` would show it.
 mkdir -p "$TMP/kgbin"
 cat >"$TMP/kgbin/curl" <<'SHEOF'
 #!/usr/bin/env bash
 [[ -z ${KG_ARGV:-} ]] || printf '%s\n' "$*" >>"$KG_ARGV"
 a=()
-for x; do
-  if [[ -n ${KG_NOLOCAL:-} && ( $x == http://localhost:11434/api/tags || $x == http://localhost:8001/health ) ]]; then
-    [[ $* == *Authorization:* || $* == *'-H @'* ]] && printf 'closed-port %s auth=Bearer\n' "$x" >>"$KG_LOG"
-    exit 7
-  fi
-  a+=("${x/#https:\/\//http://}")
-done
+for x; do a+=("${x/#https:\/\//http://}"); done
 exec "$KG_CURL" --noproxy '*' --connect-to "::127.0.0.1:$KG_PORT" "${a[@]}"
 SHEOF
 chmod +x "$TMP/kgbin/curl"
@@ -1552,8 +1467,8 @@ chmod +x "$TMP/kgbin/curl"
 python3 -I "$TMP/llmsock.py" tcp "$TMP/kg.log" >"$TMP/kg.port" 2>"$TMP/kg.err" &
 _kgd=$!
 for _i in $(seq 1 25); do [[ -s $TMP/kg.port ]] && break; sleep 0.2; done
-_kg_env=("${_llm_env[@]}" DUCKEYE_LLM_SOCKET="$TMP/no.sock" DUCKEYE_RERANK_SOCKET="$TMP/no.sock"
-         PATH="$TMP/kgbin:$PATH" KG_CURL="$(command -v curl)" KG_PORT="$(<"$TMP/kg.port")" KG_LOG="$TMP/kg.log" KG_NOLOCAL=)
+_kg_env=("${_llm_env[@]}" PATH="$TMP/kgbin:$PATH" KG_CURL="$(command -v curl)"
+         KG_PORT="$(<"$TMP/kg.port")")
 _kg_up=
 [[ $("${_kg_env[@]}" curl -s -o /dev/null -w '%{http_code}' http://stub-check.invalid:1/ 2>/dev/null) == 404 ]] && _kg_up=1
 kg() { local n=$1 h=$2; shift 2
@@ -1564,58 +1479,26 @@ kgreqs() { : >"$TMP/kg.log"; "${_kg_env[@]}" "$@" >/dev/null 2>&1; cat "$TMP/kg.
 _th=tiiny.invalid:8080
 _kgF=($DUCKEYE -F "level two headings" "$TMP/doc.md")
 _kgR=($DUCKEYE -R "alpha details" "$TMP/doc.md")
-# No socket and no endpoint: the fallback port.
-kg 'key gate: -F fallback port gets no discovered key' nokey 'POST /api/generate auth=none' \
+# No endpoint: the default port.
+kg 'key gate: -F default port gets no key from a HOME file' nokey 'POST /api/generate auth=none' \
     kgreqs "${_kgF[@]}"
-kg 'key gate: -R fallback port gets no discovered key' nokey 'POST /v1/rerank auth=none' \
+kg 'key gate: -R default port gets no key from a HOME file' nokey 'POST /v1/rerank auth=none' \
     kgreqs "${_kgR[@]}"
-kg 'key gate: -F fallback port gets no set key' nokey 'POST /api/generate auth=none' \
+kg 'key gate: -F default port gets no set key' nokey 'POST /api/generate auth=none' \
     kgreqs DUCKEYE_LLM_KEY=dummy "${_kgF[@]}"
-kg 'key gate: -R fallback port gets no set key' nokey 'POST /v1/rerank auth=none' \
+kg 'key gate: -R default port gets no set key' nokey 'POST /v1/rerank auth=none' \
     kgreqs DUCKEYE_LLM_KEY=dummy "${_kgR[@]}"
-# An endpoint that is not the Tiiny host.
-kg 'key gate: -F endpoint with no Tiiny host set gets no Tiiny key' nokey 'POST /api/generate auth=none' \
+# A named endpoint and no key set.
+kg 'key gate: -F named endpoint gets no key from a HOME file' nokey 'POST /api/generate auth=none' \
     kgreqs DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
-kg 'key gate: -R endpoint with no Tiiny host set gets no Tiiny key' nokey 'POST /v1/rerank auth=none' \
+kg 'key gate: -R named endpoint gets no key from a HOME file' nokey 'POST /v1/rerank auth=none' \
     kgreqs DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
-kg 'key gate: -F other host gets no Tiiny key' nokey 'POST /api/generate auth=none' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
-kg 'key gate: -R other host gets no Tiiny key' nokey 'POST /v1/rerank auth=none' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
-kg 'key gate: -F other /v1 endpoint gets no Tiiny key' nokey 'POST /v1/chat/completions auth=none' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_LLM_ENDPOINT=http://other.invalid/v1 "${_kgF[@]}"
-kg 'key gate: -R other /v1 endpoint gets no Tiiny key' nokey 'POST /v1/embeddings auth=none' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_RERANK_ENDPOINT=http://other.invalid/v1 "${_kgR[@]}"
-# Authority forms. With userinfo in the URL, curl sends its own Basic header.
-kg 'key gate: -F userinfo form gets no Tiiny key' nokey 'POST /api/generate auth=Basic ' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_LLM_ENDPOINT="http://$_th@other.invalid" "${_kgF[@]}"
-kg 'key gate: -R userinfo form gets no Tiiny key' nokey 'POST /v1/rerank auth=Basic ' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_RERANK_ENDPOINT="http://$_th@other.invalid" "${_kgR[@]}"
-kg 'key gate: -F scheme-less endpoint gets no Tiiny key' nokey 'POST /v1/chat/completions auth=none' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_LLM_ENDPOINT=$_th "${_kgF[@]}"
-kg 'key gate: -R scheme-less endpoint gets no Tiiny key' nokey 'POST /v1/embeddings auth=none' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_RERANK_ENDPOINT=$_th "${_kgR[@]}"
-kg 'key gate: -F query form gets no Tiiny key' nokey "POST /?h=$_th/api/generate auth=none" \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_LLM_ENDPOINT="http://other.invalid/?h=$_th" "${_kgF[@]}"
-kg 'key gate: -R query form gets no Tiiny key' nokey "POST /?h=$_th/v1/rerank auth=none" \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_RERANK_ENDPOINT="http://other.invalid/?h=$_th" "${_kgR[@]}"
-# Scheme: the Tiiny host is plain http, so an https URL on the same name gets no key,
-# and an https Tiiny host refuses before an http endpoint can get one.
-kg 'key gate: -F https endpoint on the Tiiny host gets no Tiiny key' nokey 'POST /v1/chat/completions auth=none' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_LLM_ENDPOINT="https://$_th" "${_kgF[@]}"
-kg 'key gate: -R https endpoint on the Tiiny host gets no Tiiny key' nokey 'POST /v1/embeddings auth=none' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_RERANK_ENDPOINT="https://$_th" "${_kgR[@]}"
-kg 'key gate: -F https Tiiny host with http endpoint refuses' refuses64 'DUCKEYE_TIINY_HOST' \
-    "${_kg_env[@]}" DUCKEYE_TIINY_HOST="https://$_th" DUCKEYE_LLM_ENDPOINT="http://$_th" "${_kgF[@]}"
-kg 'key gate: -F https Tiiny host with http endpoint sends nothing' no_leak 'auth=' \
-    kgreqs DUCKEYE_TIINY_HOST="https://$_th" DUCKEYE_LLM_ENDPOINT="http://$_th" "${_kgF[@]}"
-# A scheme name is not a host.
-for _v in https HTTP; do
-  kg "key gate: -F refuses Tiiny host '$_v'" refuses64 'is a URL scheme' \
-      "${_kg_env[@]}" DUCKEYE_TIINY_HOST=$_v "${_kgF[@]}"
-  kg "key gate: -R refuses Tiiny host '$_v'" refuses64 'is a URL scheme' \
-      "${_kg_env[@]}" DUCKEYE_TIINY_HOST=$_v "${_kgR[@]}"
-done
+kg 'key gate: -F named /v1 endpoint gets no key from a HOME file' nokey 'POST /v1/chat/completions auth=none' \
+    kgreqs DUCKEYE_LLM_ENDPOINT=http://other.invalid/v1 "${_kgF[@]}"
+kg 'key gate: -R named /v1 endpoint gets no key from a HOME file' nokey 'POST /v1/embeddings auth=none' \
+    kgreqs DUCKEYE_RERANK_ENDPOINT=http://other.invalid/v1 "${_kgR[@]}"
+kg 'find over an openai endpoint uses the returned selector' has 'Alpha' \
+    "${_kg_env[@]}" DUCKEYE_LLM_ENDPOINT=http://other.invalid/v1 "${_kgF[@]}"
 # Controls: the keys that must still arrive.
 kg 'key gate: -F named endpoint gets the key that is set' keyed 'POST /api/generate' 'auth=Bearer dummy host=other.invalid' \
     kgreqs DUCKEYE_LLM_KEY=dummy DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
@@ -1623,40 +1506,8 @@ kg 'key gate: -R named endpoint gets the key that is set' keyed 'POST /v1/rerank
     kgreqs DUCKEYE_LLM_KEY=dummy DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
 kg 'key gate: -F named endpoint gets DUCKEYE_API_KEY' keyed 'POST /v1/chat/completions' 'auth=Bearer dummy2 host=other.invalid' \
     kgreqs DUCKEYE_API_KEY=dummy2 DUCKEYE_LLM_ENDPOINT=http://other.invalid/v1 "${_kgF[@]}"
-kg 'key gate: -F Tiiny endpoint gets the Tiiny key' keyed 'POST /v1/chat/completions' 'auth=Bearer fake-tiiny-key host=tiiny.invalid:8080' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_LLM_ENDPOINT="http://$_th" "${_kgF[@]}"
-kg 'key gate: -F Tiiny /v1 endpoint gets the Tiiny key' keyed 'POST /v1/chat/completions' 'auth=Bearer fake-tiiny-key host=tiiny.invalid:8080' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_LLM_ENDPOINT="http://$_th/v1/" "${_kgF[@]}"
-kg 'key gate: -R Tiiny endpoint gets the Tiiny key' keyed 'POST /v1/embeddings' 'auth=Bearer fake-tiiny-key host=tiiny.invalid:8080' \
-    kgreqs DUCKEYE_TIINY_HOST=$_th DUCKEYE_RERANK_ENDPOINT="http://$_th" "${_kgR[@]}"
-kg 'key gate: -F probed Tiiny device gets the Tiiny key' keyed 'POST /v1/chat/completions' 'auth=Bearer fake-tiiny-key host=tiiny.invalid:8080' \
-    kgreqs KG_NOLOCAL=1 DUCKEYE_TIINY_HOST=$_th "${_kgF[@]}"
-kg 'key gate: -R probed Tiiny device gets the Tiiny key' keyed 'POST /v1/embeddings' 'auth=Bearer fake-tiiny-key host=tiiny.invalid:8080' \
-    kgreqs KG_NOLOCAL=1 DUCKEYE_TIINY_HOST=$_th "${_kgR[@]}"
-# More authority forms: only the exact Tiiny host, over plain http://, gets its key.
-# name | DUCKEYE_TIINY_HOST | endpoint
-for _c in "a :80 on the host only|tiiny.invalid:80|http://tiiny.invalid" \
-          "a :80 on the endpoint only|tiiny.invalid|http://tiiny.invalid:80" \
-          "mixed case in the endpoint|$_th|http://TIINY.invalid:8080" \
-          "mixed case in the host variable|TIINY.invalid:8080|http://$_th" \
-          "mixed case in the scheme|$_th|HTTP://$_th" \
-          "a trailing dot in the endpoint|$_th|http://tiiny.invalid.:8080" \
-          "a trailing dot in the host variable|tiiny.invalid.:8080|http://$_th" \
-          "a one-slash http:/ endpoint|$_th|http:/$_th" \
-          "userinfo on the Tiiny host|$_th|http://user@$_th"; do
-  IFS='|' read -r _n _h _e <<<"$_c"
-  kg "key gate: -F $_n gets no Tiiny key" nokey 'POST /' \
-      kgreqs DUCKEYE_TIINY_HOST="$_h" DUCKEYE_LLM_ENDPOINT="$_e" "${_kgF[@]}"
-  kg "key gate: -R $_n gets no Tiiny key" nokey 'POST /' \
-      kgreqs DUCKEYE_TIINY_HOST="$_h" DUCKEYE_RERANK_ENDPOINT="$_e" "${_kgR[@]}"
-done
-# The default socket paths, with the socket variable unset. duckeye has no hook that
-# moves them, so a stub binds the real path, only while nothing is there, and removes
-# only the socket it made. A machine that already has one skips these cases.
-# defreqs ENV... CMD... -- run CMD with no socket variable; print what each stub saw.
-defreqs() { : >"$TMP/kg.log"; : >"$TMP/def.log"
-  "${_kg_env[@]}" env -u DUCKEYE_LLM_SOCKET -u DUCKEYE_RERANK_SOCKET "$@" >/dev/null 2>&1
-  sed 's/^/tcp /' "$TMP/kg.log"; sed 's/^/sock /' "$TMP/def.log"; }
+# The old default socket paths. A stub binds the real path, only while nothing is there,
+# and removes only the socket it made. A machine that already has one skips these cases.
 defstart() { local i; _defsock=$1 _defbusy=
   if [[ -e $1 || -L $1 ]]; then _defbusy=1; return; fi
   : >"$TMP/def.up"
@@ -1668,32 +1519,11 @@ dflt() { local n=$1; shift
   if [[ -n $_defino ]]; then kg "$n" "$@"
   elif [[ -n $_defbusy ]]; then skipping "$n" "$_defsock already exists on this machine"
   else fail=$((fail+1)); printf '  FAIL %s (the stub at %s did not start: %s)\n' "$n" "$_defsock" "$(tail -n 1 "$TMP/def.err")"; fi; }
-_named='auth=Bearer dummy host=other.invalid'
-defstart /tmp/woollama.sock
-dflt 'key gate: -F default socket gets no set key' nokey 'sock POST /api/generate auth=none' \
-    defreqs DUCKEYE_LLM_KEY=dummy "${_kgF[@]}"
-dflt 'key gate: -F openai default socket gets no set key' nokey 'sock POST /v1/chat/completions auth=none' \
-    defreqs DUCKEYE_LLM_API=openai DUCKEYE_LLM_KEY=dummy "${_kgF[@]}"
-for _s in http https; do
-  dflt "key gate: -F named $_s endpoint, not the default socket" keyed 'tcp POST /api/generate' "$_named" \
-      defreqs DUCKEYE_LLM_KEY=dummy DUCKEYE_LLM_ENDPOINT="$_s://other.invalid" "${_kgF[@]}"
-  dflt "key gate: -F openai named $_s endpoint, not the default socket" keyed 'tcp POST /api/generate' "$_named" \
-      defreqs DUCKEYE_LLM_API=openai DUCKEYE_LLM_KEY=dummy DUCKEYE_LLM_ENDPOINT="$_s://other.invalid" "${_kgF[@]}"
-done
-defstop
-defstart /tmp/reranker.sock
-dflt 'key gate: -R default socket gets no set key' nokey 'sock POST /v1/rerank auth=none' \
-    defreqs DUCKEYE_LLM_KEY=dummy "${_kgR[@]}"
-for _s in http https; do
-  dflt "key gate: -R named $_s endpoint, not the default socket" keyed 'tcp POST /v1/rerank' "$_named" \
-      defreqs DUCKEYE_LLM_KEY=dummy DUCKEYE_RERANK_ENDPOINT="$_s://other.invalid" "${_kgR[@]}"
-done
-defstop
 # The key stays off curl's argv, which `ps` shows to every local user, and its header
-# still arrives: both stubs record the Authorization header they receive.
-# argvreqs ENV... CMD... -- run CMD, log each curl argv, print what both stubs saw.
-argvreqs() { : >"$TMP/kg.log"; : >"$TMP/llmsock.log"; : >"$TMP/kg.argv"
-  "${_kg_env[@]}" KG_ARGV="$TMP/kg.argv" "$@" >/dev/null 2>&1; cat "$TMP/kg.log" "$TMP/llmsock.log"; }
+# still arrives: the stub records the Authorization header it receives.
+# argvreqs ENV... CMD... -- run CMD, log each curl argv, print what the stub saw.
+argvreqs() { : >"$TMP/kg.log"; : >"$TMP/kg.argv"
+  "${_kg_env[@]}" KG_ARGV="$TMP/kg.argv" "$@" >/dev/null 2>&1; cat "$TMP/kg.log"; }
 # offargv NAME REQ KEY HOST CMD... -- every request carries KEY to HOST, one of them is
 # REQ, and no curl argv holds KEY. An empty argv log fails: it proves nothing.
 offargv() { local n=$1 req=$2 key=$3 tail="auth=Bearer $3 host=$4" l bad=; shift 4; _run "$@"
@@ -1712,20 +1542,6 @@ kg 'key off argv: -R named endpoint' offargv 'POST /v1/rerank' $_k other.invalid
     argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
 kg 'key off argv: -R named /v1 endpoint' offargv 'POST /v1/embeddings' $_k other.invalid \
     argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid/v1 "${_kgR[@]}"
-socked 'key off argv: -F named ollama socket' offargv 'POST /api/generate' $_k localhost \
-    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_SOCKET="$_sockdir/llm.sock" "${_kgF[@]}"
-socked 'key off argv: -F named openai socket' offargv 'POST /v1/chat/completions' $_k localhost \
-    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_API=openai DUCKEYE_LLM_SOCKET="$_sockdir/llm.sock" "${_kgF[@]}"
-socked 'key off argv: -R named socket' offargv 'POST /v1/rerank' $_k localhost \
-    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_SOCKET="$_sockdir/llm.sock" "${_kgR[@]}"
-# The device probe and the request after it, with a set key and with the discovered one.
-for _key in $_k fake-tiiny-key; do
-  _set=(); [[ $_key == "$_k" ]] && _set=(DUCKEYE_LLM_KEY=$_k)
-  kg "key off argv: -F probed Tiiny device, $_key" offargv 'GET /v1/models' $_key $_th \
-      argvreqs "${_set[@]}" KG_NOLOCAL=1 DUCKEYE_TIINY_HOST=$_th "${_kgF[@]}"
-  kg "key off argv: -R probed Tiiny device, $_key" offargv 'GET /v1/models' $_key $_th \
-      argvreqs "${_set[@]}" KG_NOLOCAL=1 DUCKEYE_TIINY_HOST=$_th "${_kgR[@]}"
-done
 # ---- -F and -R use one HTTP endpoint each. The socket, API and Tiiny settings are gone:
 # a set one refuses (64), names its replacement, and nothing is sent.
 _one=("${_kg_env[@]}" env -u DUCKEYE_LLM_SOCKET -u DUCKEYE_RERANK_SOCKET)
@@ -1776,7 +1592,6 @@ defstop
 no_leak 'duckeye passes curl no socket'    '--unix-socket' cat "$DUCKEYE"
 no_leak 'duckeye reads no Tiiny key file'  'tiiny-pcsvr'   cat "$DUCKEYE"
 kill "$_kgd" 2>/dev/null; wait "$_kgd" 2>/dev/null
-kill "$_llmd" 2>/dev/null; wait "$_llmd" 2>/dev/null
 has 'outline --json'            '"title":"Alpha"' $DUCKEYE -T --json "$TMP/doc.md"
 has 'section --json'              '"element_type":"heading"' $DUCKEYE -S Alpha --json "$TMP/doc.md"
 

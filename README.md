@@ -537,7 +537,7 @@ no `list_item` for `-Q li` to find. That is a property of the file, not the quer
 2. **Local cross-encoder semantic re-ranking (`-R, --rank`)** via `Qwen3-Reranker-0.6B`, scoring matching candidates and filtering noise with score thresholds (`--threshold`) and top-k limits (`--top-k`).
 3. **Machine-readable structured JSON serialization (`--json`)** for AI agent workflows and MCP servers.
 
-Inference is decoupled and communicates with local daemons via Unix domain sockets (`/tmp/woollama.sock`, `/tmp/reranker.sock`) or HTTP endpoints (`http://localhost:11434`, `http://localhost:8001`, or `$DUCKEYE_LLM_ENDPOINT` / `$DUCKEYE_RERANK_ENDPOINT`), ensuring zero cold-start latency when running standard queries.
+Inference is decoupled: `-F` and `-R` each use one HTTP endpoint, an OpenAI- or Ollama-compatible server for `-F` and a rerank or embeddings server for `-R` (`$DUCKEYE_LLM_ENDPOINT` / `$DUCKEYE_RERANK_ENDPOINT`, default `http://localhost:11434` and `http://localhost:8001`). Standard queries contact neither.
 
 ### 1. Code Intelligence (Tree-sitter ASTs via `sitting_duck`)
 
@@ -608,9 +608,9 @@ $ duckeye -F "major section headings" architecture.md
 Score document sections against procedural or semantic criteria:
 
 ```console
-$ duckeye -R "cross-encoder inference and socket daemon" architecture.md
-─── [0.96] architecture.md:7 (paragraph: Leverages local cross-encoders over Unix sockets to re-rank structural candidate slices.) ───
-Leverages local cross-encoders over Unix sockets to re-rank structural candidate slices.
+$ duckeye -R "cross-encoder inference server" architecture.md
+─── [0.96] architecture.md:7 (paragraph: Leverages local cross-encoders over HTTP to re-rank structural candidate slices.) ───
+Leverages local cross-encoders over HTTP to re-rank structural candidate slices.
 ```
 
 **Structured outlines (`-T --json`):**
@@ -865,13 +865,11 @@ it to `DUCKEYE_EXTS`.
 | `DUCKEYE_COMMUNITY` | `--init` installs these from the community repo |
 | `DUCKEYE_THEME` | `dark` or `light` theme override (default: auto-detected with 50ms probe) |
 | `DUCKEYE_AGENT` | pass DuckDB's agent mode through instead of clearing it (default: off; `0`/`no`/`false`/`off` also off; needs DuckDB 2.0+) |
-| `DUCKEYE_LLM_SOCKET` | Unix socket path for ASTCSS compiler daemon (default `/tmp/woollama.sock`, only when the endpoint variable is empty too) |
-| `DUCKEYE_LLM_API` | Request shape `-F` sends to a socket: `ollama` (default, `/api/generate`) or `openai` (`/v1/chat/completions`); `-F` sends a socket a Bearer token only from `DUCKEYE_LLM_KEY` or `DUCKEYE_API_KEY`, and only when `DUCKEYE_LLM_SOCKET` is set |
-| `DUCKEYE_LLM_ENDPOINT` | HTTP endpoint URL for ASTCSS compiler (e.g. `http://localhost:11434`) |
-| `DUCKEYE_RERANK_SOCKET` | Unix socket path for cross-encoder reranker daemon (default `/tmp/reranker.sock`, only when the endpoint variable is empty too) |
-| `DUCKEYE_RERANK_ENDPOINT` | HTTP endpoint URL for cross-encoder reranker (e.g. `http://localhost:8001`) |
-| `DUCKEYE_TIINY_HOST` | `<host>[:<port>]` of a Tiiny Pocket (default: none, no probe; a lowercase `http://` prefix is accepted, any other form refuses). `-F` and `-R` probe `http://<host>/v1` only when no socket file exists, the endpoint variable is empty, the local default port (11434 for `-F`, 8001 for `-R`) does not answer, and a key is found. An endpoint for the device itself needs `/v1`, such as `http://<device>/v1`, unless its host equals this |
-| `DUCKEYE_LLM_KEY` / `DUCKEYE_API_KEY` | Bearer token for `-F` and `-R`. Goes only to an endpoint, socket or `DUCKEYE_TIINY_HOST` you name: the default local ports and default socket paths get no key. A discovered Tiiny key goes only to `http://<DUCKEYE_TIINY_HOST>` |
+| `DUCKEYE_LLM_ENDPOINT` | HTTP server for `-F` (default `http://localhost:11434`). A URL with `/v1` is OpenAI-shaped (`/chat/completions`); anything else is Ollama-shaped (`/api/generate`) |
+| `DUCKEYE_LLM_MODEL` | Model name for `-F` |
+| `DUCKEYE_RERANK_ENDPOINT` | HTTP server for `-R` (default `http://localhost:8001`). A URL with `/v1` gets `/embeddings`; anything else gets `<endpoint>/v1/rerank` |
+| `DUCKEYE_RERANK_MODEL` | Model name for `-R` |
+| `DUCKEYE_LLM_KEY` / `DUCKEYE_API_KEY` | Bearer token for `-F` and `-R`. Goes only to an endpoint you set: a default gets no key |
 | `COLUMNS` | overrides terminal column width for table rendering and profiling |
 
 ## Tests

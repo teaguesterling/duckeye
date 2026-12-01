@@ -1655,6 +1655,23 @@ kg 'R1: http://host with no key does not warn' keywarn '' "POST $_kF" \
     DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
 kg 'R1: the default endpoint drops the key and does not warn' keywarn '' "POST $_kF" \
     DUCKEYE_LLM_KEY=$_k "${_kgF[@]}"
+# R1b: DUCKEYE_LOCAL_HOSTS names hosts that count as local over http://. Shell globs, no case.
+_kL() { kg "R1b: $1" keywarn "$2" "POST $_kF" DUCKEYE_LLM_KEY=$_k DUCKEYE_LOCAL_HOSTS="$3" DUCKEYE_LLM_ENDPOINT="$4" "${_kgF[@]}"; }
+_kL 'a listed glob host does not warn' '' '*.home.arpa' http://nas.home.arpa/x
+_kL 'a listed host in capitals does not warn' '' '*.home.arpa' HTTP://NAS.HOME.ARPA
+_kL 'a listed host with a port does not warn' '' '*.home.arpa' http://nas.home.arpa:8080
+_kL 'the bare domain is not matched by *.domain' home.arpa '*.home.arpa' http://home.arpa
+_kL 'a longer name is not matched' nas.home.arpa.evil.invalid '*.home.arpa' http://nas.home.arpa.evil.invalid
+_kL 'an unlisted host still warns' other.invalid '*.home.arpa' http://other.invalid
+_kL 'two patterns by space: first' '' '*.home.arpa box.invalid' http://x.home.arpa
+_kL 'two patterns by space: second' '' '*.home.arpa box.invalid' http://box.invalid
+_kL 'two patterns by comma: first' '' '*.home.arpa,box.invalid' http://x.home.arpa
+_kL 'two patterns by comma: second' '' '*.home.arpa,box.invalid' http://box.invalid
+_kL 'a pattern is a glob, not a regex' x.invalid '.*' http://x.invalid
+_kL 'an empty list matches nothing' other.invalid '' http://other.invalid
+_kL 'a pattern never affects https' '' '*.home.arpa' https://other.invalid
+kg 'R1b: unset, a .home.arpa host warns' keywarn nas.home.arpa "POST $_kF" \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://nas.home.arpa "${_kgF[@]}"
 # F1 and F3 use a stub curl that logs, so there is no TCP stub. KEYENV gets curl's env.
 mkdir -p "$TMP/keybin"
 cat >"$TMP/keybin/curl" <<'SHEOF'

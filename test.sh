@@ -443,6 +443,45 @@ has     'reader composes with -S'         'More body.'         $DUCKEYE --reader
 # A page that is all chrome is an empty document, not a missing one.
 printf '<html><body><nav><p>only menu</p></nav></body></html>\n' >"$TMP/allchrome.html"
 ok      'reader on an all-chrome page'    bash -c "[[ \$($DUCKEYE --reader -t blocks '$TMP/allchrome.html') == '[]' ]]"
+# The same page with real links and text, from duckeye-android's chrome-only fixture.
+# Measured at 27a609a (the macro this replaced): empty page, rc 0; -t blocks [] rc 0;
+# -T "no headings" rc 1. A bare list() over panduck's zero rows would give NULL.
+printf '<html><body><nav><a href="/">Home</a></nav><aside><p>Sign in here</p></aside></body></html>\n' >"$TMP/chrome-only.html"
+ok      'all-chrome: --reader exits 0'        $DUCKEYE --reader "$TMP/chrome-only.html"
+ok      'all-chrome: --reader prints nothing' bash -c "[[ -z \$($DUCKEYE --reader '$TMP/chrome-only.html') ]]"
+ok      'all-chrome: -t blocks is []'         bash -c "[[ \$($DUCKEYE --reader -t blocks '$TMP/chrome-only.html') == '[]' ]]"
+says_only 'all-chrome: -T says no headings, rc 1' 1 'duckeye: no headings in chrome-only.html' \
+    $DUCKEYE --reader -T "$TMP/chrome-only.html"
+# Landmarks nested the other way round: <nav> and <aside> INSIDE <main> go, <header> and
+# <footer> OUTSIDE it go, and the rest of <main> stays, either side of the removed spans.
+# Measured identical at 27a609a (old duckeye rules) and at the panduck rewrite.
+cat >"$TMP/landmarks.html" <<'HTML'
+<html><head><title>Landmarks</title></head><body>
+<header><h2>Outer banner</h2></header>
+<main><h1>Main title</h1><p>Main body.</p><nav><p>Inner menu</p></nav><aside><p>Inner rail</p></aside><p>Main tail.</p></main>
+<footer><p>Outer footer</p></footer>
+</body></html>
+HTML
+has     'landmarks: main body stays'          'Main body.'    $DUCKEYE --reader "$TMP/landmarks.html"
+has     'landmarks: text after the aside stays' 'Main tail.'  $DUCKEYE --reader "$TMP/landmarks.html"
+no_leak 'landmarks: nav inside main goes'     'Inner menu'    $DUCKEYE --reader "$TMP/landmarks.html"
+no_leak 'landmarks: aside inside main goes'   'Inner rail'    $DUCKEYE --reader "$TMP/landmarks.html"
+no_leak 'landmarks: header outside main goes' 'Outer banner'  $DUCKEYE --reader "$TMP/landmarks.html"
+no_leak 'landmarks: footer outside main goes' 'Outer footer'  $DUCKEYE --reader "$TMP/landmarks.html"
+# A panduck without doc_reader_blocks (before v0.10.0) must give one clear line, not a
+# SQL Catalog Error. The shim hides the function by renaming it in the SQL it is given.
+mkdir -p "$TMP/noreader"
+cat >"$TMP/noreader/duckdb" <<SHIM
+#!/usr/bin/env bash
+args=(); for a in "\$@"; do args+=("\${a//doc_reader_blocks/doc_reader_blocks_hidden}"); done
+exec '$(command -v duckdb)' "\${args[@]}"
+SHIM
+chmod +x "$TMP/noreader/duckdb"
+says_only 'reader on an old panduck says so, exit 2' 2 \
+    'duckeye: --reader needs panduck 0.10.0 or later (doc_reader_blocks); run `duckeye --update`' \
+    env PATH="$TMP/noreader:$PATH" $DUCKEYE --reader "$TMP/chrome.html"
+# Without --reader the same shim changes nothing.
+has     'old panduck: no --reader still reads' 'Article body text.' env PATH="$TMP/noreader:$PATH" $DUCKEYE "$TMP/chrome.html"
 # Source code has no page chrome. Several files number their blocks per file, and
 # --reader must not reorder them.
 mkdir -p "$TMP/rcode"; printf 'x = 1\n' >"$TMP/rcode/a.py"; printf 'y = 2\n' >"$TMP/rcode/b.py"

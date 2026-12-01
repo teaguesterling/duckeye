@@ -730,6 +730,7 @@ key_preflight() { local +x k=$1 ep=$2 v h
   [[ -n ${1:-} ]] || die "cannot read the curl version; a key needs curl 7.55 or newer" 1
   (( $1 > 7 || ( $1 == 7 && $2 >= 55 ) )) ||
     die "a key needs curl 7.55 or newer to send it off the command line; this is curl $1.$2" 1
+  ep=${ep,,}   # the scheme and the host name are case-insensitive; curl accepts HTTP://
   [[ $ep == http://* ]] || return 0
   h=${ep#http://}; h=${h%%/*}; h=${h##*@}
   if [[ $h == \[*\]* ]]; then h=${h%%\]*}; h=${h#\[}; else h=${h%%:*}; fi

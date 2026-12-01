@@ -450,7 +450,7 @@ printf '<html><body><nav><a href="/">Home</a></nav><aside><p>Sign in here</p></a
 ok      'all-chrome: --reader exits 0'        $DUCKEYE --reader "$TMP/chrome-only.html"
 ok      'all-chrome: --reader prints nothing' bash -c "[[ -z \$($DUCKEYE --reader '$TMP/chrome-only.html') ]]"
 ok      'all-chrome: -t blocks is []'         bash -c "[[ \$($DUCKEYE --reader -t blocks '$TMP/chrome-only.html') == '[]' ]]"
-says_only 'all-chrome: -T says no headings, rc 1' 1 'duckeye: no headings in chrome-only.html' \
+says_only 'all-chrome: -T says no headings, rc 1' 1 "duckeye: no headings in $TMP/chrome-only.html" \
     $DUCKEYE --reader -T "$TMP/chrome-only.html"
 # Landmarks nested the other way round: <nav> and <aside> INSIDE <main> go, <header> and
 # <footer> OUTSIDE it go, and the rest of <main> stays, either side of the removed spans.

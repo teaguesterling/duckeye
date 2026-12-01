@@ -2478,7 +2478,18 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM ast_select_from('__ast', '$(
       # printed a one-line document once per match and dragged a nested match's siblings
       # along. With peek := 'full' a pair's peek is exactly its key and value.
       stmt_text="duckeye_source_lines(r.peek, s.start_line, s.end_line)"
-      [[ -n $data_ast ]] && stmt_text="s.peek"
+      if [[ -n $data_ast ]]; then
+        stmt_text="s.peek"
+        # #key matches the KEY's scalar, and YAML matches it twice (plain_scalar and
+        # string_scalar). Swap each match for the deepest pair that holds it: one row
+        # per pair, so a pair never prints twice.
+        premacro+="ALTER TABLE __sel RENAME TO __sel0;
+CREATE OR REPLACE TEMP TABLE __sel AS
+  SELECT DISTINCT ON (p.node_id) p.* FROM __sel0 m JOIN __ast p
+    ON p.file_path = m.file_path AND p.type IN ('pair', 'block_mapping_pair', 'flow_pair')
+   AND p.node_id < m.node_id AND m.node_id <= p.node_id + p.descendant_count
+  QUALIFY p.node_id = max(p.node_id) OVER (PARTITION BY m.file_path, m.node_id); "
+      fi
       doc="SELECT CASE
   WHEN (SELECT coalesce(bool_and(is_definition(semantic_type) AND is_construct(flags) AND name IS NOT NULL), true) FROM __sel)
   THEN (SELECT list(block) FROM ast_to_blocks_from('__sel'))

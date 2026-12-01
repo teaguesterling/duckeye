@@ -213,7 +213,7 @@ duckeye -S Results -t md paper.docx > results.md
 # Query AST definitions programmatically
 duckeye -Q '.func#process' -t md src/worker.rs
 
-# Find a key in YAML or JSON: each match prints as its source lines, key and value
+# Find a key in YAML or JSON with #key (a bare word matches nothing): each match prints its own key and value
 duckeye -Q '#strength' config.yaml
 ```
 

@@ -340,7 +340,8 @@ Options:
   -Q, --select SEL       query by CSS selector. Code: .func, .class#Name,
                          .func:async. Documents: heading, li, h2, code[language=sh],
                          list > list_item -- HTML type names are accepted as aliases
-                         YAML and JSON: a key name, #strength -- each match prints as its source lines
+                         YAML and JSON: #key picks a key, e.g. #strength (a bare word matches nothing) --
+                         each match prints its own key and value
   -F, --find QUERY       natural language query compiled to ASTCSS or document selector
   -R, --rank EXPR        re-rank matching sections or code blocks with a cross-encoder
       --threshold SCORE  minimum acceptable rank score cutoff (default: 0.0 with --top-k, else 0.70)
@@ -2471,10 +2472,17 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM ast_select_from('__ast', '$(
       # is already inside its ancestor's text. A statement prints as the WHOLE source
       # lines it spans, cut from the file's root text, so its first line keeps its
       # indentation and its block can carry file line numbers (#14).
+      #
+      # YAML and JSON (data_ast) print the match's OWN text instead (#54). read_ast gives a
+      # pair start_line and end_line only -- no column, no byte offset -- so whole lines
+      # printed a one-line document once per match and dragged a nested match's siblings
+      # along. With peek := 'full' a pair's peek is exactly its key and value.
+      stmt_text="duckeye_source_lines(r.peek, s.start_line, s.end_line)"
+      [[ -n $data_ast ]] && stmt_text="s.peek"
       doc="SELECT CASE
   WHEN (SELECT coalesce(bool_and(is_definition(semantic_type) AND is_construct(flags) AND name IS NOT NULL), true) FROM __sel)
   THEN (SELECT list(block) FROM ast_to_blocks_from('__sel'))
-  ELSE (SELECT flatten(list(duckeye_code_at(s.language, duckeye_source_lines(r.peek, s.start_line, s.end_line), s.start_line)
+  ELSE (SELECT flatten(list(duckeye_code_at(s.language, $stmt_text, s.start_line)
                             ORDER BY s.file_path, s.start_line, s.node_id))
         FROM __sel s JOIN (SELECT file_path, peek FROM __ast WHERE depth = 0) r ON r.file_path = s.file_path
         WHERE NOT EXISTS (SELECT 1 FROM __sel p WHERE p.file_path = s.file_path

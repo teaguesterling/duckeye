@@ -1484,7 +1484,7 @@ cat >"$TMP/kgbin/curl" <<'SHEOF'
 #!/usr/bin/env bash
 [[ -z ${KG_ARGV:-} ]] || printf '%s\n' "$*" >>"$KG_ARGV"
 a=()
-for x; do a+=("${x/#https:\/\//http://}"); done
+for x; do a+=("${x/#[Hh][Tt][Tt][Pp][Ss]:\/\//http://}"); done
 exec "$KG_CURL" --noproxy '*' --connect-to "::127.0.0.1:$KG_PORT" "${a[@]}"
 SHEOF
 chmod +x "$TMP/kgbin/curl"
@@ -1632,6 +1632,124 @@ dflt 'no socket: -R ignores a socket at the old default path' nosock \
 defstop
 no_leak 'duckeye passes curl no socket'    '--unix-socket' cat "$DUCKEYE"
 no_leak 'duckeye reads no Tiiny key file'  'tiiny-pcsvr'   cat "$DUCKEYE"
+# ---- key residuals. R1: a key over http:// to a host that is not loopback prints one
+# warning and the request still runs. F1: no variable that holds the key is exported to
+# curl, even when the caller exported one of that name. F3: curl older than 7.55 cannot
+# read `-H @file`, so a keyed run refuses before any request.
+# keywarn NAME HOST REQ ENV... CMD... -- HOST empty: stderr has no key warning. Else it
+# has exactly one, naming HOST, no userinfo. Both ways the request REQ still arrives.
+keywarn() { local n=$1 host=$2 req=$3 c bad=; shift 3
+  : >"$TMP/kg.log"; _run "${_kg_env[@]}" "$@"
+  c=$(grep -c 'unencrypted' <<<"$_err" || true)
+  if [[ -z $host ]]; then [[ $c == 0 ]] || bad="a warning was printed: ${_err:0:120}"
+  else [[ $c == 1 && $_err == *"unencrypted to $host"* ]] || bad="want one warning naming $host, stderr ${_err:0:160}"; fi
+  [[ $_err != *'u@'* ]] || bad="${bad:+$bad; }userinfo in the warning"
+  [[ $(<"$TMP/kg.log") == *"$req"* ]] || bad="${bad:+$bad; }request not sent: $(<"$TMP/kg.log")"
+  if [[ -z $bad ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (%s)\n' "$n" "$bad"; fi; }
+_kF=/api/generate
+for _h in other.invalid 192.168.1.5:8080 localhost.evil.invalid 127.0.0.1.evil.invalid; do
+  kg "R1: -F http://$_h with a key warns" keywarn "${_h%%:*}" "POST $_kF" \
+      DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://$_h "${_kgF[@]}"
+done
+kg 'R1: -F http://u@host with a key warns, without the userinfo' keywarn other.invalid "POST $_kF" \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://u@other.invalid "${_kgF[@]}"
+for _s in HTTP Http hTtP; do
+  kg "R1: -F $_s://host with a key warns" keywarn other.invalid "POST $_kF" \
+      DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=$_s://other.invalid "${_kgF[@]}"
+done
+kg 'R1: -R http://host with a key warns' keywarn other.invalid 'POST /v1/rerank' \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+kg 'R1: -R http://host/v1 with a key warns' keywarn other.invalid 'POST /v1/embeddings' \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid/v1 "${_kgR[@]}"
+for _h in localhost localhost:11434 127.0.0.1 127.0.0.5:9 '[::1]:9'; do
+  kg "R1: -F http://$_h with a key does not warn" keywarn '' "POST $_kF" \
+      DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://$_h "${_kgF[@]}"
+done
+kg 'R1: -F https:// with a key does not warn' keywarn '' "POST $_kF" \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=https://other.invalid "${_kgF[@]}"
+kg 'R1: -F HTTPS:// with a key does not warn' keywarn '' "POST $_kF" \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=HTTPS://other.invalid "${_kgF[@]}"
+for _h in HTTP://LOCALHOST HTTP://127.0.0.1 HTTP://LocalHost:11434; do
+  kg "R1: -F $_h with a key does not warn" keywarn '' "POST $_kF" \
+      DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=$_h "${_kgF[@]}"
+done
+kg 'R1: -R https:// with a key does not warn' keywarn '' 'POST /v1/rerank' \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=https://other.invalid "${_kgR[@]}"
+kg 'R1: http://host with no key does not warn' keywarn '' "POST $_kF" \
+    DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+kg 'R1: the default endpoint drops the key and does not warn' keywarn '' "POST $_kF" \
+    DUCKEYE_LLM_KEY=$_k "${_kgF[@]}"
+# R1b: DUCKEYE_LOCAL_HOSTS names hosts that count as local over http://. Shell globs, no case.
+_kL() { kg "R1b: $1" keywarn "$2" "POST $_kF" DUCKEYE_LLM_KEY=$_k DUCKEYE_LOCAL_HOSTS="$3" DUCKEYE_LLM_ENDPOINT="$4" "${_kgF[@]}"; }
+_kL 'a listed glob host does not warn' '' '*.home.arpa' http://nas.home.arpa
+_kL 'a listed host in capitals does not warn' '' '*.home.arpa' HTTP://NAS.HOME.ARPA
+_kL 'a listed host with a port does not warn' '' '*.home.arpa' http://nas.home.arpa:8080
+_kL 'the bare domain is not matched by *.domain' home.arpa '*.home.arpa' http://home.arpa
+_kL 'a longer name is not matched' nas.home.arpa.evil.invalid '*.home.arpa' http://nas.home.arpa.evil.invalid
+_kL 'an unlisted host still warns' other.invalid '*.home.arpa' http://other.invalid
+_kL 'two patterns by space: first' '' '*.home.arpa box.invalid' http://x.home.arpa
+_kL 'two patterns by space: second' '' '*.home.arpa box.invalid' http://box.invalid
+_kL 'two patterns by comma: first' '' '*.home.arpa,box.invalid' http://x.home.arpa
+_kL 'two patterns by comma: second' '' '*.home.arpa,box.invalid' http://box.invalid
+_kL 'a pattern is a glob, not a regex' x.invalid '.*' http://x.invalid
+_kL 'an empty list matches nothing' other.invalid '' http://other.invalid
+_kL 'a pattern never affects https' '' '*.home.arpa' https://other.invalid
+kg 'R1b: unset, a .home.arpa host warns' keywarn nas.home.arpa "POST $_kF" \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://nas.home.arpa "${_kgF[@]}"
+# F1 and F3 use a stub curl that logs, so there is no TCP stub. KEYENV gets curl's env.
+mkdir -p "$TMP/keybin"
+cat >"$TMP/keybin/curl" <<'SHEOF'
+#!/usr/bin/env bash
+if [[ ${1:-} == --version ]]; then printf 'curl %s (stub)\n' "${KEY_CURL_VERSION:-8.0.0}"; exit 0; fi
+env >>"$KEY_ENV"; printf 'request\n' >>"$KEY_REQS"
+printf '{"response":"h2"}'
+SHEOF
+chmod +x "$TMP/keybin/curl"
+_key_env=("${_llm_env[@]}" PATH="$TMP/keybin:$PATH" KEY_ENV="$TMP/key.env" KEY_REQS="$TMP/key.reqs")
+# keyenv NAME ENV... CMD... -- the stub curl ran, and the key is in its environment only
+# as DUCKEYE_LLM_KEY, the caller's own variable. A variable duckeye set is a leak.
+keyenv() { local n=$1 bad=; shift; : >"$TMP/key.env"; : >"$TMP/key.reqs"
+  _run "${_key_env[@]}" "$@"
+  [[ -s $TMP/key.reqs ]] || bad='the stub curl was never called'
+  grep -q '^DUCKEYE_LLM_KEY=' "$TMP/key.env" || bad="${bad:+$bad; }the stub env dump has no DUCKEYE_LLM_KEY"
+  if [[ $(grep -v '^DUCKEYE_LLM_KEY=' "$TMP/key.env") == *"$_k"* ]]; then
+    bad="${bad:+$bad; }the key is in curl's environment as $(grep -v '^DUCKEYE_LLM_KEY=' "$TMP/key.env" | grep -F "$_k" | cut -d= -f1 | tr '\n' ' ')"; fi
+  if [[ -z $bad ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (%s)\n' "$n" "$bad"; fi; }
+_exp=(k=caller sock_key=caller key=caller curl_key=caller)
+kg 'F1: -F with k, key and sock_key exported by the caller: curl does not see the key' keyenv \
+    "${_exp[@]}" DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=https://other.invalid "${_kgF[@]}"
+kg 'F1: -R with k, key and sock_key exported by the caller: curl does not see the key' keyenv \
+    "${_exp[@]}" DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=https://other.invalid "${_kgR[@]}"
+# keyold NAME VERSION ENV... CMD... -- a keyed run on curl VERSION. Exit non-zero, a
+# message that names 7.55, and the stub saw no request.
+keyold() { local n=$1 v=$2 bad=; shift 2; : >"$TMP/key.env"; : >"$TMP/key.reqs"
+  _run "${_key_env[@]}" KEY_CURL_VERSION="$v" "$@"
+  (( _rc != 0 )) || bad='exit 0'
+  [[ $_err == *7.55* ]] || bad="${bad:+$bad; }no message naming 7.55: ${_err:0:120}"
+  [[ ! -s $TMP/key.reqs ]] || bad="${bad:+$bad; }a request was sent"
+  if [[ -z $bad ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (%s)\n' "$n" "$bad"; fi; }
+kg 'F3: -F with a key on curl 7.54.0 refuses and sends nothing' keyold 7.54.0 \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=https://other.invalid "${_kgF[@]}"
+kg 'F3: -R with a key on curl 7.54.0 refuses and sends nothing' keyold 7.54.0 \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=https://other.invalid "${_kgR[@]}"
+kg 'F3: -F with a key on curl 7.9.0 refuses (the compare is numeric)' keyold 7.9.0 \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=https://other.invalid "${_kgF[@]}"
+kg 'F3: -F with a key on curl 7.55.0 sends the request' keyenv \
+    KEY_CURL_VERSION=7.55.0 DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=https://other.invalid "${_kgF[@]}"
+kg 'F3: -F with a key on curl 10.0.0 sends the request' keyenv \
+    KEY_CURL_VERSION=10.0.0 DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=https://other.invalid "${_kgF[@]}"
+keynokey() { local n=$1; shift; : >"$TMP/key.env"; : >"$TMP/key.reqs"
+  _run "${_key_env[@]}" KEY_CURL_VERSION=7.54.0 "$@"
+  if [[ -s $TMP/key.reqs ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (no request; stderr %q)\n' "$n" "${_err:0:120}"; fi; }
+# No key, old curl: nothing needs `-H @file`, so the request goes.
+kg 'F3: -F without a key on curl 7.54.0 sends the request' keynokey \
+    DUCKEYE_LLM_ENDPOINT=https://other.invalid "${_kgF[@]}"
+has 'F3: README states the curl minimum'       '7.55' cat README.md
+has 'F3: installation.md states the curl minimum' '7.55' cat docs/installation.md
 kill "$_kgd" 2>/dev/null; wait "$_kgd" 2>/dev/null
 has 'outline --json'            '"title":"Alpha"' $DUCKEYE -T --json "$TMP/doc.md"
 has 'section --json'              '"element_type":"heading"' $DUCKEYE -S Alpha --json "$TMP/doc.md"

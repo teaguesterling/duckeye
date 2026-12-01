@@ -736,7 +736,7 @@ key_preflight() { local +x k=$1 ep=$2 v h
     die "a key needs curl 7.55 or newer to send it off the command line; this is curl $1.$2" 1
   ep=${ep,,}   # the scheme and the host name are case-insensitive; curl accepts HTTP://
   [[ $ep == http://* ]] || return 0
-  h=${ep#http://}; h=${h%%/*}; h=${h##*@}
+  h=${ep#http://}; h=${h%%[/?#]*}; h=${h##*@}
   if [[ $h == \[*\]* ]]; then h=${h%%\]*}; h=${h#\[}; else h=${h%%:*}; fi
   [[ $h == localhost || $h == ::1 || $h =~ ^127(\.[0-9]+){3}$ ]] && return 0
   # DUCKEYE_LOCAL_HOSTS: glob patterns (space or comma separated) for hosts that count as

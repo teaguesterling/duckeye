@@ -869,7 +869,7 @@ it to `DUCKEYE_EXTS`.
 | `DUCKEYE_LLM_MODEL` | Model name for `-F` |
 | `DUCKEYE_RERANK_ENDPOINT` | HTTP server for `-R` (default `http://localhost:8001`). A URL with `/v1` gets `/embeddings`; anything else gets `<endpoint>/v1/rerank` |
 | `DUCKEYE_RERANK_MODEL` | Model name for `-R` |
-| `DUCKEYE_LLM_KEY` / `DUCKEYE_API_KEY` | Bearer token for `-F` and `-R`. Goes only to an endpoint you set: a default gets no key |
+| `DUCKEYE_LLM_KEY` / `DUCKEYE_API_KEY` | Bearer token for `-F` and `-R`. Goes only to an endpoint you set: a default gets no key. Needs curl 7.55 or newer (an older curl refuses). Over `http://` to a host that is not loopback, duckeye warns that the key goes unencrypted, and sends it |
 | `COLUMNS` | overrides terminal column width for table rendering and profiling |
 
 ## Tests

@@ -471,6 +471,10 @@ Env:
                      model name for -R
   DUCKEYE_LLM_KEY    Bearer token for -F and -R (or DUCKEYE_API_KEY). Sent only to
                      an endpoint you set, never to a default.
+  DUCKEYE_LOCAL_HOSTS
+                     host patterns that count as local, so a key over http:// to
+                     them gets no warning. Globs, split by spaces or commas, no
+                     case: DUCKEYE_LOCAL_HOSTS='*.home.arpa box.invalid'
   The old socket, DUCKEYE_LLM_API and DUCKEYE_TIINY_HOST settings are gone. With
   any of them set, -F and -R exit 64 and name the replacement.
   DUCKEYE_OFFICIAL   --init installs these from the core repo
@@ -715,15 +719,40 @@ gone_setting() {
 # curl_key KEY ARGS... -- curl ARGS, with a non-empty KEY as the Bearer header. curl
 # reads that header from a pipe (-H @file, curl 7.55+), because `ps` shows an argv to
 # every local user. printf is a builtin, so the key is on no argv there either.
-curl_key() { local k=$1; shift
+curl_key() { local +x k=$1; shift
   if [[ -n $k ]]; then curl -H @<(printf 'Authorization: Bearer %s\n' "$k") "$@"
   else curl "$@"; fi; }
+
+# key_preflight KEY ENDPOINT -- run before a keyed request. The key travels as `-H @file`,
+# which curl reads from 7.55: an older curl sends no key and says nothing, so refuse.
+# A key over http:// to a host that is not loopback crosses the network in clear text:
+# warn once, and still send (a home-network endpoint is a real use).
+key_preflight() { local +x k=$1 ep=$2 v h
+  [[ -n $k ]] || return 0
+  v=$(curl --version 2>/dev/null | sed -n '1s/^curl \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+  set -- $v
+  [[ -n ${1:-} ]] || die "cannot read the curl version; a key needs curl 7.55 or newer" 1
+  (( $1 > 7 || ( $1 == 7 && $2 >= 55 ) )) ||
+    die "a key needs curl 7.55 or newer to send it off the command line; this is curl $1.$2" 1
+  ep=${ep,,}   # the scheme and the host name are case-insensitive; curl accepts HTTP://
+  [[ $ep == http://* ]] || return 0
+  h=${ep#http://}; h=${h%%/*}; h=${h##*@}
+  if [[ $h == \[*\]* ]]; then h=${h%%\]*}; h=${h#\[}; else h=${h%%:*}; fi
+  [[ $h == localhost || $h == ::1 || $h =~ ^127(\.[0-9]+){3}$ ]] && return 0
+  # DUCKEYE_LOCAL_HOSTS: glob patterns (space or comma separated) for hosts that count as
+  # local. A glob, never a regex; an empty list matches nothing. $h is already lower case.
+  local pat; local -a pats; IFS=$' \t\n,' read -ra pats <<<"${DUCKEYE_LOCAL_HOSTS:-}"
+  for pat in ${pats[@]+"${pats[@]}"}; do
+    [[ -n $pat ]] || continue
+    pat=${pat,,}; [[ $h == $pat ]] && return 0
+  done
+  printf 'duckeye: warning: the key goes unencrypted to %s (http://); use https:// to protect it\n' "$h" >&2; }
 
 compile_astcss() {
   local query=$1 dialect=${2:-auto}
   local endpoint=${DUCKEYE_LLM_ENDPOINT:-}
   local model=${DUCKEYE_LLM_MODEL:-}
-  local key=${DUCKEYE_LLM_KEY:-${DUCKEYE_API_KEY:-}}
+  local +x key=${DUCKEYE_LLM_KEY:-${DUCKEYE_API_KEY:-}}
   # A key goes only to an endpoint you name: the default local port gets none.
   [[ -n $endpoint ]] || { endpoint=http://localhost:11434; key=; }
   # Initialised, not just declared: `set -u` is on, and when the endpoint does not answer
@@ -739,6 +768,7 @@ compile_astcss() {
     return 0
   fi
 
+  key_preflight "$key" "$endpoint"
   # A URL with /v1 is OpenAI-shaped; anything else is Ollama-shaped.
   if [[ $endpoint == *"/v1"* ]]; then
     payload=$(printf '{"model":"%s","messages":[{"role":"system","content":"You are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs or document blocks (e.g. .func#name, .class#name, h2, p, li, blockquote). Emit ONLY the bare CSS selector, with no quotes, markdown, or explanation.\\nLanguage: %s"},{"role":"user","content":"%s"}],"max_tokens":50,"chat_template_kwargs":{"enable_thinking":false}}' "${model:-default}" "$dialect" "$query")
@@ -766,7 +796,7 @@ rerank_candidates() {
   local query=$1 threshold=$2 topk=$3 cand_file=$4
   local endpoint=${DUCKEYE_RERANK_ENDPOINT:-}
   local model=${DUCKEYE_RERANK_MODEL:-}
-  local key=${DUCKEYE_LLM_KEY:-${DUCKEYE_API_KEY:-}}
+  local +x key=${DUCKEYE_LLM_KEY:-${DUCKEYE_API_KEY:-}}
   # A key goes only to an endpoint you name: the default local port gets none.
   [[ -n $endpoint ]] || { endpoint=http://localhost:8001; key=; }
   local payload_file=$tmp/rerank_payload.json resp_file=$tmp/scored.json
@@ -778,6 +808,8 @@ rerank_candidates() {
     printf '%s' "$DUCKEYE_MOCK_RERANK" >"$resp_file"
     return 0
   fi
+
+  key_preflight "$key" "$endpoint"
 
   if [[ $endpoint == *"/v1"* ]]; then
     local ep_clean="${endpoint%/}"

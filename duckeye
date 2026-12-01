@@ -340,6 +340,7 @@ Options:
   -Q, --select SEL       query by CSS selector. Code: .func, .class#Name,
                          .func:async. Documents: heading, li, h2, code[language=sh],
                          list > list_item -- HTML type names are accepted as aliases
+                         YAML and JSON: a key name, #strength -- each match prints as its source lines
   -F, --find QUERY       natural language query compiled to ASTCSS or document selector
   -R, --rank EXPR        re-rank matching sections or code blocks with a cross-encoder
       --threshold SCORE  minimum acceptable rank score cutoff (default: 0.0 with --top-k, else 0.70)
@@ -1320,8 +1321,20 @@ is_data_file() {
   return 1
 }
 
+# -Q on YAML or JSON reads the file as a syntax tree, as code does, and prints each
+# match as its source lines: `-Q '#strength'` gives the key with its value (#24). Before,
+# the data route had no selector engine and refused (rc 64). -d and a named format (-f)
+# still read data, so they keep that refusal.
+data_ast=
+if [[ -n ${selector:-} && $mode == full && -z $fmt && -z $as_data ]]; then
+  case $key in
+    *.yaml|*.yml) data_ast=1 ;;
+    *.json) is_pandoc_json "$f" || data_ast=1 ;;
+  esac
+fi
+
 # Data files default to raw table mode
-if [[ $mode == full ]] && is_data_file; then
+if [[ $mode == full && -z $data_ast ]] && is_data_file; then
   mode=raw
 fi
 if [[ -n $sheet ]]; then
@@ -2321,8 +2334,9 @@ if [[ $key == *.zim ]]; then
 fi
 
 
+case_key=$key; [[ -n $data_ast ]] && case_key=.auto   # the code arm below, see data_ast
 [[ -n $doc ]] ||                   # already resolved above (an opened zim article)
-case "$key" in                     # NB: patterns unquoted, or globbing is disabled
+case "$case_key" in                # NB: patterns unquoted, or globbing is disabled
   zim://*)                         # zim://<archive>.zim/<entry> names one entry
     rest=${f#zim://}
     [[ $rest == *.zim/* ]] || die "zim:// needs an entry path: zim://ARCHIVE.zim/ENTRY" 64

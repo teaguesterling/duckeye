@@ -152,6 +152,11 @@ refuses64() { local n=$1 pat=$2; shift 2
   _run "$@"
   if (( _rc == 64 )) && [[ $_err == *"$pat"* ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
   else fail=$((fail+1)); printf '  FAIL %s (rc %s, stderr %q)\n' "$n" "$_rc" "${_err:0:160}"; fi; }
+# exits1 NAME ARGS... -- exit status EXACTLY 1 (no match), not a crash and not 0.
+refuses1() { local n=$1; shift
+  _run "$@"
+  if (( _rc == 1 )); then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (rc %s, stderr %q)\n' "$n" "$_rc" "${_err:0:160}"; fi; }
 has() { local n=$1 pat=$2 m; shift 2
   _run "$@"
   local out; out=$(printf '%s' "$_out" | strip)
@@ -1300,6 +1305,22 @@ broken 'definition -Q keeps the first line indent' '    def execute(self' \
     $DUCKEYE -Q '.func#execute' -t text "$TMP/test_code.py"
 broken 'line numbers: definition -Q'  $'     5\t    def cancel' \
     $DUCKEYE -n -Q '.func#cancel' -t text "$TMP/test_code.py"
+# -Q on YAML and JSON (#24). Both reach the data path, which has no selector engine, so
+# the selector used to be SILENTLY IGNORED: the whole document, exit 0. They route through
+# sitting_duck like code: each match prints as its source lines, so a key prints with its
+# value. A selector that matches nothing exits 1, as -Q does on code.
+printf 'strength: 42\nname: alpha\nnested:\n  strength: 7\n' > "$TMP/g.yaml"
+printf '{\n  "strength": 42,\n  "name": "alpha",\n  "nested": {\n    "strength": 7\n  }\n}\n' > "$TMP/g.json"
+for _f in yaml json; do
+  gated sitting_duck has "-Q '#strength' on $_f finds the top-level key and value" '42' \
+      $DUCKEYE -Q '#strength' "$TMP/g.$_f"
+  gated sitting_duck has "-Q '#strength' on $_f finds the nested key and value" '7' \
+      $DUCKEYE -Q '#strength' "$TMP/g.$_f"
+  gated sitting_duck no_leak "-Q '#strength' on $_f drops the other keys" 'alpha' \
+      $DUCKEYE -Q '#strength' "$TMP/g.$_f"
+  gated sitting_duck refuses1 "-Q on $_f that matches nothing exits 1" \
+      $DUCKEYE -Q '#nomatch' "$TMP/g.$_f"
+done
 if sd_at_least 1.19.0; then
 cause=unattributed
 has 'line numbers: -S on code'     $'     6\t        pass' \

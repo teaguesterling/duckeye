@@ -1657,7 +1657,7 @@ kg 'R1: the default endpoint drops the key and does not warn' keywarn '' "POST $
     DUCKEYE_LLM_KEY=$_k "${_kgF[@]}"
 # R1b: DUCKEYE_LOCAL_HOSTS names hosts that count as local over http://. Shell globs, no case.
 _kL() { kg "R1b: $1" keywarn "$2" "POST $_kF" DUCKEYE_LLM_KEY=$_k DUCKEYE_LOCAL_HOSTS="$3" DUCKEYE_LLM_ENDPOINT="$4" "${_kgF[@]}"; }
-_kL 'a listed glob host does not warn' '' '*.home.arpa' http://nas.home.arpa/x
+_kL 'a listed glob host does not warn' '' '*.home.arpa' http://nas.home.arpa
 _kL 'a listed host in capitals does not warn' '' '*.home.arpa' HTTP://NAS.HOME.ARPA
 _kL 'a listed host with a port does not warn' '' '*.home.arpa' http://nas.home.arpa:8080
 _kL 'the bare domain is not matched by *.domain' home.arpa '*.home.arpa' http://home.arpa

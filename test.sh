@@ -1321,9 +1321,29 @@ for _f in yaml json; do
   gated sitting_duck refuses1 "-Q on $_f that matches nothing exits 1" \
       $DUCKEYE -Q '#nomatch' "$TMP/g.$_f"
 done
+# Each match prints ITS OWN key and value, once (#54). sitting_duck's read_ast gives a pair
+# start_line and end_line only -- no column, no byte offset -- so a line cut printed a whole
+# one-line document once per match, and a nested match printed its siblings. peek := 'full'
+# is the pair's own source text, so that is what prints.
+exact() { local n=$1 want=$2 m; shift 2
+  _run "$@"
+  local out; out=$(printf '%s' "$_out" | strip)
+  if [[ $out == "$want" ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  elif m=$(missing_ext "$_err$_out"); then skipping "$n" "$m unavailable"
+  else fail=$((fail+1)); printf '  FAIL %s (got %q)\n' "$n" "$out"; fi; }
+printf '{"strength":42,"name":"alpha","nested":{"strength":7}}\n' > "$TMP/g1.json"
+printf '{strength: 42, name: alpha, nested: {strength: 7}}\n' > "$TMP/g1.yaml"
+gated sitting_duck exact "-Q '#strength' on one-line json prints each pair once" \
+    $'"strength":42\n\n"strength":7' $DUCKEYE -Q '#strength' -t text "$TMP/g1.json"
+gated sitting_duck exact "-Q '#strength' on multi-line json prints the pair, not its line" \
+    $'"strength": 42\n\n"strength": 7' $DUCKEYE -Q '#strength' -t text "$TMP/g.json"
+gated sitting_duck exact "-Q '#strength' on one-line yaml prints each pair once" \
+    $'strength: 42\n\nstrength: 7' $DUCKEYE -Q '#strength' -t text "$TMP/g1.yaml"
+gated sitting_duck exact "-Q '#nested' on multi-line json prints the whole pair once" \
+    $'"nested": {\n    "strength": 7\n  }' $DUCKEYE -Q '#nested' -t text "$TMP/g.json"
 if sd_at_least 1.19.0; then
 cause=unattributed
-has 'line numbers: -S on code'     $'     6\t        pass' \
+has 'line numbers: -S on code'    $'     6\t        pass' \
     $DUCKEYE -n -S cancel -t text "$TMP/test_code.py"
 has 'definition block carries start_line' '"start_line":"5"' \
     $DUCKEYE -Q '.func#cancel' -t blocks "$TMP/test_code.py"

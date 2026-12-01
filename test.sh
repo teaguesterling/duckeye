@@ -1459,7 +1459,7 @@ cat >"$TMP/kgbin/curl" <<'SHEOF'
 #!/usr/bin/env bash
 [[ -z ${KG_ARGV:-} ]] || printf '%s\n' "$*" >>"$KG_ARGV"
 a=()
-for x; do a+=("${x/#https:\/\//http://}"); done
+for x; do a+=("${x/#[Hh][Tt][Tt][Pp][Ss]:\/\//http://}"); done
 exec "$KG_CURL" --noproxy '*' --connect-to "::127.0.0.1:$KG_PORT" "${a[@]}"
 SHEOF
 chmod +x "$TMP/kgbin/curl"
@@ -1629,6 +1629,10 @@ for _h in other.invalid 192.168.1.5:8080 localhost.evil.invalid 127.0.0.1.evil.i
 done
 kg 'R1: -F http://u@host with a key warns, without the userinfo' keywarn other.invalid "POST $_kF" \
     DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://u@other.invalid "${_kgF[@]}"
+for _s in HTTP Http hTtP; do
+  kg "R1: -F $_s://host with a key warns" keywarn other.invalid "POST $_kF" \
+      DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=$_s://other.invalid "${_kgF[@]}"
+done
 kg 'R1: -R http://host with a key warns' keywarn other.invalid 'POST /v1/rerank' \
     DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
 kg 'R1: -R http://host/v1 with a key warns' keywarn other.invalid 'POST /v1/embeddings' \
@@ -1639,6 +1643,12 @@ for _h in localhost localhost:11434 127.0.0.1 127.0.0.5:9 '[::1]:9'; do
 done
 kg 'R1: -F https:// with a key does not warn' keywarn '' "POST $_kF" \
     DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=https://other.invalid "${_kgF[@]}"
+kg 'R1: -F HTTPS:// with a key does not warn' keywarn '' "POST $_kF" \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=HTTPS://other.invalid "${_kgF[@]}"
+for _h in HTTP://LOCALHOST HTTP://127.0.0.1 HTTP://LocalHost:11434; do
+  kg "R1: -F $_h with a key does not warn" keywarn '' "POST $_kF" \
+      DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=$_h "${_kgF[@]}"
+done
 kg 'R1: -R https:// with a key does not warn' keywarn '' 'POST /v1/rerank' \
     DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=https://other.invalid "${_kgR[@]}"
 kg 'R1: http://host with no key does not warn' keywarn '' "POST $_kF" \

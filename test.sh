@@ -423,6 +423,70 @@ has     'reader toc has the article'      'Second part'        $DUCKEYE --reader
 has     'no reader keeps the nav'         'Sign in here'       $DUCKEYE "$TMP/chrome.html"
 # A page with no named sections passes through whole.
 has     'reader on a plain page'          'html body text'     $DUCKEYE --reader "$TMP/doc.html"
+# The reading rules are panduck's, so both duckeyes read a page the same way: --reader
+# must call panduck, not a rule of duckeye's own. A duckdb in front of the real one records
+# the SQL duckeye sends.
+mkdir -p "$TMP/spy"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" >>%q\nexec %q "$@"\n' \
+    "$TMP/spy/sql" "$(command -v duckdb)" >"$TMP/spy/duckdb"
+chmod +x "$TMP/spy/duckdb"
+# sent ARGS... -- the SQL one duckeye run sends to duckdb. Fails when duckeye fails.
+sent() { : >"$TMP/spy/sql"; PATH="$TMP/spy:$PATH" $DUCKEYE "$@" >/dev/null && cat "$TMP/spy/sql"; }
+has     'reader calls panduck'            'FROM doc_reader_blocks(' sent --reader "$TMP/chrome.html"
+has     'reader loads panduck'            'LOAD panduck;'      sent --reader "$TMP/chrome.html"
+no_leak 'no reader, no panduck reading'   'doc_reader_blocks'  sent "$TMP/chrome.html"
+# panduck reads a blocks list, so --reader still works on a document that is not a file.
+has     'reader on stdin keeps the article' 'Article body text.' bash -c "$DUCKEYE --reader - <'$TMP/chrome.html'"
+no_leak 'reader on stdin drops the nav'     'Sign in here'       bash -c "$DUCKEYE --reader - <'$TMP/chrome.html'"
+has     'reader keeps document order'     $'Article title\n  Second part' $DUCKEYE --reader -T "$TMP/chrome.html"
+has     'reader composes with -S'         'More body.'         $DUCKEYE --reader -S 'Second part' "$TMP/chrome.html"
+# A page that is all chrome is an empty document, not a missing one.
+printf '<html><body><nav><p>only menu</p></nav></body></html>\n' >"$TMP/allchrome.html"
+ok      'reader on an all-chrome page'    bash -c "[[ \$($DUCKEYE --reader -t blocks '$TMP/allchrome.html') == '[]' ]]"
+# The same page with real links and text, from duckeye-android's chrome-only fixture.
+# Measured at 27a609a (the macro this replaced): empty page, rc 0; -t blocks [] rc 0;
+# -T "no headings" rc 1. A bare list() over panduck's zero rows would give NULL.
+printf '<html><body><nav><a href="/">Home</a></nav><aside><p>Sign in here</p></aside></body></html>\n' >"$TMP/chrome-only.html"
+ok      'all-chrome: --reader exits 0'        $DUCKEYE --reader "$TMP/chrome-only.html"
+ok      'all-chrome: --reader prints nothing' bash -c "[[ -z \$($DUCKEYE --reader '$TMP/chrome-only.html') ]]"
+ok      'all-chrome: -t blocks is []'         bash -c "[[ \$($DUCKEYE --reader -t blocks '$TMP/chrome-only.html') == '[]' ]]"
+says_only 'all-chrome: -T says no headings, rc 1' 1 "duckeye: no headings in $TMP/chrome-only.html" \
+    $DUCKEYE --reader -T "$TMP/chrome-only.html"
+# Landmarks nested the other way round: <nav> and <aside> INSIDE <main> go, <header> and
+# <footer> OUTSIDE it go, and the rest of <main> stays, either side of the removed spans.
+# Measured identical at 27a609a (old duckeye rules) and at the panduck rewrite.
+cat >"$TMP/landmarks.html" <<'HTML'
+<html><head><title>Landmarks</title></head><body>
+<header><h2>Outer banner</h2></header>
+<main><h1>Main title</h1><p>Main body.</p><nav><p>Inner menu</p></nav><aside><p>Inner rail</p></aside><p>Main tail.</p></main>
+<footer><p>Outer footer</p></footer>
+</body></html>
+HTML
+has     'landmarks: main body stays'          'Main body.'    $DUCKEYE --reader "$TMP/landmarks.html"
+has     'landmarks: text after the aside stays' 'Main tail.'  $DUCKEYE --reader "$TMP/landmarks.html"
+no_leak 'landmarks: nav inside main goes'     'Inner menu'    $DUCKEYE --reader "$TMP/landmarks.html"
+no_leak 'landmarks: aside inside main goes'   'Inner rail'    $DUCKEYE --reader "$TMP/landmarks.html"
+no_leak 'landmarks: header outside main goes' 'Outer banner'  $DUCKEYE --reader "$TMP/landmarks.html"
+no_leak 'landmarks: footer outside main goes' 'Outer footer'  $DUCKEYE --reader "$TMP/landmarks.html"
+# A panduck without doc_reader_blocks (before v0.10.0) must give one clear line, not a
+# SQL Catalog Error. The shim hides the function by renaming it in the SQL it is given.
+mkdir -p "$TMP/noreader"
+cat >"$TMP/noreader/duckdb" <<SHIM
+#!/usr/bin/env bash
+args=(); for a in "\$@"; do args+=("\${a//doc_reader_blocks/doc_reader_blocks_hidden}"); done
+exec '$(command -v duckdb)' "\${args[@]}"
+SHIM
+chmod +x "$TMP/noreader/duckdb"
+says_only 'reader on an old panduck says so, exit 2' 2 \
+    'duckeye: --reader needs panduck 0.10.0 or later (doc_reader_blocks); run `duckeye --update`' \
+    env PATH="$TMP/noreader:$PATH" $DUCKEYE --reader "$TMP/chrome.html"
+# Without --reader the same shim changes nothing.
+has     'old panduck: no --reader still reads' 'Article body text.' env PATH="$TMP/noreader:$PATH" $DUCKEYE "$TMP/chrome.html"
+# Source code has no page chrome. Several files number their blocks per file, and
+# --reader must not reorder them.
+mkdir -p "$TMP/rcode"; printf 'x = 1\n' >"$TMP/rcode/a.py"; printf 'y = 2\n' >"$TMP/rcode/b.py"
+gated sitting_duck ok 'reader leaves source code as it is' bash -c \
+    "p=\$($DUCKEYE -t blocks '$TMP/rcode/*.py') && [[ -n \$p && \$($DUCKEYE --reader -t blocks '$TMP/rcode/*.py') == \"\$p\" ]]"
 
 echo 'DCS sheets (--sheet)'
 # dmb applies the sheet to the blocks before -T, -S, -Q and the writer see them.
@@ -2378,22 +2442,15 @@ has '--emit-sql: duckeye_toc_text runs in a bare duckdb' $'Top\n  Sub' \
     env -u AI_AGENT -u CLAUDECODE duckdb -list -noheader \
       -s "LOAD duck_block_utils; $(cat "$TMP/core.sql")" \
       -s "SELECT toc FROM (SELECT [duck_block_heading('Top', 1), duck_block_heading('Sub', 2)] AS blocks) d, duckeye_toc_text(d.blocks);"
-# The reader group is the Android app's reading mode, so the app must get it from here.
-# Its intent: a nav section and its text go, the main section's text stays. `= 'story'`
-# rather than `has 'story'`, because 'menu|story' would also contain 'story'.
-has '--emit-sql: duckeye_reader drops nav, keeps main' 'true' \
-    env -u AI_AGENT -u CLAUDECODE duckdb -list -noheader \
-      -s "LOAD duck_block_utils; $(cat "$TMP/core.sql")" \
-      -s "SELECT array_to_string(list_transform(duckeye_reader([
-            {'kind':'block','element_type':'section','content':NULL::VARCHAR,'level':1,'encoding':'text','attributes':MAP{'role':'nav'},'element_order':0},
-            {'kind':'block','element_type':'paragraph','content':'menu','level':2,'encoding':'text','attributes':MAP{}::MAP(VARCHAR,VARCHAR),'element_order':1},
-            {'kind':'block','element_type':'section','content':NULL::VARCHAR,'level':1,'encoding':'text','attributes':MAP{'role':'main'},'element_order':2},
-            {'kind':'block','element_type':'paragraph','content':'story','level':2,'encoding':'text','attributes':MAP{}::MAP(VARCHAR,VARCHAR),'element_order':3}]),
-          lambda b: b.content), '|') = 'story';"
+# Reading mode is panduck's doc_reader, so a host gets it from panduck. A second copy of
+# the rules here could drift from the one both duckeyes run.
+no_leak '--emit-sql has no reader macros' 'duckeye_reader' $DUCKEYE --emit-sql
+no_leak '--emit-sql has no reader group' '-- group: reader' $DUCKEYE --emit-sql
 # Like --version, it prints text the script already holds, so it must not need duckdb.
-# `has`, not `ok`: rc 0 with empty or broken output would pass `ok`. And the stderr check,
-# for the reason the --version pair above gives: a missing tool can complain and still exit 0.
-has '--emit-sql needs nothing else' '-- group: reader' env PATH="$TMP/empty" "$BASH" "$DUCKEYE" --emit-sql
+# `has`, not `ok`: rc 0 with empty or broken output would pass `ok`. The last group's name
+# shows the output is whole. And the stderr check, for the reason the --version pair above
+# gives: a missing tool can complain and still exit 0.
+has '--emit-sql needs nothing else' '-- group: notes' env PATH="$TMP/empty" "$BASH" "$DUCKEYE" --emit-sql
 ok  '--emit-sql is silent on stderr' \
     bash -c "[[ -z \$(env PATH='$TMP/empty' '$BASH' '$DUCKEYE' --emit-sql 2>&1 >/dev/null) ]]"
 # The pin must never be OLDER than the latest tag. --version is duckeye's ONLY version

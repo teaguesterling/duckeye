@@ -1674,10 +1674,12 @@ kg 'R1b: unset, a .home.arpa host warns' keywarn nas.home.arpa "POST $_kF" \
     DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://nas.home.arpa "${_kgF[@]}"
 # The host ends at the first / ? or #. The host argument carries the " (http://" that follows
 # the name in the warning, so a host that kept its ?query or #fragment does not match.
-_kL 'a #fragment does not make the host local' 'x.invalid (http://' '*.home.arpa' 'http://x.invalid#nas.home.arpa'
-_kL 'a ?query does not make the host local' 'x.invalid (http://' '*.home.arpa' 'http://x.invalid?a=nas.home.arpa'
-_kL 'a bare ?query does not make the host local' 'x.invalid (http://' '*.home.arpa' 'http://x.invalid?nas.home.arpa'
-kg 'R1b: unset, a ?query with no path leaves the host name clean' keywarn 'other.invalid (http://' "POST $_kF" \
+# duckeye appends the API path to the endpoint, so the request line here is only "POST /...".
+_kQ() { kg "R1b: $1" keywarn "$2" 'POST /' DUCKEYE_LLM_KEY=$_k DUCKEYE_LOCAL_HOSTS="$3" DUCKEYE_LLM_ENDPOINT="$4" "${_kgF[@]}"; }
+_kQ 'a #fragment does not make the host local' 'x.invalid (http://' '*.home.arpa' 'http://x.invalid#nas.home.arpa'
+_kQ 'a ?query does not make the host local' 'x.invalid (http://' '*.home.arpa' 'http://x.invalid?a=nas.home.arpa'
+_kQ 'a bare ?query does not make the host local' 'x.invalid (http://' '*.home.arpa' 'http://x.invalid?nas.home.arpa'
+kg 'R1b: unset, a ?query with no path leaves the host name clean' keywarn 'other.invalid (http://' 'POST /' \
     DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT='http://other.invalid?q=1' "${_kgF[@]}"
 # F1 and F3 use a stub curl that logs, so there is no TCP stub. KEYENV gets curl's env.
 mkdir -p "$TMP/keybin"

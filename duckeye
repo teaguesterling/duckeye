@@ -2752,6 +2752,16 @@ load="${prethreads:-}"
 duckeye_need_exts $DUCKEYE_BASE $exts $DUCKEYE_EXTS
 load+=$(duckeye_load_sql $DUCKEYE_BASE $exts $DUCKEYE_EXTS)
 
+# doc_reader_blocks arrived in panduck v0.10.0 (commit d8e4822). On an older panduck the
+# reader SQL would end in a raw Catalog Error, so ask the catalog first. A probe that
+# itself fails falls through, and the real query then reports its own error.
+if [[ -n $reader ]]; then
+  has_reader=$(duckdb -list -noheader -s "$load" -s "SELECT count(*) FROM duckdb_functions()
+    WHERE function_name = 'doc_reader_blocks';" 2>/dev/null) || has_reader=
+  [[ $has_reader == 0 ]] &&
+    die '--reader needs panduck 0.10.0 or later (doc_reader_blocks); run `duckeye --update`' 2
+fi
+
 # dcs_apply never fails on a bad sheet, so dcs_check says what it skipped, on stderr.
 # Only duckeye's own lines pass: a ~/.duckdbrc may print to stdout.
 if [[ -n $sheet ]]; then

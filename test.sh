@@ -2693,6 +2693,38 @@ printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$TMP/head-table.md"
 has     '-x reads the one table beside a heading'  '1,2'     $DUCKEYE -x -t csv "$TMP/head-table.md"
 dies_with '-x on two tables names the count'       'has 2 tables' $DUCKEYE -x "$TMP/tbl.md"
 dies_with '-x on no tables says so'                'has no table' $DUCKEYE -x "$TMP/doc.md"
+
+# C2: a document's tables come from panduck's doc_table (decision E). -E table:N counts
+# REAL tables only, so a fenced csv block before the first table must not shift N.
+printf '# Doc\n\n```csv\nx,y\n10,20\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n| c |\n|---|\n| 3 |\n' >"$TMP/emb-first.md"
+has     '-x -E table:1 is the first real table'     '"a":1,"b":2' $DUCKEYE -x -E table:1 -t jsonl "$TMP/emb-first.md"
+no_leak '-x -E table:1 is not the csv block'        '"x":10'      $DUCKEYE -x -E table:1 -t jsonl "$TMP/emb-first.md"
+has     '-x -E table:2 is the second real table'    '"c":3'       $DUCKEYE -x -E table:2 -t jsonl "$TMP/emb-first.md"
+dies_with '-E past the real tables says so'         'nothing matched table:3' $DUCKEYE -x -E table:3 "$TMP/emb-first.md"
+# Two real tables: the count names the real tables, as it did before C2.
+dies_with '-x on two tables beside csv names the real count' 'has 2 tables; pick one with -E table:N' $DUCKEYE -x "$TMP/emb-first.md"
+# A document whose only data is one fenced csv block reads as that block's rows.
+# Before C2 this failed: "has no table".
+printf '# Data\n\n```csv\nx,y\n10,20\n```\n' >"$TMP/lone-csv.md"
+has     '-x reads a lone embedded csv block'        '"x":10,"y":20' $DUCKEYE -x -t jsonl "$TMP/lone-csv.md"
+# One real table beside a csv example: -x still reads the table, as before C2.
+printf '| a | b |\n|---|---|\n| 1 | 2 |\n\n```csv\nx,y\n10,20\n```\n' >"$TMP/table-and-csv.md"
+has     '-x reads the one real table beside a csv block' '"a":1,"b":2' $DUCKEYE -x -t jsonl "$TMP/table-and-csv.md"
+# The rows come from doc_table, in one query: no SET VARIABLE copy of the table.
+has     '-x -E table:N reads through doc_table'     "doc_table("  sent -x -E table:2 "$TMP/emb-first.md"
+no_leak '-x -E table:N has no variable copy'        '__duckeye_x' sent -x -E table:2 "$TMP/emb-first.md"
+# A panduck without doc_table's embedded argument (v0.14.0 and older) gives one line,
+# not a Binder Error. The shim hides the argument by renaming it in the SQL it is given.
+mkdir -p "$TMP/noembedded"
+cat >"$TMP/noembedded/duckdb" <<SHIM
+#!/usr/bin/env bash
+args=(); for a in "\$@"; do args+=("\${a//embedded/embedded_hidden}"); done
+exec '$(command -v duckdb)' "\${args[@]}"
+SHIM
+chmod +x "$TMP/noembedded/duckdb"
+says_only '-x on an old panduck says so, exit 2' 2 \
+    'duckeye: -x needs panduck 0.15.0 or later (doc_table embedded); run `duckeye --update`' \
+    env PATH="$TMP/noembedded:$PATH" $DUCKEYE -x -E table:1 "$TMP/emb-first.md"
 # -x reads blocks; on csv, parquet or code it did nothing and exited 0.
 dies_with '-x on a data file is refused'           'select blocks of a document' $DUCKEYE -x -c a "$TMP/cols.csv"
 # -Q under -d on csv/parquet/json selected nothing and returned every row, rc 0.

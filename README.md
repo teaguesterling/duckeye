@@ -821,6 +821,8 @@ it to `DUCKEYE_EXTS`.
 -Q, --select SEL       query by CSS selector. Code: .func, .class#Name,
                        .func:async. Documents: heading, li, h2, code[language=sh],
                        list > list_item -- HTML type names are accepted as aliases
+                       YAML and JSON: #key picks a key, e.g. #strength (a bare word matches nothing) --
+                         each match prints its own key and value
 -F, --find QUERY       natural language query compiled to ASTCSS or document selector
 -R, --rank EXPR        re-rank matching sections or code blocks with a cross-encoder
     --threshold SCORE  minimum acceptable rank score cutoff (default: 0.0 with --top-k, else 0.70)

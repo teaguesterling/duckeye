@@ -296,6 +296,8 @@ Options:
   -Q, --select SEL       query by CSS selector. Code: .func, .class#Name,
                          .func:async. Documents: heading, li, h2, code[language=sh],
                          list > list_item -- HTML type names are accepted as aliases
+                         YAML and JSON: #key picks a key, e.g. #strength (a bare word matches nothing) --
+                         each match prints its own key and value
   -F, --find QUERY       natural language query compiled to ASTCSS or document selector
   -R, --rank EXPR        re-rank matching sections or code blocks with a cross-encoder
       --threshold SCORE  minimum acceptable rank score cutoff (default: 0.0 with --top-k, else 0.70)
@@ -1308,8 +1310,20 @@ is_data_file() {
   return 1
 }
 
+# -Q on YAML or JSON reads the file as a syntax tree, as code does, and prints each
+# match as its source lines: `-Q '#strength'` gives the key with its value (#24). Before,
+# the data route had no selector engine and refused (rc 64). -d and a named format (-f)
+# still read data, so they keep that refusal.
+data_ast=
+if [[ -n ${selector:-} && $mode == full && -z $fmt && -z $as_data ]]; then
+  case $key in
+    *.yaml|*.yml) data_ast=1 ;;
+    *.json) is_pandoc_json "$f" || data_ast=1 ;;
+  esac
+fi
+
 # Data files default to raw table mode
-if [[ $mode == full ]] && is_data_file; then
+if [[ $mode == full && -z $data_ast ]] && is_data_file; then
   mode=raw
 fi
 if [[ -n $sheet ]]; then
@@ -2309,8 +2323,9 @@ if [[ $key == *.zim ]]; then
 fi
 
 
+case_key=$key; [[ -n $data_ast ]] && case_key=.auto   # the code arm below, see data_ast
 [[ -n $doc ]] ||                   # already resolved above (an opened zim article)
-case "$key" in                     # NB: patterns unquoted, or globbing is disabled
+case "$case_key" in                # NB: patterns unquoted, or globbing is disabled
   zim://*)                         # zim://<archive>.zim/<entry> names one entry
     rest=${f#zim://}
     [[ $rest == *.zim/* ]] || die "zim:// needs an entry path: zim://ARCHIVE.zim/ENTRY" 64
@@ -2445,10 +2460,28 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM ast_select_from('__ast', '$(
       # is already inside its ancestor's text. A statement prints as the WHOLE source
       # lines it spans, cut from the file's root text, so its first line keeps its
       # indentation and its block can carry file line numbers (#14).
+      #
+      # YAML and JSON (data_ast) print the match's OWN text instead (#54). read_ast gives a
+      # pair start_line and end_line only -- no column, no byte offset -- so whole lines
+      # printed a one-line document once per match and dragged a nested match's siblings
+      # along. With peek := 'full' a pair's peek is exactly its key and value.
+      stmt_text="duckeye_source_lines(r.peek, s.start_line, s.end_line)"
+      if [[ -n $data_ast ]]; then
+        stmt_text="s.peek"
+        # #key matches the KEY's scalar, and YAML matches it twice (plain_scalar and
+        # string_scalar). Swap each match for the deepest pair that holds it: one row
+        # per pair, so a pair never prints twice.
+        premacro+="ALTER TABLE __sel RENAME TO __sel0;
+CREATE OR REPLACE TEMP TABLE __sel AS
+  SELECT DISTINCT ON (p.node_id) p.* FROM __sel0 m JOIN __ast p
+    ON p.file_path = m.file_path AND p.type IN ('pair', 'block_mapping_pair', 'flow_pair')
+   AND p.node_id < m.node_id AND m.node_id <= p.node_id + p.descendant_count
+  QUALIFY p.node_id = max(p.node_id) OVER (PARTITION BY m.file_path, m.node_id); "
+      fi
       doc="SELECT CASE
   WHEN (SELECT coalesce(bool_and(is_definition(semantic_type) AND is_construct(flags) AND name IS NOT NULL), true) FROM __sel)
   THEN (SELECT list(block) FROM ast_to_blocks_from('__sel'))
-  ELSE (SELECT flatten(list(duckeye_code_at(s.language, duckeye_source_lines(r.peek, s.start_line, s.end_line), s.start_line)
+  ELSE (SELECT flatten(list(duckeye_code_at(s.language, $stmt_text, s.start_line)
                             ORDER BY s.file_path, s.start_line, s.node_id))
         FROM __sel s JOIN (SELECT file_path, peek FROM __ast WHERE depth = 0) r ON r.file_path = s.file_path
         WHERE NOT EXISTS (SELECT 1 FROM __sel p WHERE p.file_path = s.file_path

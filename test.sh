@@ -718,8 +718,11 @@ has 'c3: a .md file asks panduck by name and bytes' "panduck_sniff_format('$TMP/
     sent -T "$TMP/doc.md"
 has 'c3: a .md file still reads as markdown' '  Alpha'  $DUCKEYE -T "$TMP/doc.md"
 has 'c3: a .ipynb file asks panduck' "panduck_sniff_format('$TMP/nb.ipynb', NULL," sent "$TMP/nb.ipynb"
-has 'c3: a .py file asks panduck'    "panduck_sniff_format('$TMP/test_code.py', NULL," sent -T "$TMP/test_code.py"
-has 'c3: a .py file still reads as code' 'execute' $DUCKEYE -T "$TMP/test_code.py"
+# Own fixtures: test_code.py and test_code.rs are written further down.
+printf 'class Worker:\n    def execute(self):\n        pass\n' >"$TMP/c3.py"
+printf 'struct Worker;\nfn process() -> bool { true }\n' >"$TMP/c3.rs"
+has 'c3: a .py file asks panduck'    "panduck_sniff_format('$TMP/c3.py', NULL," sent -T "$TMP/c3.py"
+has 'c3: a .py file still reads as code' 'execute' $DUCKEYE -T "$TMP/c3.py"
 if [[ -f $TMP/z.docx ]]; then
   has 'c3: a .docx file asks panduck' "panduck_sniff_format('$TMP/z.docx', NULL," sent -T "$TMP/z.docx"
   has 'c3: a .docx file still reads'  'Alpha' $DUCKEYE -T "$TMP/z.docx"
@@ -748,7 +751,7 @@ has 'c3: a URL with no suffix still reads as html' "read_html_blocks('https://ex
     sent_any -T 'https://example.invalid/'
 # Kept rows: panduck has no answer (NULL) for a code suffix it does not name, so the
 # CLI's own table still routes it.
-has 'c3: panduck NULL: a .rs file still reads as code' 'Worker' $DUCKEYE -T "$TMP/test_code.rs"
+has 'c3: panduck NULL: a .rs file still reads as code' 'Worker' $DUCKEYE "$TMP/c3.rs"
 # .txt is panduck's text, which duckeye reads as markdown. It was an unsupported extension.
 cp "$TMP/doc.md" "$TMP/notes.txt"
 has 'c3: a .txt file reads as markdown' 'alpha body' $DUCKEYE "$TMP/notes.txt"

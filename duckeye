@@ -1285,16 +1285,27 @@ case $norm in
     fi ;;
 esac
 
-# With no -f, panduck names the format from the name and the first bytes. Where it has
-# no answer, the suffix table below still routes: code languages panduck does not name
-# (sitting_duck's), .tab, .xls, .zip, a URL with no suffix (HTML). Not asked: zim:// and
-# git://, which name a route by scheme; a glob; and -d, -z, -Z, which read data by
-# suffix, where txt means csv.
+# With no -f, panduck names the format from the name and the first bytes. Not asked:
+# zim:// and git://, which name a route by scheme; a glob; -d, -z, -Z, which read data
+# by suffix, where txt means csv; and the kept rows below, which the suffix table routes.
+# Kept rows are answered first because a sniff is one more duckdb process (+0.38 s per
+# read, measured at b3ad001) and needs panduck 0.15.0; panduck 0.15.0 answers NULL for
+# each of them, or (.py .sh .rb .js) a name with the same route, so only a file whose
+# bytes contradict its suffix reads differently -- by its suffix, as before C3. The code
+# suffixes are the sitting_duck arm of the dispatch table; one missing here only costs a
+# sniff. A local .zip still asks: panduck names a docx or epub held in a .zip.
 if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
       $mode != raw && $mode != summary && $mode != profile &&
       ( $f == *://* || ( $f != *\** && $f != *\?* ) ) ]]; then
-  sniff "$f" "$f"
-  norm=$sniffed
+  case $(lower "${f%@*}") in
+    *.py|*.pyi|*.pyw|*.rs|*.go|*.c|*.h|*.cpp|*.hpp|*.cc|*.cxx|*.c++|*.hh|*.hxx|\
+    *.js|*.jsx|*.mjs|*.cjs|*.ts|*.tsx|*.java|*.kt|*.kts|*.cs|*.swift|*.rb|*.ruby|\
+    *.php|*.php3|*.php4|*.php5|*.phtml|*.lua|*.r|*.sh|*.bash|*.zsh|*.zig|*.dart|\
+    *.sql|*.gql|*.graphql|*.tf|*.tfvars|*.hcl|*.css|\
+    *.tab|*.xls|*.git|*/.git|.git) ;;
+    *.zip) [[ -f $f ]] && { sniff "$f" "$f"; norm=$sniffed; } ;;
+    *)     sniff "$f" "$f"; norm=$sniffed ;;
+  esac
 fi
 
 f_no_ref="${f%@*}"

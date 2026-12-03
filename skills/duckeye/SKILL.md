@@ -9,7 +9,7 @@ description: >-
   YAML, TOML, XLSX, ZIP, git logs). Also activate when querying code by CSS
   selectors (-Q), or when the user mentions duckeye, dep, der, sitting_duck, or
   duck_block_utils.
-version: 0.26.0
+version: 0.27.0
 ---
 
 # duckeye — Terminal Document & Source AST Reader
@@ -54,7 +54,7 @@ duckeye -Q '.class#Calculator' FILE # extract specific class & methods
 duckeye -Q '.func:async' FILE       # extract async functions
 duckeye -Q '.func[name^=test_]' FILE # extract test functions
 duckeye -T 'src/**/*.py'            # glob outline across multiple source files
-# Known issue (v0.26.0): use one file at a time; a glob mixes the outlines.
+# Known issue (v0.27.0): use one file at a time; a glob mixes the outlines.
 duckeye -d 'data/*.parquet'         # aggregate raw data over multiple files
 ```
 

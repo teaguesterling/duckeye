@@ -8,6 +8,9 @@
   when `-S` and `-s` moved onto panduck's narrow functions. Those need panduck v0.10.0,
   and the 1.5.x track stays on panduck v0.7.0, which has neither `match := 'glob'` nor
   the `blocks` variants.
+* **panduck 0.15.0 or newer.** Format detection without `-f`, and `-x` / `-E table:N`
+  table reads, call panduck functions that arrived in 0.15.0. On an older panduck
+  they exit 2 with a line that says to run `duckeye --update`.
 * **curl 7.55 or newer**, only when you set `DUCKEYE_LLM_KEY` or `DUCKEYE_API_KEY` for `-F` or `-R`. curl reads the key from a pipe (`-H @file`) so it stays off `ps`. An older curl refuses with an error. A key sent over `http://` to a host that is not loopback prints a warning and is still sent.
 * **Pandoc** is not needed. `.rst`, `.docx`, `.epub`, `.odt`, `.tex`, `.org`, `.ipynb`, `.rtf`, `.textile` and `.mediawiki` read through the `panduck` extension.
 

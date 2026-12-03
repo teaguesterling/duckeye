@@ -166,7 +166,7 @@ Input file paths support glob patterns across document, AST, and raw modes:
 
 ```console
 $ duckeye -T 'src/**/*.py'             # outline all Python files in a directory tree
-# Known issue (v0.26.0): use one file at a time; a glob mixes the outlines.
+# Known issue (v0.27.0): use one file at a time; a glob mixes the outlines.
 $ duckeye -Q '.func' 'src/**/*.rs'      # extract all Rust functions across files
 $ duckeye -d 'data/*.parquet'          # query across parquet shards
 ```

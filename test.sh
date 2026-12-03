@@ -830,7 +830,8 @@ for s in csv tsv yml yaml json jsonl ndjson toml parquet pq xlsx; do
   no_leak "c3: kept: a .$s file does not ask panduck" 'panduck_sniff_format' sent_any "$TMP/c3d.$s"
 done
 no_leak 'c3: kept: a pandoc AST .json does not ask panduck' 'panduck_sniff_format' sent_any "$TMP/c3ast.json"
-has 'c3: kept: a .csv file reads as csv'    "read_csv('$TMP/c3d.csv'" sent_any "$TMP/c3d.csv"
+# A local .csv is a replacement scan (FROM 'path'), as .tab is above.
+has 'c3: kept: a .csv file reads as data'   "FROM '$TMP/c3d.csv'" sent_any "$TMP/c3d.csv"
 has 'c3: kept: a .xlsx file reads as excel' "read_xlsx('$TMP/c3d.xlsx'" sent_any "$TMP/c3d.xlsx"
 for s in csv tsv yml yaml json jsonl; do
   has "c3: a .$s file reads on an old panduck" 'alpha' env PATH="$TMP/nosniff:$PATH" $DUCKEYE "$TMP/c3d.$s"

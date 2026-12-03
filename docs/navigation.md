@@ -226,7 +226,7 @@ DuckDB natively expands glob patterns, allowing `duckeye` to operate across mult
 ```console
 # Outline functions across all Python files in a directory tree
 $ duckeye -T 'src/**/*.py'
-# Known issue (v0.26.0): use one file at a time; a glob mixes the outlines.
+# Known issue (v0.27.0): use one file at a time; a glob mixes the outlines.
 
 # Query all Rust functions via Tree-sitter AST
 $ duckeye -Q '.func' 'src/**/*.rs'

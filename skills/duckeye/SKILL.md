@@ -124,7 +124,8 @@ duckeye -c 'Name,Model ID' data.csv # keep only these columns (names quoted for 
 `-E` selects a block and reads it as data, so a markdown or HTML table becomes rows with
 its header as column names, and the cells are typed. `-x` does the same for a `-Q`
 selection. With no selection, `-x` reads the document's only table, and fails loud on
-zero or several (`-d` still gives every block). `-w`, `-c`, `-l`, `-z` and `-t`
+zero or several (`-d` still gives every block). A document with no table and one
+`csv`/`tsv`/`json`/`jsonl` fence reads as that fence's rows. Tables need panduck 0.15.0. `-w`, `-c`, `-l`, `-z` and `-t`
 then work on those rows exactly as on a csv. FILE may come before or after the flags.
 
 ```sh

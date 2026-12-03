@@ -705,6 +705,72 @@ else
   skipping 'zip container sniffing' 'needs pandoc and unzip'
 fi
 
+# C3: panduck_sniff_format (panduck 0.15.0) names the format, so the CLI and
+# duckeye-android give one answer for one file. It gets the name, no MIME type (the CLI
+# fetches nothing itself, so it never has one) and the first bytes. A guessed MIME
+# would hide a URL's suffix: duckeye-android read a .md page as HTML that way.
+# sent_any ARGS... -- the SQL one duckeye run sends, whether or not the run succeeds
+# (a URL on .invalid cannot be read, but its SQL shows the route).
+sent_any() { : >"$TMP/spy/sql"; PATH="$TMP/spy:$PATH" $DUCKEYE "$@" >/dev/null 2>&1; cat "$TMP/spy/sql"; }
+# sent_in FILE ARGS... -- as sent, with FILE on standard input.
+sent_in() { local i=$1; shift; : >"$TMP/spy/sql"; PATH="$TMP/spy:$PATH" $DUCKEYE "$@" <"$i" >/dev/null && cat "$TMP/spy/sql"; }
+has 'c3: a .md file asks panduck by name and bytes' "panduck_sniff_format('$TMP/doc.md', NULL, (SELECT content FROM read_blob(" \
+    sent -T "$TMP/doc.md"
+has 'c3: a .md file still reads as markdown' '  Alpha'  $DUCKEYE -T "$TMP/doc.md"
+has 'c3: a .ipynb file asks panduck' "panduck_sniff_format('$TMP/nb.ipynb', NULL," sent "$TMP/nb.ipynb"
+has 'c3: a .py file asks panduck'    "panduck_sniff_format('$TMP/test_code.py', NULL," sent -T "$TMP/test_code.py"
+has 'c3: a .py file still reads as code' 'execute' $DUCKEYE -T "$TMP/test_code.py"
+if [[ -f $TMP/z.docx ]]; then
+  has 'c3: a .docx file asks panduck' "panduck_sniff_format('$TMP/z.docx', NULL," sent -T "$TMP/z.docx"
+  has 'c3: a .docx file still reads'  'Alpha' $DUCKEYE -T "$TMP/z.docx"
+else
+  skipping 'c3: .docx sniffing' 'needs pandoc'
+fi
+# No suffix: the first bytes decide. Before C3 only a shebang counted here, and an HTML
+# page with no suffix was an unsupported extension.
+cp "$TMP/doc.html" "$TMP/page-noext"
+has 'c3: a no-suffix html page reads by its first bytes' 'html body text' $DUCKEYE "$TMP/page-noext"
+printf '#!/usr/bin/env python3\nclass Worker:\n    pass\n' >"$TMP/runme"
+has 'c3: a no-suffix python script reads by its shebang' 'Worker' $DUCKEYE -T "$TMP/runme"
+# Standard input has no name: panduck gets NULL for it, not the spool file's name.
+has 'c3: stdin asks panduck with no name and no MIME' 'panduck_sniff_format(NULL, NULL, (SELECT content' \
+    sent_in "$TMP/doc.md" -T -
+has 'c3: stdin markdown still reads as markdown' '  Alpha' bash -c "$DUCKEYE -T - <'$TMP/doc.md'"
+# A URL: the name only, MIME NULL. The query string is not part of the suffix.
+has 'c3: a URL asks panduck with no MIME and no bytes' \
+    "panduck_sniff_format('https://example.invalid/README.md?raw=1', NULL, NULL)" \
+    sent_any -T 'https://example.invalid/README.md?raw=1'
+has 'c3: a URL .md with a query reads as markdown' \
+    "read_markdown_blocks('https://example.invalid/README.md?raw=1')" \
+    sent_any -T 'https://example.invalid/README.md?raw=1'
+# Kept row: a URL panduck has no answer for is still read as HTML.
+has 'c3: a URL with no suffix still reads as html' "read_html_blocks('https://example.invalid/'" \
+    sent_any -T 'https://example.invalid/'
+# Kept rows: panduck has no answer (NULL) for a code suffix it does not name, so the
+# CLI's own table still routes it.
+has 'c3: panduck NULL: a .rs file still reads as code' 'Worker' $DUCKEYE -T "$TMP/test_code.rs"
+# .txt is panduck's text, which duckeye reads as markdown. It was an unsupported extension.
+cp "$TMP/doc.md" "$TMP/notes.txt"
+has 'c3: a .txt file reads as markdown' 'alpha body' $DUCKEYE "$TMP/notes.txt"
+# Every name panduck returns maps to a route; one that does not is a usage error that
+# names the format, never a silent fallback.
+printf 'x' >"$TMP/c3.arrow"
+refuses64 'c3: a format duckeye cannot read is named' "format arrow" $DUCKEYE "$TMP/c3.arrow"
+# A panduck without panduck_sniff_format (v0.14.0 and older) gives one line, not a
+# Catalog Error, and no fallback to the old table. The shim hides the function.
+mkdir -p "$TMP/nosniff"
+cat >"$TMP/nosniff/duckdb" <<SHIM
+#!/usr/bin/env bash
+args=(); for a in "\$@"; do args+=("\${a//panduck_sniff_format/panduck_sniff_format_hidden}"); done
+exec '$(command -v duckdb)' "\${args[@]}"
+SHIM
+chmod +x "$TMP/nosniff/duckdb"
+says_only 'c3: sniffing on an old panduck says so, exit 2' 2 \
+    'duckeye: reading a file without -f needs panduck 0.15.0 or later (panduck_sniff_format); run `duckeye --update`' \
+    env PATH="$TMP/nosniff:$PATH" $DUCKEYE "$TMP/doc.md"
+# -f skips the sniffer, so it is the way through on an old panduck.
+has 'c3: -f still reads on an old panduck' 'alpha body' env PATH="$TMP/nosniff:$PATH" $DUCKEYE -f md "$TMP/doc.md"
+
 echo 'output formats'
 has '-t text drops escapes'  'alpha body'   $DUCKEYE -t text -S Alpha "$TMP/doc.md"
 has '-t html is real html'   '<h2'          $DUCKEYE -t html -S Alpha "$TMP/doc.md"

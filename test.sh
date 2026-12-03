@@ -812,6 +812,33 @@ has 'c3: -f still reads on an old panduck' 'alpha body' env PATH="$TMP/nosniff:$
 # A code read needs no panduck_sniff_format, so an old panduck still reads it.
 has 'c3: a .py file reads on an old panduck' 'execute' \
     env PATH="$TMP/nosniff:$PATH" $DUCKEYE -T "$TMP/c3.py"
+# Data suffixes are kept rows too: before C3 the suffix table read them as data with no
+# panduck at all (is_data_file), so they ask no sniff (+0.34 s, 4.2x on data.csv at
+# 80c6a05) and read on panduck 0.14.0. .json keeps its own rule, a grep for
+# "pandoc-api-version": an AST is a document, any other .json is data.
+printf 'k,v\nalpha,1\n' >"$TMP/c3d.csv"
+printf 'k\tv\nalpha\t1\n' >"$TMP/c3d.tsv"
+printf 'k: alpha\n' >"$TMP/c3d.yml"; cp "$TMP/c3d.yml" "$TMP/c3d.yaml"
+printf '[{"k":"alpha"}]\n' >"$TMP/c3d.json"
+printf '{"k":"alpha"}\n' >"$TMP/c3d.jsonl"; cp "$TMP/c3d.jsonl" "$TMP/c3d.ndjson"
+printf 'k = "alpha"\n' >"$TMP/c3d.toml"
+cp "$TMP/d.parquet" "$TMP/c3d.parquet"; cp "$TMP/d.parquet" "$TMP/c3d.pq"
+printf 'x' >"$TMP/c3d.xlsx"
+printf '{"pandoc-api-version":[1,23],"meta":{},"blocks":[{"t":"Para","c":[{"t":"Str","c":"astbody"}]}]}\n' \
+    >"$TMP/c3ast.json"
+for s in csv tsv yml yaml json jsonl ndjson toml parquet pq xlsx; do
+  no_leak "c3: kept: a .$s file does not ask panduck" 'panduck_sniff_format' sent_any "$TMP/c3d.$s"
+done
+no_leak 'c3: kept: a pandoc AST .json does not ask panduck' 'panduck_sniff_format' sent_any "$TMP/c3ast.json"
+has 'c3: kept: a .csv file reads as csv'    "read_csv('$TMP/c3d.csv'" sent_any "$TMP/c3d.csv"
+has 'c3: kept: a .xlsx file reads as excel' "read_xlsx('$TMP/c3d.xlsx'" sent_any "$TMP/c3d.xlsx"
+for s in csv tsv yml yaml json jsonl; do
+  has "c3: a .$s file reads on an old panduck" 'alpha' env PATH="$TMP/nosniff:$PATH" $DUCKEYE "$TMP/c3d.$s"
+done
+has 'c3: a .parquet file reads on an old panduck' 'name_1' \
+    env PATH="$TMP/nosniff:$PATH" $DUCKEYE "$TMP/c3d.parquet"
+has 'c3: a pandoc AST .json reads as a document on an old panduck' 'astbody' \
+    env PATH="$TMP/nosniff:$PATH" $DUCKEYE "$TMP/c3ast.json"
 
 echo 'output formats'
 has '-t text drops escapes'  'alpha body'   $DUCKEYE -t text -S Alpha "$TMP/doc.md"

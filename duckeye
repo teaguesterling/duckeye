@@ -952,33 +952,44 @@ setmode() { [[ $mode == full || $mode == "$1" ]] || die 'use only one of -T, -S,
 # outright (teaguesterling/duckdb_duck_block_utils#22). The encoding itself is fine, so
 # ask the local pandoc what version it speaks and stamp that instead.
 
-# Guess a format from the first bytes, for stdin with no -f. Only claims what it can
-# actually tell apart; anything else falls through to markdown, which is the format
-# most likely to be piped around and degrades into readable plain text regardless.
+# sniff NAME PATH -- ask panduck_sniff_format (panduck 0.15.0) for the format, and set
+# $sniffed to duckeye's name for it, or to empty when panduck has no answer (NULL).
+# duckeye-android asks the same function, so one file gets one answer in both. NAME is
+# the file name or URL, empty for standard input. PATH is a local file whose first 1024
+# bytes are sent, or empty. The MIME type is always NULL: the CLI fetches nothing
+# itself, so it never knows one, and a guessed text/html would beat a URL's .md suffix
+# (duckeye-android read a .md page as HTML that way, 2026-12-02).
+# Not called in $(...): its refusals must end duckeye, not a subshell.
 sniff() {
-  # Magic bytes first, read as hex so a binary file cannot trip the shell's
-  # null-byte warning on command substitution.
-  local magic; magic=$(od -An -tx1 -N4 <"$1" 2>/dev/null | tr -d ' \n')
-  case $magic in
-    25504446*) echo pdf; return ;;             # %PDF
-    504b0304*) sniff_zip "$1"; return ;;       # PK\x03\x04 — docx/epub/odt
+  local nm=NULL hd=NULL out rc=0 has name
+  sniffed=
+  [[ -n $1 ]] && nm="'$(q "$1")'"
+  if [[ -n $2 && -f $2 ]]; then
+    head -c 1024 "$2" >"$tmp/sniff.head" 2>/dev/null
+    hd="(SELECT content FROM read_blob('$(q "$tmp/sniff.head")'))"
+  fi
+  # The catalog line comes first: on a panduck before 0.15.0 the call is a Catalog Error.
+  out=$(duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql panduck)
+    SELECT count(*) FROM duckdb_functions() WHERE function_name = 'panduck_sniff_format';
+    SELECT coalesce(panduck_sniff_format($nm, NULL, $hd), '');" 2>"$tmp/sniff.err") || rc=$?
+  { IFS= read -r has; IFS= read -r name; } <<<"$out"
+  [[ $has == 0 ]] &&
+    die 'reading a file without -f needs panduck 0.15.0 or later (panduck_sniff_format); run `duckeye --update`' 2
+  (( rc == 0 )) ||
+    die "cannot sniff the format of ${1:-standard input}; name it with -f
+  $(grep -m1 'Error' "$tmp/sniff.err")" 2
+  # Every name panduck returns, measured on panduck 0.15.0 (its reader registry, its
+  # table kinds, text, pandoc and four code languages), maps to a route here.
+  case $name in
+    '')                 ;;
+    markdown|text)      sniffed=md ;;          # plain text is legible markdown
+    latex)              sniffed=tex ;;
+    pandoc)             sniffed=pandoc_ast ;;
+    html|pdf|docx|odt|epub|rtf|rst|org|ipynb|textile|mediawiki|zim|\
+    csv|tsv|json|jsonl|ndjson|parquet|xlsx|yaml|toml|py|sh|rb|js)
+                        sniffed=$name ;;
+    *) die "panduck reads ${1:-standard input} as format $name, which duckeye has no route for; name another with -f" 64 ;;
   esac
-  local h; h=$(head -c 1024 "$1" 2>/dev/null | tr -d '\0')
-  case $h in
-    '<!DOCTYPE html'*|'<!doctype html'*) echo html; return ;;
-    '<!DOCTYPE HTML'*|'<html'*|'<HTML'*) echo html; return ;;
-  esac
-  case $h in
-    '#!'*python*)                        echo py;         return ;;
-    '#!'*bash*|'#!'*sh*|'#!'*zsh*)       echo sh;         return ;;
-    '#!'*ruby*)                          echo rb;         return ;;
-    '#!'*node*)                          echo js;         return ;;
-    *'"pandoc-api-version"'*)            echo pandoc_ast; return ;;   # a Pandoc AST
-    # No roff arm. Man page support was removed entirely, so a roff file has no reader
-    # to sniff its way to and falls through to md like any other unrecognised text.
-    '<?xml'*|'<'*)                       echo html;       return ;;
-  esac
-  echo md
 }
 
 # docx/epub/odt are all zip containers; their manifests tell them apart.
@@ -1215,7 +1226,18 @@ if [[ $f == - || ( -z $f && ! -t 0 ) ]]; then
       die '-x and -E read a document from standard input only with -f md or -f html' 64
     [[ $mode == raw ]] &&
       die 'reading data from standard input needs -f (csv, parquet, json, ...)' 64
-    fmt=$(sniff "$f")
+    sniff '' "$f"
+    fmt=$sniffed
+    # Kept rows, for bytes panduck has no answer for. A zip whose telling entry lies
+    # past the first bytes is listed by unzip; other markup reads as HTML; anything else
+    # is markdown, the format most often piped, which degrades into readable text.
+    if [[ -z $fmt ]]; then
+      case $(head -c 1 "$f") in
+        P) [[ $(od -An -tx1 -N4 <"$f" | tr -d ' \n') == 504b0304 ]] && fmt=$(sniff_zip "$f") ;;
+        '<') fmt=html ;;
+      esac
+      : "${fmt:=md}"
+    fi
     case $fmt in
       zip) die 'standard input is a zip container of an unknown kind; name it with -f' 2 ;;
     esac
@@ -1252,7 +1274,7 @@ case $norm in
   pandoc|pandoc_ast) norm=pandoc_ast ;;
   ast|code)
     if [[ -f $f ]]; then
-      sniffed=$(sniff "$f")
+      sniff '' "$f"          # the bytes alone: -f code names the content, not the suffix
       case $sniffed in
         py|sh|rb|js) norm=$sniffed ;;
         pandoc_ast)  norm=pandoc_ast ;;
@@ -1263,16 +1285,31 @@ case $norm in
     fi ;;
 esac
 
-# If no format specified and filename has no extension, sniff it (e.g. executable scripts)
-if [[ $f != *\** && $f != *\?* ]]; then
-  base=$(basename "${f%@*}")
-  if [[ -z $norm && $base != *.* && -f $f && $f != zim://* && $f != git://* ]]; then
-    sniffed=$(sniff "$f")
-    case $sniffed in
-      py|sh|rb|js) norm=$sniffed ;;
-      pandoc_ast)  norm=pandoc_ast ;;
-    esac
-  fi
+# With no -f, panduck names the format from the name and the first bytes. Not asked:
+# zim:// and git://, which name a route by scheme; a glob; -d, -z, -Z, which read data
+# by suffix, where txt means csv; and the kept rows below, which the suffix table routes.
+# Kept rows are answered first because a sniff is one more duckdb process (+0.38 s per
+# read, measured at b3ad001) and needs panduck 0.15.0; panduck 0.15.0 answers NULL for
+# each of them, or (.py .sh .rb .js) a name with the same route, so only a file whose
+# bytes contradict its suffix reads differently -- by its suffix, as before C3. The code
+# suffixes are the sitting_duck arm of the dispatch table; one missing here only costs a
+# sniff. A local .zip still asks: panduck names a docx or epub held in a .zip. The data
+# suffixes are is_data_file's table, which read them with no panduck before C3 (data.csv
+# was 4.2x main's time with a sniff, measured at 80c6a05). .json keeps is_data_file's
+# own rule, a grep for "pandoc-api-version": an AST is a document, other .json is data.
+if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
+      $mode != raw && $mode != summary && $mode != profile &&
+      ( $f == *://* || ( $f != *\** && $f != *\?* ) ) ]]; then
+  case $(lower "${f%@*}") in
+    *.py|*.pyi|*.pyw|*.rs|*.go|*.c|*.h|*.cpp|*.hpp|*.cc|*.cxx|*.c++|*.hh|*.hxx|\
+    *.js|*.jsx|*.mjs|*.cjs|*.ts|*.tsx|*.java|*.kt|*.kts|*.cs|*.swift|*.rb|*.ruby|\
+    *.php|*.php3|*.php4|*.php5|*.phtml|*.lua|*.r|*.sh|*.bash|*.zsh|*.zig|*.dart|\
+    *.sql|*.gql|*.graphql|*.tf|*.tfvars|*.hcl|*.css|\
+    *.tab|*.xls|*.git|*/.git|.git|\
+    *.csv|*.tsv|*.parquet|*.pq|*.ndjson|*.jsonl|*.yaml|*.yml|*.toml|*.xlsx|*.json) ;;
+    *.zip) [[ -f $f ]] && { sniff "$f" "$f"; norm=$sniffed; } ;;
+    *)     sniff "$f" "$f"; norm=$sniffed ;;
+  esac
 fi
 
 f_no_ref="${f%@*}"

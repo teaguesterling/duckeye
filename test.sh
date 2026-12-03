@@ -751,7 +751,7 @@ has 'c3: a URL with no suffix still reads as html' "read_html_blocks('https://ex
     sent_any -T 'https://example.invalid/'
 # Kept rows: panduck has no answer (NULL) for a code suffix it does not name, so the
 # CLI's own table still routes it.
-has 'c3: panduck NULL: a .rs file still reads as code' 'Worker' $DUCKEYE "$TMP/c3.rs"
+has 'c3: panduck NULL: a .rs file still reads as code' 'Worker' $DUCKEYE -T "$TMP/c3.rs"
 # .txt is panduck's text, which duckeye reads as markdown. It was an unsupported extension.
 cp "$TMP/doc.md" "$TMP/notes.txt"
 has 'c3: a .txt file reads as markdown' 'alpha body' $DUCKEYE "$TMP/notes.txt"

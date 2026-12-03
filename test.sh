@@ -721,7 +721,10 @@ has 'c3: a .ipynb file asks panduck' "panduck_sniff_format('$TMP/nb.ipynb', NULL
 # Own fixtures: test_code.py and test_code.rs are written further down.
 printf 'class Worker:\n    def execute(self):\n        pass\n' >"$TMP/c3.py"
 printf 'struct Worker;\nfn process() -> bool { true }\n' >"$TMP/c3.rs"
-has 'c3: a .py file asks panduck'    "panduck_sniff_format('$TMP/c3.py', NULL," sent -T "$TMP/c3.py"
+# A code suffix sitting_duck reads is a kept row: it is answered before panduck, so no
+# sniff process starts (+0.38 s each, measured at b3ad001) and panduck 0.14.0 still
+# reads it. panduck names .py itself, and to the same code route.
+no_leak 'c3: a .py file does not ask panduck' 'panduck_sniff_format' sent -T "$TMP/c3.py"
 has 'c3: a .py file still reads as code' 'execute' $DUCKEYE -T "$TMP/c3.py"
 if [[ -f $TMP/z.docx ]]; then
   has 'c3: a .docx file asks panduck' "panduck_sniff_format('$TMP/z.docx', NULL," sent -T "$TMP/z.docx"
@@ -752,6 +755,39 @@ has 'c3: a URL with no suffix still reads as html' "read_html_blocks('https://ex
 # Kept rows: panduck has no answer (NULL) for a code suffix it does not name, so the
 # CLI's own table still routes it.
 has 'c3: panduck NULL: a .rs file still reads as code' 'Worker' $DUCKEYE -T "$TMP/c3.rs"
+# Each kept kind: no sniff, and the same route as at b3ad001, where panduck said NULL
+# (or, for .py/.sh/.rb/.js, a name with the same route). sent_any shows the SQL even when
+# the read itself fails, as .tab does on both sides (a Binder Error, pre-existing).
+no_leak 'c3: kept: a .rs file does not ask panduck' 'panduck_sniff_format' sent -T "$TMP/c3.rs"
+printf 'package main\nfunc Worker() {}\n' >"$TMP/c3.go"
+has     'c3: kept: a .go file reads as code' "read_ast('$TMP/c3.go'" sent_any -T "$TMP/c3.go"
+no_leak 'c3: kept: a .go file does not ask panduck' 'panduck_sniff_format' sent_any -T "$TMP/c3.go"
+printf 'a\tb\n1\t2\n' >"$TMP/c3.tab"
+has     'c3: kept: a .tab file reads as data' "'$TMP/c3.tab'" sent_any "$TMP/c3.tab"
+no_leak 'c3: kept: a .tab file does not ask panduck' 'panduck_sniff_format' sent_any "$TMP/c3.tab"
+printf 'x' >"$TMP/c3.xls"
+has     'c3: kept: a .xls file reads as excel' "read_xlsx('$TMP/c3.xls'" sent_any "$TMP/c3.xls"
+no_leak 'c3: kept: a .xls file does not ask panduck' 'panduck_sniff_format' sent_any "$TMP/c3.xls"
+has     'c3: kept: a .zip URL reads as a zip' "zip_contents('https://example.invalid/a.zip'" \
+    sent_any 'https://example.invalid/a.zip'
+no_leak 'c3: kept: a .zip URL does not ask panduck' 'panduck_sniff_format' \
+    sent_any 'https://example.invalid/a.zip'
+mkdir -p "$TMP/c3repo/.git"
+has     'c3: kept: a .git path reads as a repo' "git_log('$TMP/c3repo'" sent_any "$TMP/c3repo/.git"
+no_leak 'c3: kept: a .git path does not ask panduck' 'panduck_sniff_format' sent_any "$TMP/c3repo/.git"
+# A local .zip is NOT kept: panduck reads its entries, and names a docx or an epub held
+# in a .zip (measured on panduck 0.15.0), so the answer can differ from the suffix.
+printf 'x' >"$TMP/c3.zip"
+has     'c3: a local .zip still asks panduck' "panduck_sniff_format('$TMP/c3.zip', NULL," \
+    sent_any "$TMP/c3.zip"
+# A kept suffix wins over the bytes, as it did before C3: panduck reads an HTML page
+# saved as .ts as html (measured), but duckeye reads a .ts as code.
+cp "$TMP/doc.html" "$TMP/c3page.ts"
+has     'c3: kept: a code suffix wins over its bytes' "read_ast('$TMP/c3page.ts'" sent_any "$TMP/c3page.ts"
+# Schemes and data modes name their own route; they were not asked at b3ad001 either.
+no_leak 'c3: kept: zim:// does not ask panduck' 'panduck_sniff_format' sent_any 'zim://c3.zim/A'
+no_leak 'c3: kept: git:// does not ask panduck' 'panduck_sniff_format' sent_any "git://$TMP/c3repo/x.md"
+no_leak 'c3: kept: -d does not ask panduck' 'panduck_sniff_format' sent_any -d "$TMP/c3.tab"
 # .txt is panduck's text, which duckeye reads as markdown. It was an unsupported extension.
 cp "$TMP/doc.md" "$TMP/notes.txt"
 has 'c3: a .txt file reads as markdown' 'alpha body' $DUCKEYE "$TMP/notes.txt"
@@ -773,6 +809,9 @@ says_only 'c3: sniffing on an old panduck says so, exit 2' 2 \
     env PATH="$TMP/nosniff:$PATH" $DUCKEYE "$TMP/doc.md"
 # -f skips the sniffer, so it is the way through on an old panduck.
 has 'c3: -f still reads on an old panduck' 'alpha body' env PATH="$TMP/nosniff:$PATH" $DUCKEYE -f md "$TMP/doc.md"
+# A code read needs no panduck_sniff_format, so an old panduck still reads it.
+has 'c3: a .py file reads on an old panduck' 'execute' \
+    env PATH="$TMP/nosniff:$PATH" $DUCKEYE -T "$TMP/c3.py"
 
 echo 'output formats'
 has '-t text drops escapes'  'alpha body'   $DUCKEYE -t text -S Alpha "$TMP/doc.md"

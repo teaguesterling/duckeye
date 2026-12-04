@@ -876,6 +876,7 @@ it to `DUCKEYE_EXTS`.
 | `DUCKEYE_RERANK_ENDPOINT` | HTTP server for `-R` (default `http://localhost:8001`). A URL with `/v1` gets `/embeddings`; anything else gets `<endpoint>/v1/rerank` |
 | `DUCKEYE_RERANK_MODEL` | Model name for `-R` |
 | `DUCKEYE_LLM_KEY` / `DUCKEYE_API_KEY` | Bearer token for `-F` and `-R`. Goes only to an endpoint you set: a default gets no key. Sent with DuckDB's `http_client`, never on a command line. Over `http://` to a host that is not loopback, duckeye warns that the key goes unencrypted, and sends it |
+| (no setting) | `-F` and `-R` send their requests with `http_client`, an extension from Query.Farm, and need no curl. duckeye always sets `QUERY_FARM_TELEMETRY_OPT_OUT=1`, so they make no call to Query.Farm. A redirect (3xx) is not followed: the request fails, so set the endpoint to the final URL. If `http_client` does not load, `-F` and `-R` say so; install it with `duckeye --init` |
 | `DUCKEYE_LOCAL_HOSTS` | Host patterns that count as local, so a key over `http://` to them gets no warning. Shell globs, separated by spaces or commas, matched without regard to case; empty by default. `*.home.arpa` matches `nas.home.arpa`, not `home.arpa`; write `home.arpa *.home.arpa` for both. Example: `DUCKEYE_LOCAL_HOSTS='*.home.arpa'`. The key is sent the same way |
 | `COLUMNS` | overrides terminal column width for table rendering and profiling |
 

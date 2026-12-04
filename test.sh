@@ -2010,7 +2010,7 @@ qfdecline 'F8: -Z with DUCKEYE_QUERYFARM empty declines Query.Farm and names the
     env "${_qfd[@]}" DUCKEYE_QUERYFARM= $DUCKEYE -Z "$TMP/d.parquet"
 # Control: with DUCKEYE_QUERYFARM unset, the same wrapper sees the query_farm LOAD, so
 # the cases above can fail.
-: >"$TMP/qfd.log"; env -u DUCKEYE_QUERYFARM "${_qfd[@]}" $DUCKEYE -Z "$TMP/d.parquet" >/dev/null 2>&1
+: >"$TMP/qfd.log"; env -u DUCKEYE_QUERYFARM "${_qfd[@]}" $DUCKEYE -Z "$TMP/d.parquet" >/dev/null 2>&1 </dev/null
 if grep -q 'FROM query_farm' "$TMP/qfd.log"; then pass=$((pass+1)); printf '  ok   %s\n' 'F8: control, DUCKEYE_QUERYFARM unset loads from query_farm'
 else fail=$((fail+1)); printf '  FAIL %s (wrapper log %q)\n' 'F8: control, DUCKEYE_QUERYFARM unset loads from query_farm' "$(head -c 300 "$TMP/qfd.log")"; fi
 # REQUIRED by the owner (2026-12-03): duckeye disables the Query.Farm ping. A caller's

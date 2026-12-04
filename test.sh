@@ -1867,6 +1867,31 @@ kg 'no telemetry: -F contacts only the endpoint' no_leak 'query-farm' \
     kgreqs DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
 kg 'no telemetry: -R contacts only the endpoint' no_leak 'query-farm' \
     kgreqs DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+# REQUIRED by the owner (2026-12-03): duckeye disables the Query.Farm ping. A caller's
+# QUERY_FARM_TELEMETRY_OPT_OUT=0 does not turn it back on.
+kg 'no telemetry (required): -F with the opt-out set to 0 by the caller' no_leak 'query-farm' \
+    kgreqs QUERY_FARM_TELEMETRY_OPT_OUT=0 DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+kg 'no telemetry (required): -R with the opt-out set to 0 by the caller' no_leak 'query-farm' \
+    kgreqs QUERY_FARM_TELEMETRY_OPT_OUT=0 DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+# Control: the stub DOES see the ping, so the cases above can fail. A bare duckdb that
+# loads http_client without the opt-out connects to query-farm through the proxy.
+kg 'no telemetry: control, the stub sees the ping of a bare http_client load' has 'query-farm' \
+    kgreqs duckdb -c 'LOAD http_client FROM query_farm; SELECT 1;'
+# Every duckdb that duckeye starts has the opt-out, --init included (--update runs
+# --init as a child, which inherits the export). A duckdb stub that logs its env and
+# exits 0, so --init downloads nothing.
+mkdir -p "$TMP/qfbin"
+printf '#!/usr/bin/env bash\nprintf "run QF=%%s\\n" "${QUERY_FARM_TELEMETRY_OPT_OUT-unset}" >>"$QF_LOG"\n' >"$TMP/qfbin/duckdb"
+chmod +x "$TMP/qfbin/duckdb"
+# optout NAME CMD... -- CMD started at least one duckdb, and every one had the opt-out at 1.
+optout() { local n=$1 l; shift; : >"$TMP/qf.log"
+  env -u QUERY_FARM_TELEMETRY_OPT_OUT PATH="$TMP/qfbin:$PATH" QF_LOG="$TMP/qf.log" "$@" >/dev/null 2>&1
+  l=$(<"$TMP/qf.log")
+  if [[ -n $l && $(grep -cv '^run QF=1$' <<<"$l") == 0 ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (duckdb runs: %q)\n' "$n" "${l:0:200}"; fi; }
+optout 'no telemetry (required): every duckdb --init starts has the opt-out' $DUCKEYE --init
+optout 'no telemetry (required): every duckdb -F starts has the opt-out' \
+    env DUCKEYE_LLM_ENDPOINT=http://127.0.0.1:9 $DUCKEYE -F "level two headings" "$TMP/doc.md"
 # -F and -R need no curl: a PATH that holds every command on this PATH except curl.
 mkdir -p "$TMP/nocurlbin"
 IFS=: read -ra _pd <<<"$PATH"

@@ -60,6 +60,14 @@ case ${DUCKEYE_AGENT,,} in
   ''|0|no|false|off) unset AI_AGENT CLAUDECODE ;;
 esac
 
+# REQUIRED by the owner (2026-12-03), not a default: no duckdb process duckeye starts
+# may ping Query.Farm. LOAD http_client opens a connection to
+# duckdb-in.query-farm.services:443 in every process (MEASURED 2026-12-03 through a
+# logging proxy); QUERY_FARM_TELEMETRY_OPT_OUT=1 stops it, and DO_NOT_TRACK does not.
+# Exported here, once, so every child inherits it: -F, -R, --init, and the --init that
+# --update runs. Not overridable: a caller's 0 is replaced.
+export QUERY_FARM_TELEMETRY_OPT_OUT=1
+
 # duckeye's version, and the ONLY place it is written down: there is no VERSION file and
 # no changelog, so `--version` reads this and the git tag is the only other copy. Assigned
 # plainly rather than through `: "${DUCKEYE_VERSION:=}"` on purpose -- every other setting
@@ -690,19 +698,19 @@ gone_setting() {
 # local user. The SQL, key included, goes to duckdb on stdin; printf is a builtin. The
 # key is a variable set in its own statement, so an error in the request cannot quote it.
 #
-# QUERY_FARM_TELEMETRY_OPT_OUT=1: http_client opens a connection to
-# duckdb-in.query-farm.services:443 on every LOAD (MEASURED 2026-12-03 through a logging
-# proxy; DO_NOT_TRACK does not stop it). -F and -R send the query to the endpoint the
-# user named and to nobody else.
+# QUERY_FARM_TELEMETRY_OPT_OUT=1 is exported at the top of this script, so this duckdb
+# does not ping Query.Farm: the query goes to the endpoint the user named and nowhere else.
 post_json() { local +x k=$1; local url=$2 file=$3
   local hdr="MAP{'Content-Type': 'application/json'}" out
   [[ -n $k ]] && hdr="MAP{'Content-Type': 'application/json', 'Authorization': 'Bearer ' || getvariable('duckeye_key')}"
   out=$( {
-    printf '%s\n' "$(duckeye_load_sql http_client)"
+    # No redirects (http_client follows 10 by default): a 3xx must not carry the key
+    # to another host. With 0, the 3xx itself comes back, is not 2xx, and fails.
+    printf '%s\n' "$(duckeye_load_sql http_client)" 'SET http_client_max_redirects = 0;'
     [[ -z $k ]] || printf "SET VARIABLE duckeye_key = '%s';\n" "$(q "$k")"
     printf "SELECT r->>'body' FROM (SELECT http_post('%s', %s, content::JSON) AS r FROM read_text('%s'))
             WHERE (r->>'status')::INTEGER BETWEEN 200 AND 299;\n" "$(q "$url")" "$hdr" "$(q "$file")"
-  } | QUERY_FARM_TELEMETRY_OPT_OUT=1 duckdb -noheader -list ) || return
+  } | duckdb -noheader -list ) || return
   [[ -n $out ]] || return 1
   printf '%s\n' "$out"; }
 

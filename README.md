@@ -284,8 +284,9 @@ where the AST loses content, which is why `-t md` no longer goes through one.
 > from [Query.Farm's own repository](https://query.farm/products/extensions/),
 > which `--init` now registers; the community registry still serves copies whose
 > init throws. `-F` and `-R` send their requests with `http_client`, so they need no
-> curl. duckeye sets `QUERY_FARM_TELEMETRY_OPT_OUT=1` for those requests: without it,
-> each load of `http_client` also connects to `duckdb-in.query-farm.services`.
+> curl. duckeye exports `QUERY_FARM_TELEMETRY_OPT_OUT=1` for every DuckDB process it
+> starts, `--init` and `--update` included: without it, each load of `http_client`
+> also connects to `duckdb-in.query-farm.services`.
 > That is a THIRD-PARTY binary source: set `DUCKEYE_QUERYFARM=` to
 > decline it and lose `-Z` sparklines and profile histograms, and `-F` and `-R`. Everything else — rendering, `-T`, `-S`, `-s`, `-Q` and every writer — is
 > unaffected.

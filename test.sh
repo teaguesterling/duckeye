@@ -2964,9 +2964,10 @@ refuses64 'data:docx names the doc family'           'doc:docx'   $DUCKEYE -f da
 refuses64 '-Q with log is refused'                   '-Q is for ast' $DUCKEYE -Q function -f log "$TMP/ci.log"
 refuses64 '-Q with transcript is refused'            '-Q is for ast' $DUCKEYE -Q function -f transcript:claude-code "$TMP/session.jsonl"
 # 6. With no -f the C3 order holds, and duckeye adds no guess of its own: a .log is not a
-#    code or data suffix, so panduck_sniff_format names it. Green at 1c25885 too; it pins
-#    that the change keeps today's route (the bytes render as text).
-has       'a .log with no -f keeps the sniffed route' 'test_kumquat' $DUCKEYE -t md "$TMP/ci.log"
+#    code or data suffix, so panduck_sniff_format is asked. Released panduck answers NULL
+#    for it, and duckeye refuses the suffix (measured at 1c25885, exit 2). Green at the
+#    base too: it pins that duckeye did not add a log guess of its own.
+old_panduck exits_with 'a .log with no -f gets no duckeye guess' 2 'unsupported extension' $DUCKEYE -t md "$TMP/ci.log"
 # 7. Missing pieces. Red at 1c25885: -f log is an unknown suffix there.
 old_panduck exits_with '-f log on a panduck without families' 2 'duckeye --update' $DUCKEYE -f log "$TMP/ci.log"
 families    exits_with 'transcript without quackie_stack gives panduck'"'"'s line' 2 \

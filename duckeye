@@ -68,6 +68,12 @@ esac
 # --update runs. Not overridable: a caller's 0 is replaced.
 export QUERY_FARM_TELEMETRY_OPT_OUT=1
 
+# The API key stays in this process and goes to no child. `export -n` keeps the values
+# and drops the export, so no duckdb (or other child) that duckeye starts holds
+# DUCKEYE_LLM_KEY or DUCKEYE_API_KEY in its /proc/PID/environ. post_json sends the key
+# to its duckdb on stdin. The caller's own shell still holds what it exported.
+export -n DUCKEYE_LLM_KEY DUCKEYE_API_KEY 2>/dev/null
+
 # duckeye's version, and the ONLY place it is written down: there is no VERSION file and
 # no changelog, so `--version` reads this and the git tag is the only other copy. Assigned
 # plainly rather than through `: "${DUCKEYE_VERSION:=}"` on purpose -- every other setting
@@ -700,9 +706,10 @@ gone_setting() {
 #
 # The key is on no argv: `ps` shows an argv to every local user. The SQL, key included,
 # goes to duckdb on stdin; printf is a builtin. The key is a variable set in its own
-# statement, so an error in the request cannot quote it. The duckdb child starts without
-# DUCKEYE_LLM_KEY and DUCKEYE_API_KEY, so its /proc/PID/environ does not hold the key
-# either. (duckeye's own process still holds what the caller exported.)
+# statement, so an error in the request cannot quote it. No duckdb child holds the key in
+# its /proc/PID/environ: the `export -n` at the top of this script takes DUCKEYE_LLM_KEY
+# and DUCKEYE_API_KEY out of every child's environment. (duckeye's own process keeps the
+# values.)
 #
 # -bail: duckdb stops at the first failed statement. Without it, a failed LOAD or SET
 # (an http_client build without http_client_max_redirects) does not stop the request,
@@ -720,16 +727,20 @@ post_json() { local +x k=$1; local url=$2 file=$3
     [[ -z $k ]] || printf "SET VARIABLE duckeye_key = '%s';\n" "$(q "$k")"
     printf "SELECT r->>'body' FROM (SELECT http_post('%s', %s, content::JSON) AS r FROM read_text('%s'))
             WHERE (r->>'status')::INTEGER BETWEEN 200 AND 299;\n" "$(q "$url")" "$hdr" "$(q "$file")"
-  } | env -u DUCKEYE_LLM_KEY -u DUCKEYE_API_KEY duckdb -bail -noheader -list ) || return
+  } | duckdb -bail -noheader -list ) || return
   [[ -n $out ]] || return 1
   printf '%s\n' "$out"; }
 
 # need_http_client FLAG -- -F or -R got no answer. If http_client itself does not load,
 # say so and how to install it, rather than "could not connect" to an endpoint that
 # post_json never tried. Runs only on that failure path; it sends no request.
+# A DUCKEYE_QUERYFARM without http_client makes the LOAD unqualified, and that LOAD is
+# what fails: --init does not fix it, so the message names the variable instead.
 need_http_client() {
-  duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql http_client)" >/dev/null 2>&1 ||
-    die "$1 needs the http_client extension (from Query.Farm), and it did not load. Install it with: duckeye --init" 1; }
+  duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql http_client)" >/dev/null 2>&1 && return
+  [[ " ${DUCKEYE_QUERYFARM-} " == *" http_client "* ]] ||
+    die "$1 needs the http_client extension (from Query.Farm), and it did not load: DUCKEYE_QUERYFARM ('${DUCKEYE_QUERYFARM-}') leaves it out; add http_client to DUCKEYE_QUERYFARM, or unset it." 1
+  die "$1 needs the http_client extension (from Query.Farm), and it did not load. Install it with: duckeye --init" 1; }
 
 # key_preflight KEY ENDPOINT -- run before a keyed request. A key over http:// to a host
 # that is not loopback crosses the network in clear text: warn once, and still send (a

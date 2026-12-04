@@ -1822,7 +1822,8 @@ offargv() { local n=$1 req=$2 key=$3 tail="auth=Bearer $3 host=$4" l bad=; shift
 # request, the stub logs argv-leak. Without this control, a scan that reads nothing
 # passes every offargv case.
 argvcontrol() { local n=$1 p; shift
-  bash -c 'sleep 30' "$_k" & p=$!
+  # `; :` keeps bash alive: with one command, bash execs sleep and the key leaves the argv.
+  bash -c 'sleep 30; :' "$_k" & p=$!
   _run "$@"; kill "$p" 2>/dev/null; wait "$p" 2>/dev/null
   if [[ $_out == *'argv-leak POST /api/generate'* ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
   else fail=$((fail+1)); printf '  FAIL %s (no argv-leak line, log %q)\n' "$n" "${_out:0:300}"; fi; }

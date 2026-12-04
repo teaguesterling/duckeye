@@ -1974,6 +1974,45 @@ kg 'no http_client: -R says to run duckeye --init' dies_with 'duckeye --init' \
 kg 'no http_client: -F with DUCKEYE_QUERYFARM=textplot says to add http_client to it' dies_with \
     'add http_client to DUCKEYE_QUERYFARM' \
     "${_kg_env[@]}" DUCKEYE_QUERYFARM=textplot DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+kg 'no http_client: -R with DUCKEYE_QUERYFARM=textplot says to add http_client to it' dies_with \
+    'add http_client to DUCKEYE_QUERYFARM' \
+    "${_kg_env[@]}" DUCKEYE_QUERYFARM=textplot DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+# F8: an EMPTY DUCKEYE_QUERYFARM declines Query.Farm, as README and --help promise. A
+# caller must be able to refuse the third-party source; only an UNSET one gets the
+# default. A duckdb wrapper logs every child's argv and stdin (post_json pipes its SQL),
+# so the cases fail if any child names query_farm, and pass only if some child ran.
+mkdir -p "$TMP/qfdbin"
+cat >"$TMP/qfdbin/duckdb" <<'SHEOF'
+#!/usr/bin/env bash
+printf 'child args=[%s]\n' "$*" >>"$QFD_LOG"
+exec "$QFD_DUCKDB" "$@" < <(tee -a "$QFD_LOG")
+SHEOF
+chmod +x "$TMP/qfdbin/duckdb"
+_qfd=(PATH="$TMP/qfdbin:$PATH" QFD_DUCKDB="$(command -v duckdb)" QFD_LOG="$TMP/qfd.log")
+# qfdecline NAME PATTERN CMD... -- CMD fails, PATTERN is in stderr, the wrapper logged a
+# duckdb child, and no child named query_farm.
+qfdecline() { local n=$1 pat=$2 bad=; shift 2; : >"$TMP/qfd.log"; _run "$@"
+  (( _rc != 0 )) || bad='exit 0'
+  [[ $_err == *"$pat"* ]] || bad="${bad:+$bad; }stderr has no ${pat@Q}"
+  [[ -s $TMP/qfd.log ]] || bad="${bad:+$bad; }the wrapper logged no duckdb child"
+  ! grep -q query_farm "$TMP/qfd.log" ||
+    bad="${bad:+$bad; }a child named query_farm: $(grep -m 1 query_farm "$TMP/qfd.log")"
+  if [[ -z $bad ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (%s)\n' "$n" "$bad"; fi; }
+kg 'F8: -F with DUCKEYE_QUERYFARM empty declines Query.Farm and names the variable' qfdecline \
+    'add http_client to DUCKEYE_QUERYFARM' \
+    "${_kg_env[@]}" "${_qfd[@]}" DUCKEYE_QUERYFARM= DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+kg 'F8: -R with DUCKEYE_QUERYFARM empty declines Query.Farm and names the variable' qfdecline \
+    'add http_client to DUCKEYE_QUERYFARM' \
+    "${_kg_env[@]}" "${_qfd[@]}" DUCKEYE_QUERYFARM= DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+qfdecline 'F8: -Z with DUCKEYE_QUERYFARM empty declines Query.Farm and names the variable' \
+    'add textplot to DUCKEYE_QUERYFARM' \
+    env "${_qfd[@]}" DUCKEYE_QUERYFARM= $DUCKEYE -Z "$TMP/d.parquet"
+# Control: with DUCKEYE_QUERYFARM unset, the same wrapper sees the query_farm LOAD, so
+# the cases above can fail.
+: >"$TMP/qfd.log"; env -u DUCKEYE_QUERYFARM "${_qfd[@]}" $DUCKEYE -Z "$TMP/d.parquet" >/dev/null 2>&1
+if grep -q 'FROM query_farm' "$TMP/qfd.log"; then pass=$((pass+1)); printf '  ok   %s\n' 'F8: control, DUCKEYE_QUERYFARM unset loads from query_farm'
+else fail=$((fail+1)); printf '  FAIL %s (wrapper log %q)\n' 'F8: control, DUCKEYE_QUERYFARM unset loads from query_farm' "$(head -c 300 "$TMP/qfd.log")"; fi
 # REQUIRED by the owner (2026-12-03): duckeye disables the Query.Farm ping. A caller's
 # QUERY_FARM_TELEMETRY_OPT_OUT=0 does not turn it back on.
 kg 'no telemetry (required): -F with the opt-out set to 0 by the caller' no_leak 'query-farm' \
@@ -1997,6 +2036,25 @@ optout() { local n=$1 l; shift; : >"$TMP/qf.log"
   if [[ -n $l && $(grep -cv '^run QF=1$' <<<"$l") == 0 ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
   else fail=$((fail+1)); printf '  FAIL %s (duckdb runs: %q)\n' "$n" "${l:0:200}"; fi; }
 optout 'no telemetry (required): every duckdb --init starts has the opt-out' $DUCKEYE --init
+# F8: --init with DUCKEYE_QUERYFARM empty installs nothing from Query.Farm, and says so.
+# A duckdb stub logs each argv and exits 0, so nothing is downloaded.
+mkdir -p "$TMP/qfibin"
+printf '#!/usr/bin/env bash\nprintf "run %%s\\n" "$*" >>"$QFI_LOG"\n' >"$TMP/qfibin/duckdb"
+chmod +x "$TMP/qfibin/duckdb"
+# qfinit NAME WANT QF CMD... -- the stub logged a run, stdout has WANT, and the log names
+# query_farm exactly when QF is yes.
+qfinit() { local n=$1 want=$2 qf=$3 bad= o; shift 3; : >"$TMP/qfi.log"
+  o=$(env PATH="$TMP/qfibin:$PATH" QFI_LOG="$TMP/qfi.log" "$@" 2>/dev/null)
+  [[ -s $TMP/qfi.log ]] || bad='the stub logged no duckdb run'
+  [[ $o == *"$want"* ]] || bad="${bad:+$bad; }stdout has no ${want@Q}"
+  if [[ $qf == yes ]]; then grep -q query_farm "$TMP/qfi.log" || bad="${bad:+$bad; }no run named query_farm"
+  elif grep -q query_farm "$TMP/qfi.log"; then bad="${bad:+$bad; }a run named query_farm"; fi
+  if [[ -z $bad ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (%s)\n' "$n" "$bad"; fi; }
+qfinit 'F8: --init with DUCKEYE_QUERYFARM empty installs nothing from Query.Farm and says so' \
+    'DUCKEYE_QUERYFARM is empty' no env DUCKEYE_QUERYFARM= $DUCKEYE --init
+qfinit 'F8: control, --init with DUCKEYE_QUERYFARM unset installs from query_farm' \
+    'installed' yes env -u DUCKEYE_QUERYFARM $DUCKEYE --init
 optout 'no telemetry (required): every duckdb -F starts has the opt-out' \
     env DUCKEYE_LLM_ENDPOINT=http://127.0.0.1:9 $DUCKEYE -F "level two headings" "$TMP/doc.md"
 # -F and -R need no curl: a PATH that holds every command on this PATH except curl.
@@ -2215,7 +2273,7 @@ allkeyenv() { local n=$1 min=$2 want=$3 bad= c; shift 3; : >"$TMP/allkey.log"; :
 # allkeyctl NAME CMD... -- control: the caller plants the key in another variable, and
 # the wrapper must report it, so a wrapper that logs nothing cannot pass the cases below.
 allkeyctl() { local n=$1; shift; : >"$TMP/allkey.log"; _run "$@"
-  if grep -q 'env=\[PLANTED_KEY \]' "$TMP/allkey.log"; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  if grep -q 'env=\[[^]]*PLANTED_KEY ' "$TMP/allkey.log"; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
   else fail=$((fail+1)); printf '  FAIL %s (the wrapper did not see the planted key: %q)\n' "$n" "$(head -c 300 "$TMP/allkey.log")"; fi; }
 kg 'F6: control, the wrapper sees a key the caller planted in another variable' allkeyctl \
     "${_kg_env[@]}" "${_allkey[@]}" ALLKEY_DUCKDB="$(command -v duckdb)" PLANTED_KEY=$_k \

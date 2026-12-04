@@ -1657,7 +1657,8 @@ kill "$_httpd" 2>/dev/null; wait "$_httpd" 2>/dev/null
 # "CONNECT host:443", which the stub refuses: the key inside TLS is not visible to it.
 # With KG_SCAN_KEY set, it reads every /proc/*/cmdline WHILE it holds each request, and
 # logs "argv-leak METHOD PATH" if one holds the key: `ps` shows an argv to every local
-# user. Each request body goes to LOG.body, as "json=ok BODY" or "json=bad BODY".
+# user. It also logs "env-leak METHOD PATH" if the /proc/*/environ of a duckdb process
+# holds the key. Each request body goes to LOG.body, as "json=ok BODY" or "json=bad BODY".
 cat >"$TMP/llmsock.py" <<'PYEOF'
 import http.server, json, os, socketserver, sys, urllib.parse
 sock, log = sys.argv[1], sys.argv[2]
@@ -1671,11 +1672,24 @@ def argv_has_key():
                 if scan in f.read(): return True
         except OSError: pass
     return False
+# A process whose argv[0] is duckdb and whose environment holds the key. The caller's
+# own shell may export the key; the duckdb child that sends the request must not hold it.
+def duckdb_env_has_key():
+    for p in os.listdir("/proc"):
+        if not p.isdigit(): continue
+        try:
+            with open(f"/proc/{p}/cmdline", "rb") as f:
+                if os.path.basename(f.read().split(b"\0")[0]) != b"duckdb": continue
+            with open(f"/proc/{p}/environ", "rb") as f:
+                if scan in f.read(): return True
+        except OSError: pass
+    return False
 class H(http.server.BaseHTTPRequestHandler):
     def _any(self):
         n = 0 if self.command == "CONNECT" else int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n)
         leak = bool(scan) and argv_has_key()
+        envleak = bool(scan) and duckdb_env_has_key()
         path = self.path
         if path.startswith("http://"):
             u = urllib.parse.urlsplit(path)
@@ -1683,6 +1697,7 @@ class H(http.server.BaseHTTPRequestHandler):
         with open(log, "a") as f:
             f.write(f"{self.command} {path} auth={self.headers.get('Authorization', 'none')} host={self.headers.get('Host', 'none')}\n")
             if leak: f.write(f"argv-leak {self.command} {path}\n")
+            if envleak: f.write(f"env-leak {self.command} {path}\n")
         if raw:
             text = raw.decode("utf-8", "replace")
             try: json.loads(text); ok = "ok"
@@ -1741,7 +1756,7 @@ nokey() { local n=$1 req=$2; shift 2; _run "$@"
 # keyed NAME REQ TAIL CMD... -- the log holds "REQ TAIL", and every request ends in TAIL
 # (the key and the destination).
 keyed() { local n=$1 req=$2 tail=$3 l bad=; shift 3; _run "$@"
-  while IFS= read -r l; do [[ $l == *" $tail" ]] || bad=1; done <<<"$_out"
+  while IFS= read -r l; do [[ $l == *" $tail" || $l == env-leak* ]] || bad=1; done <<<"$_out"
   if [[ -z $bad && $_out == *"$req $tail"* ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
   else fail=$((fail+1)); printf '  FAIL %s (want every request to end %q, log %q)\n' "$n" "$tail" "${_out:0:300}"; fi; }
 # The HTTP cases name the TCP stub as the proxy for http:// and https://, so it gets
@@ -1813,7 +1828,7 @@ argvreqs() { kgreqs "$@"; }
 # offargv NAME REQ KEY HOST CMD... -- every request carries KEY to HOST, one of them is
 # REQ, and the stub logged no argv-leak line.
 offargv() { local n=$1 req=$2 key=$3 tail="auth=Bearer $3 host=$4" l bad=; shift 4; _run "$@"
-  while IFS= read -r l; do [[ $l == *" $tail" || $l == argv-leak* ]] || bad='a request lacks the header'; done <<<"$_out"
+  while IFS= read -r l; do [[ $l == *" $tail" || $l == argv-leak* || $l == env-leak* ]] || bad='a request lacks the header'; done <<<"$_out"
   [[ $_out == *"$req $tail"* ]] || bad='the header did not arrive'
   [[ $_out != *argv-leak* ]] || bad="${bad:+$bad; }the key is on an argv while the request runs"
   if [[ -z $bad ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
@@ -1836,6 +1851,32 @@ kg 'key off argv: -F named /v1 endpoint' offargv 'POST /v1/chat/completions' $_k
 kg 'key off argv: -R named endpoint' offargv 'POST /v1/rerank' $_k other.invalid \
     argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
 kg 'key off argv: -R named /v1 endpoint' offargv 'POST /v1/embeddings' $_k other.invalid \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid/v1 "${_kgR[@]}"
+# The duckdb that sends the request does not hold the key in its environment either:
+# post_json starts it without DUCKEYE_LLM_KEY and DUCKEYE_API_KEY. /proc/PID/environ is
+# readable by the same user only, and the caller's own shell holds what it exported.
+# offenv NAME REQ KEY HOST CMD... -- REQ carries KEY to HOST, and the stub logged no env-leak.
+offenv() { local n=$1 req=$2 bad=; local tail="auth=Bearer $3 host=$4"; shift 4; _run "$@"
+  [[ $_out == *"$req $tail"* ]] || bad='the header did not arrive'
+  [[ $_out != *env-leak* ]] || bad="${bad:+$bad; }a duckdb child holds the key in its environment"
+  if [[ -z $bad ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (%s, log %q)\n' "$n" "$bad" "${_out:0:300}"; fi; }
+# Control: a process named duckdb that holds the key in its environment during the
+# request is seen. Without it, a scan that reads nothing passes every offenv case.
+envcontrol() { local n=$1 p; shift
+  env DUCKEYE_LLM_KEY="$_k" bash -c 'exec -a duckdb sleep 30' & p=$!
+  _run "$@"; kill "$p" 2>/dev/null; wait "$p" 2>/dev/null
+  if [[ $_out == *'env-leak POST /api/generate'* ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (no env-leak line, log %q)\n' "$n" "${_out:0:300}"; fi; }
+kg 'key off env: control, the scan sees a key in a duckdb environment' envcontrol \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+kg 'key off env: -F named endpoint, DUCKEYE_LLM_KEY' offenv 'POST /api/generate' $_k other.invalid \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+kg 'key off env: -F named /v1 endpoint, DUCKEYE_API_KEY' offenv 'POST /v1/chat/completions' $_k other.invalid \
+    argvreqs DUCKEYE_API_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid/v1 "${_kgF[@]}"
+kg 'key off env: -R named endpoint' offenv 'POST /v1/rerank' $_k other.invalid \
+    argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+kg 'key off env: -R named /v1 endpoint' offenv 'POST /v1/embeddings' $_k other.invalid \
     argvreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid/v1 "${_kgR[@]}"
 # A named https:// endpoint: the request goes over TLS, so the stub sees only
 # "CONNECT other.invalid:443" and never the key in clear, and no argv holds the key.
@@ -1885,6 +1926,48 @@ kg 'no redirect: -F with a key does not follow a 302' noredir \
     kgreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid/r302 "${_kgF[@]}"
 kg 'no redirect: -R fails on a 302' dies_with 'reranker' \
     "${_kg_env[@]}" DUCKEYE_RERANK_ENDPOINT=http://other.invalid/r302 "${_kgR[@]}"
+# A duckdb that rewrites DDW_FROM to DDW_TO in its arguments and, when it has no -c, in
+# its stdin, then runs the real duckdb. It stands in for an http_client build that lacks
+# a setting or does not load at all.
+mkdir -p "$TMP/ddwbin"
+cat >"$TMP/ddwbin/duckdb" <<'SHEOF'
+#!/usr/bin/env bash
+a=() c=
+for x in "$@"; do a+=("${x//"$DDW_FROM"/"$DDW_TO"}"); [[ $x == -c ]] && c=1; done
+if [[ -n $c ]]; then exec "$DDW_REAL" "${a[@]}"; fi
+sed "s/$DDW_FROM/$DDW_TO/g" | exec "$DDW_REAL" "${a[@]}"
+SHEOF
+chmod +x "$TMP/ddwbin/duckdb"
+_ddw=(PATH="$TMP/ddwbin:$PATH" DDW_REAL="$(command -v duckdb)")
+# Fail closed: when a setup statement fails (here SET http_client_max_redirects, as in an
+# http_client build without that setting), the keyed request is not sent at all. Without
+# bail, duckdb runs the next statement, and the key goes out with 10 redirects allowed.
+# nothingsent NAME CMD... -- CMD fails and the stub saw no request.
+nothingsent() { local n=$1; shift; : >"$TMP/kg.log"; _run "$@"
+  if (( _rc != 0 )) && [[ ! -s $TMP/kg.log ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (rc %s, stub log %q)\n' "$n" "$_rc" "$(head -c 300 "$TMP/kg.log")"; fi; }
+kg 'fail closed: -F with a key sends nothing when the no-redirect setting fails' nothingsent \
+    "${_kg_env[@]}" "${_ddw[@]}" DDW_FROM=http_client_max_redirects DDW_TO=http_client_no_such_setting \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+kg 'fail closed: -R with a key sends nothing when the no-redirect setting fails' nothingsent \
+    "${_kg_env[@]}" "${_ddw[@]}" DDW_FROM=http_client_max_redirects DDW_TO=http_client_no_such_setting \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+# Control: the same wrapper with a rewrite that changes nothing lets the request through,
+# so the cases above fail for the setting and not for the wrapper.
+kg 'fail closed: control, the wrapper with no rewrite still sends the request' has 'POST /api/generate' \
+    kgreqs "${_ddw[@]}" DDW_FROM=no-such-text DDW_TO=no-such-text \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+# When http_client does not load, -F and -R name it and say how to install it, rather
+# than "could not connect" to an endpoint they never tried.
+_noload=("${_kg_env[@]}" "${_ddw[@]}" DDW_FROM='LOAD http_client' DDW_TO='LOAD http_client_absent')
+kg 'no http_client: -F names the extension' dies_with 'http_client' \
+    "${_noload[@]}" DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+kg 'no http_client: -F says to run duckeye --init' dies_with 'duckeye --init' \
+    "${_noload[@]}" DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+kg 'no http_client: -R names the extension' dies_with 'http_client' \
+    "${_noload[@]}" DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+kg 'no http_client: -R says to run duckeye --init' dies_with 'duckeye --init' \
+    "${_noload[@]}" DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
 # REQUIRED by the owner (2026-12-03): duckeye disables the Query.Farm ping. A caller's
 # QUERY_FARM_TELEMETRY_OPT_OUT=0 does not turn it back on.
 kg 'no telemetry (required): -F with the opt-out set to 0 by the caller' no_leak 'query-farm' \
@@ -2110,6 +2193,11 @@ no_leak 'README no longer asks for curl 7.55'       '7.55' cat README.md
 no_leak 'installation.md no longer asks for curl 7.55' '7.55' cat docs/installation.md
 has 'README names http_client for -F and -R'       'http_client' cat README.md
 has 'installation.md names http_client for -F and -R' 'http_client' cat docs/installation.md
+# A 3xx now fails -F and -R; the docs say so, and say where to point the endpoint.
+has 'README says a redirect fails -F and -R'       'redirect' cat README.md
+has 'README names the Query.Farm opt-out'          'QUERY_FARM_TELEMETRY_OPT_OUT=1' cat README.md
+has '--help says a redirect fails -F and -R'       'redirect' $DUCKEYE --help
+has '--help names the Query.Farm opt-out'          'QUERY_FARM_TELEMETRY_OPT_OUT=1' $DUCKEYE --help
 kill "$_kgd" 2>/dev/null; wait "$_kgd" 2>/dev/null
 has 'outline --json'            '"title":"Alpha"' $DUCKEYE -T --json "$TMP/doc.md"
 has 'section --json'              '"element_type":"heading"' $DUCKEYE -S Alpha --json "$TMP/doc.md"

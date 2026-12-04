@@ -103,10 +103,14 @@ DUCKEYE_VERSION=0.27.0
 # which is why --init does not retry community on 2.0+: the refusal is the author's.
 # Re-probe from a CLEAN HOME before changing this. A populated ~/.duckdb answers an
 # unqualified LOAD from the flat path and makes the community build look fine.
-: "${DUCKEYE_QUERYFARM:=textplot}"
+#
+# http_client is here for -F and -R, which send their requests with its http_post
+# instead of curl. On DuckDB 2.0+ the community build is a stub whose load names
+# Query.Farm as its home (MEASURED 2026-12-03 on 2.0.1).
+: "${DUCKEYE_QUERYFARM:=textplot http_client}"
 # Documented at https://query.farm/products/extensions/ ("Builds are signed and
 # verified"). A THIRD-PARTY binary source: overridable so a caller who does not want
-# it can set DUCKEYE_QUERYFARM= and lose only -Z.
+# it can set DUCKEYE_QUERYFARM= and lose -Z, -F and -R.
 #
 # duckeye runs NO probe to answer this, and that is not tidiness. `--version` must
 # work, and stay silent, with NOTHING else on PATH: test.sh's `version needs nothing
@@ -440,8 +444,9 @@ Env:
                      (default: duck_block_utils markdown webbed zim pdf yaml
                       toml read_lines duck_tails zipfs sitting_duck panduck dmb)
   DUCKEYE_QUERYFARM  --init installs these from Query.Farm's repo, a THIRD-PARTY
-                     source (default: textplot). Set empty to decline it and
-                     lose only -Z sparklines and profile histograms.
+                     source (default: textplot http_client). Set empty to
+                     decline it and lose -Z sparklines and profile histograms,
+                     and -F and -R, which send their requests with http_client.
   DUCKEYE_QUERYFARM_URL  that repo's prefix
                      (default: https://duckdb-extensions.query.farm)
   DUCKEYE_AGENT      pass DuckDB's agent mode through instead of clearing it.
@@ -674,25 +679,40 @@ find_query= rank_criterion= rank_threshold= top_k= dialect= json_out= number_lin
 # replacement. It is never silently ignored.
 gone_setting() {
   [[ -z ${!1:-} ]] || die "$1 is gone: set $2 to the URL of an HTTP server (see --help)" 64; }
-# curl_key KEY ARGS... -- curl ARGS, with a non-empty KEY as the Bearer header. curl
-# reads that header from a pipe (-H @file, curl 7.55+), because `ps` shows an argv to
-# every local user. printf is a builtin, so the key is on no argv there either.
-curl_key() { local +x k=$1; shift
-  if [[ -n $k ]]; then curl -H @<(printf 'Authorization: Bearer %s\n' "$k") "$@"
-  else curl "$@"; fi; }
+# post_json KEY URL FILE -- POST the JSON in FILE to URL through DuckDB's http_client
+# extension, with a non-empty KEY as the Bearer header, and print the response body.
+# http_post does not fail on an HTTP error: it returns {status, reason, body, headers},
+# with status -1 when it cannot connect (MEASURED 2026-12-03, http_client 9bf6584a9d).
+# So only a 2xx body is printed, and anything else prints nothing and fails, as curl -f
+# did: an endpoint that answers 404 must not have its error body ranked.
+#
+# The key is on no argv and in no environment variable. `ps` shows an argv to every
+# local user. The SQL, key included, goes to duckdb on stdin; printf is a builtin. The
+# key is a variable set in its own statement, so an error in the request cannot quote it.
+#
+# QUERY_FARM_TELEMETRY_OPT_OUT=1: http_client opens a connection to
+# duckdb-in.query-farm.services:443 on every LOAD (MEASURED 2026-12-03 through a logging
+# proxy; DO_NOT_TRACK does not stop it). -F and -R send the query to the endpoint the
+# user named and to nobody else.
+post_json() { local +x k=$1; local url=$2 file=$3
+  local hdr="MAP{'Content-Type': 'application/json'}" out
+  [[ -n $k ]] && hdr="MAP{'Content-Type': 'application/json', 'Authorization': 'Bearer ' || getvariable('duckeye_key')}"
+  out=$( {
+    printf '%s\n' "$(duckeye_load_sql http_client)"
+    [[ -z $k ]] || printf "SET VARIABLE duckeye_key = '%s';\n" "$(q "$k")"
+    printf "SELECT r->>'body' FROM (SELECT http_post('%s', %s, content::JSON) AS r FROM read_text('%s'))
+            WHERE (r->>'status')::INTEGER BETWEEN 200 AND 299;\n" "$(q "$url")" "$hdr" "$(q "$file")"
+  } | QUERY_FARM_TELEMETRY_OPT_OUT=1 duckdb -noheader -list ) || return
+  [[ -n $out ]] || return 1
+  printf '%s\n' "$out"; }
 
-# key_preflight KEY ENDPOINT -- run before a keyed request. The key travels as `-H @file`,
-# which curl reads from 7.55: an older curl sends no key and says nothing, so refuse.
-# A key over http:// to a host that is not loopback crosses the network in clear text:
-# warn once, and still send (a home-network endpoint is a real use).
-key_preflight() { local +x k=$1 ep=$2 v h
+# key_preflight KEY ENDPOINT -- run before a keyed request. A key over http:// to a host
+# that is not loopback crosses the network in clear text: warn once, and still send (a
+# home-network endpoint is a real use). There is no curl version check any more: the
+# key goes through http_client, not through curl's `-H @file`.
+key_preflight() { local +x k=$1 ep=$2 h
   [[ -n $k ]] || return 0
-  v=$(curl --version 2>/dev/null | sed -n '1s/^curl \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
-  set -- $v
-  [[ -n ${1:-} ]] || die "cannot read the curl version; a key needs curl 7.55 or newer" 1
-  (( $1 > 7 || ( $1 == 7 && $2 >= 55 ) )) ||
-    die "a key needs curl 7.55 or newer to send it off the command line; this is curl $1.$2" 1
-  ep=${ep,,}   # the scheme and the host name are case-insensitive; curl accepts HTTP://
+  ep=${ep,,}   # the scheme and the host name are case-insensitive: HTTP:// is http://
   [[ $ep == http://* ]] || return 0
   h=${ep#http://}; h=${h%%[/?#]*}; h=${h##*@}
   if [[ $h == \[*\]* ]]; then h=${h%%\]*}; h=${h#\[}; else h=${h%%:*}; fi
@@ -732,13 +752,15 @@ compile_astcss() {
     payload=$(printf '{"model":"%s","messages":[{"role":"system","content":"You are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs or document blocks (e.g. .func#name, .class#name, h2, p, li, blockquote). Emit ONLY the bare CSS selector, with no quotes, markdown, or explanation.\\nLanguage: %s"},{"role":"user","content":"%s"}],"max_tokens":50,"chat_template_kwargs":{"enable_thinking":false}}' "${model:-default}" "$dialect" "$query")
     local ep_clean="${endpoint%/}"
     [[ $ep_clean != */v1 ]] && ep_clean+="/v1"
-    resp=$(curl_key "$key" -s -H "Content-Type: application/json" -d "$payload" "$ep_clean/chat/completions" 2>/dev/null || true)
+    printf '%s' "$payload" >"$tmp/find_payload.json"
+    resp=$(post_json "$key" "$ep_clean/chat/completions" "$tmp/find_payload.json" 2>/dev/null || true)
     if [[ -n $resp ]]; then
       compiled=$(printf '%s' "$resp" | sed -n 's/.*"content":[[:space:]]*"\([^"]*\)".*/\1/p' | tr -d '\n\r' | sed -E 's/^[[:space:]`]+|[[:space:]`]+$//g; s/\\n//g')
     fi
   else
     payload=$(printf '{"model":"%s","prompt":"<|im_start|>system\\nYou are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs. Emit only the selector.\\nLanguage: %s\\n<|im_end|>\\n<|im_start|>user\\n%s\\n<|im_end|>\\n<|im_start|>assistant\\n","stream":false}' "${model:-qwen3.5-0.8b-astcss}" "$dialect" "$query")
-    resp=$(curl_key "$key" -s -H "Content-Type: application/json" -d "$payload" "$endpoint/api/generate" 2>/dev/null || true)
+    printf '%s' "$payload" >"$tmp/find_payload.json"
+    resp=$(post_json "$key" "$endpoint/api/generate" "$tmp/find_payload.json" 2>/dev/null || true)
     if [[ -n "$resp" ]]; then
       compiled=$(printf '%s' "$resp" | sed -n 's/.*"response":"\([^"]*\)".*/\1/p' | tr -d '\n\r' | sed -E 's/^[[:space:]`]+|[[:space:]`]+$//g; s/\\n//g')
     fi
@@ -758,9 +780,9 @@ rerank_candidates() {
   # A key goes only to an endpoint you name: the default local port gets none.
   [[ -n $endpoint ]] || { endpoint=http://localhost:8001; key=; }
   local payload_file=$tmp/rerank_payload.json resp_file=$tmp/scored.json
-  # Each request below uses curl -f: an endpoint that answers an HTTP error (a 404 for a
-  # route it lacks) then writes nothing, and the empty-response check at the end dies.
-  # Without -f the error body was ranked, and -R exited 0 printing only NULL.
+  # post_json prints only a 2xx body: an endpoint that answers an HTTP error (a 404 for
+  # a route it lacks) then writes nothing, and the empty-response check at the end dies.
+  # Once the error body was ranked, and -R exited 0 printing only NULL.
 
   if [[ -n ${DUCKEYE_MOCK_RERANK:-} ]]; then
     printf '%s' "$DUCKEYE_MOCK_RERANK" >"$resp_file"
@@ -777,7 +799,7 @@ rerank_candidates() {
       SELECT to_json(struct_pack(model := '${model:-Qwen/Qwen3-Embedding-0.6B}', input := list_prepend('$(q "$query")', (SELECT list(text) FROM read_json('$cand_file', columns={'text': 'VARCHAR'})))))
     " >"$payload_file" 2>/dev/null || true
 
-    curl_key "$key" -sf -H "Content-Type: application/json" --data-binary @"$payload_file" "$ep_clean/embeddings" >"$tmp/embed_resp.json" 2>/dev/null || true
+    post_json "$key" "$ep_clean/embeddings" "$payload_file" >"$tmp/embed_resp.json" 2>/dev/null || true
 
     if [[ -s "$tmp/embed_resp.json" ]] && grep -q '"embedding"' "$tmp/embed_resp.json"; then
       duckdb -dark-mode -noheader -list -c "
@@ -795,7 +817,7 @@ rerank_candidates() {
     cat "$cand_file" >>"$payload_file"
     printf '}' >>"$payload_file"
 
-    curl_key "$key" -sf -H "Content-Type: application/json" --data-binary @"$payload_file" "$endpoint/v1/rerank" >"$resp_file" 2>/dev/null || true
+    post_json "$key" "$endpoint/v1/rerank" "$payload_file" >"$resp_file" 2>/dev/null || true
   fi
 
   if [[ ! -s "$resp_file" ]]; then

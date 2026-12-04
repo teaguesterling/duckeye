@@ -1690,6 +1690,9 @@ class H(http.server.BaseHTTPRequestHandler):
             with open(log + ".body", "a") as f: f.write(f"json={ok} {text}\n")
         if self.command == "CONNECT":
             self.send_response(502); self.send_header("Content-Length", "0"); self.end_headers(); return
+        if path.startswith("/r302"):
+            self.send_response(302); self.send_header("Location", "http://elsewhere.invalid/landed")
+            self.send_header("Content-Length", "0"); self.end_headers(); return
         if self.command == "POST" and path == "/v1/chat/completions":
             code, body = 200, b'{"choices":[{"message":{"content":"h2"}}]}'
         elif self.command == "POST" and path == "/v1/rerank":
@@ -1867,6 +1870,20 @@ kg 'no telemetry: -F contacts only the endpoint' no_leak 'query-farm' \
     kgreqs DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
 kg 'no telemetry: -R contacts only the endpoint' no_leak 'query-farm' \
     kgreqs DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+# A redirect is not followed: http_client follows 10 by default (MEASURED 2026-12-03),
+# which could carry the key to another host. The 302 must fail the request, and
+# nothing may reach elsewhere.invalid.
+noredir() { local n=$1 bad=; shift; _run "$@"
+  [[ $_out == *'/r302'* ]] || bad='the first request did not arrive'
+  [[ $_out != *elsewhere.invalid* ]] || bad="${bad:+$bad; }the redirect was followed"
+  if [[ -z $bad ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (%s, log %q)\n' "$n" "$bad" "${_out:0:300}"; fi; }
+kg 'no redirect: -R with a key does not follow a 302' noredir \
+    kgreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid/r302 "${_kgR[@]}"
+kg 'no redirect: -F with a key does not follow a 302' noredir \
+    kgreqs DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid/r302 "${_kgF[@]}"
+kg 'no redirect: -R fails on a 302' dies_with 'reranker' \
+    "${_kg_env[@]}" DUCKEYE_RERANK_ENDPOINT=http://other.invalid/r302 "${_kgR[@]}"
 # REQUIRED by the owner (2026-12-03): duckeye disables the Query.Farm ping. A caller's
 # QUERY_FARM_TELEMETRY_OPT_OUT=0 does not turn it back on.
 kg 'no telemetry (required): -F with the opt-out set to 0 by the caller' no_leak 'query-farm' \

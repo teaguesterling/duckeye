@@ -1968,6 +1968,12 @@ kg 'no http_client: -R names the extension' dies_with 'http_client' \
     "${_noload[@]}" DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
 kg 'no http_client: -R says to run duckeye --init' dies_with 'duckeye --init' \
     "${_noload[@]}" DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+# F7: a DUCKEYE_QUERYFARM that leaves out http_client makes the LOAD unqualified, and
+# that is what fails: http_client is installed, so --init is not the remedy. The message
+# names the variable instead.
+kg 'no http_client: -F with DUCKEYE_QUERYFARM=textplot says to add http_client to it' dies_with \
+    'add http_client to DUCKEYE_QUERYFARM' \
+    "${_kg_env[@]}" DUCKEYE_QUERYFARM=textplot DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
 # REQUIRED by the owner (2026-12-03): duckeye disables the Query.Farm ping. A caller's
 # QUERY_FARM_TELEMETRY_OPT_OUT=0 does not turn it back on.
 kg 'no telemetry (required): -F with the opt-out set to 0 by the caller' no_leak 'query-farm' \
@@ -2165,12 +2171,12 @@ SHEOF
 chmod +x "$TMP/keybin/duckdb"
 _key_env=("${_kg_env[@]}" PATH="$TMP/keybin:$PATH" KEY_ENV="$TMP/key.env" KEY_DUCKDB="$(command -v duckdb)")
 # keyenv NAME REQ ENV... CMD... -- the request REQ reached the stub, and the key is in
-# duckdb's environment only as DUCKEYE_LLM_KEY, the caller's own variable. A variable
-# duckeye set is a leak.
+# no duckdb environment as a variable duckeye set. (F6 below asserts that the caller's
+# own DUCKEYE_LLM_KEY is gone from every child too.)
 keyenv() { local n=$1 req=$2 bad=; shift 2; : >"$TMP/key.env"; : >"$TMP/kg.log"
   _run "${_key_env[@]}" "$@"
   [[ $(<"$TMP/kg.log") == *"$req"* ]] || bad="request not sent: $(<"$TMP/kg.log")"
-  grep -q '^DUCKEYE_LLM_KEY=' "$TMP/key.env" || bad="${bad:+$bad; }the duckdb env dump has no DUCKEYE_LLM_KEY"
+  [[ -s $TMP/key.env ]] || bad="${bad:+$bad; }the wrapper logged no duckdb environment"
   if [[ $(grep -v '^DUCKEYE_LLM_KEY=' "$TMP/key.env") == *"$_k"* ]]; then
     bad="${bad:+$bad; }the key is in duckdb's environment as $(grep -v '^DUCKEYE_LLM_KEY=' "$TMP/key.env" | grep -F "$_k" | cut -d= -f1 | tr '\n' ' ')"; fi
   if [[ -z $bad ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
@@ -2180,6 +2186,54 @@ kg 'F1: -F with k, key and sock_key exported by the caller: duckdb does not see 
     'POST /api/generate' "${_exp[@]}" DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
 kg 'F1: -R with k, key and sock_key exported by the caller: duckdb does not see the key' keyenv \
     'POST /v1/rerank' "${_exp[@]}" DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+# F6: no duckdb child of a keyed -F or -R holds the key in its environment: not the one
+# that sends the request, and not the format sniff, the render, -R's embed payload
+# builder, or need_http_client's on the failure path. The env-leak scan above sees only
+# the child alive while the stub holds the request. This wrapper logs every child, one
+# line each: the names of the variables that hold the key, and the start of its argv.
+# ALLKEY_K carries the key to the wrapper, so the wrapper leaves that one name out.
+mkdir -p "$TMP/allkeybin"
+cat >"$TMP/allkeybin/duckdb" <<'SHEOF'
+#!/usr/bin/env bash
+h=$(env | grep -v '^ALLKEY_K=' | grep -F -- "$ALLKEY_K" | cut -d= -f1 | tr '\n' ' ')
+a="$*"; printf 'child env=[%s] args=[%s]\n' "$h" "${a:0:80}" >>"$ALLKEY_LOG"
+exec "$ALLKEY_DUCKDB" "$@"
+SHEOF
+chmod +x "$TMP/allkeybin/duckdb"
+_allkey=(PATH="$TMP/allkeybin:$PATH" ALLKEY_K=$_k ALLKEY_LOG="$TMP/allkey.log")
+# allkeyenv NAME MIN WANT CMD... -- the wrapper logged at least MIN children, one of them
+# with WANT in its argv, and no child holds the key in its environment.
+allkeyenv() { local n=$1 min=$2 want=$3 bad= c; shift 3; : >"$TMP/allkey.log"; : >"$TMP/kg.log"
+  _run "$@"
+  c=$(wc -l <"$TMP/allkey.log")
+  (( c >= min )) || bad="the wrapper logged $c duckdb children, want $min or more"
+  grep -qF -- "$want" "$TMP/allkey.log" || bad="${bad:+$bad; }no child ran with ${want@Q}"
+  ! grep -q 'env=\[[^]]' "$TMP/allkey.log" ||
+    bad="${bad:+$bad; }a duckdb child holds the key: $(grep 'env=\[[^]]' "$TMP/allkey.log" | head -n 2 | tr '\n' '|')"
+  if [[ -z $bad ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (%s)\n' "$n" "$bad"; fi; }
+# allkeyctl NAME CMD... -- control: the caller plants the key in another variable, and
+# the wrapper must report it, so a wrapper that logs nothing cannot pass the cases below.
+allkeyctl() { local n=$1; shift; : >"$TMP/allkey.log"; _run "$@"
+  if grep -q 'env=\[PLANTED_KEY \]' "$TMP/allkey.log"; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (the wrapper did not see the planted key: %q)\n' "$n" "$(head -c 300 "$TMP/allkey.log")"; fi; }
+kg 'F6: control, the wrapper sees a key the caller planted in another variable' allkeyctl \
+    "${_kg_env[@]}" "${_allkey[@]}" ALLKEY_DUCKDB="$(command -v duckdb)" PLANTED_KEY=$_k \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+for _kv in DUCKEYE_LLM_KEY DUCKEYE_API_KEY; do
+  kg "F6: -F with $_kv: no duckdb child holds the key" allkeyenv 3 '-bail -noheader -list' \
+      "${_kg_env[@]}" "${_allkey[@]}" ALLKEY_DUCKDB="$(command -v duckdb)" \
+      $_kv=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
+  kg "F6: -R with $_kv: no duckdb child holds the key" allkeyenv 4 '-bail -noheader -list' \
+      "${_kg_env[@]}" "${_allkey[@]}" ALLKEY_DUCKDB="$(command -v duckdb)" \
+      $_kv=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
+done
+# The failure path: http_client does not load (the rewriting wrapper below the logging
+# one), so need_http_client starts its own duckdb. That child holds no key either.
+kg 'F6: -F with a key, http_client absent: need_http_client child holds no key' allkeyenv 2 'false; LOAD http_client' \
+    "${_kg_env[@]}" "${_allkey[@]}" ALLKEY_DUCKDB="$TMP/ddwbin/duckdb" DDW_REAL="$(command -v duckdb)" \
+    DDW_FROM='LOAD http_client' DDW_TO='LOAD http_client_absent' \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://other.invalid "${_kgF[@]}"
 # F3 is gone: the key no longer travels through curl, so no curl version gates it. A
 # curl that reports 7.54 on PATH -- which once refused a keyed run -- changes nothing.
 mkdir -p "$TMP/oldcurlbin"

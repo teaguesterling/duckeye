@@ -345,7 +345,15 @@ Options:
                          Under -d, FMT names a DuckDB reader: csv, parquet, json, pdf, yaml, ...
                          md and html read a document's blocks (for stdin), and table reads
                          one table block's content JSON {"headers": [...], "rows": [...]}
-  -w, --where EXPR       SQL WHERE clause for data modes (-d, -z, -Z); implies -d
+                         FAMILY:SUB names a reader family (only the family is lower-cased):
+                           ast:LANG         code via sitting_duck in LANG   -f ast:py script
+                           log[:FORMAT]     a log via duck_hunt (panduck)   -f log:pytest_text ci.log
+                           transcript[:RT]  a session via quackie_stack     -f transcript:claude-code s.jsonl
+                           doc:FMT          FMT's document reader           -f doc:html page.txt
+                           data:FMT         FMT's data reader; implies -d   -f data:json events.json
+                         log and transcript need a panduck with format families; under -d
+                         they give the event table, which -w filters
+  -w, --where EXPR      SQL WHERE clause for data modes (-d, -z, -Z); implies -d
   -c, --columns A,B      keep only these columns, in this order, after -w and -l. Names
                          are quoted for you: -c 'Name,Model ID'. Implies -d
   -x, --as-data          read a selection as data. A lone table block, or a code block

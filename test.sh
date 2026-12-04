@@ -2018,10 +2018,16 @@ kg 'R1: -R http://host with a key warns' keywarn other.invalid 'POST /v1/rerank'
     DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid "${_kgR[@]}"
 kg 'R1: -R http://host/v1 with a key warns' keywarn other.invalid 'POST /v1/embeddings' \
     DUCKEYE_LLM_KEY=$_k DUCKEYE_RERANK_ENDPOINT=http://other.invalid/v1 "${_kgR[@]}"
-for _h in localhost localhost:11434 127.0.0.1 127.0.0.5:9 '[::1]:9'; do
+for _h in localhost localhost:11434 127.0.0.1 127.0.0.5:9; do
   kg "R1: -F http://$_h with a key does not warn" keywarn '' "POST $_kF" \
       DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT=http://$_h "${_kgF[@]}"
 done
+# [::1] asserts the warning only. http_client sends to http://[::1]:PORT directly, but
+# THROUGH A PROXY an IPv6-literal URL fails with "Out of memory" and sends nothing
+# (MEASURED 2026-12-03, http_client 9bf6584a9d). The proxy is this harness's, not a
+# user's, so the empty REQ here hides a harness limit, not a duckeye one.
+kg "R1: -F http://[::1]:9 with a key does not warn" keywarn '' '' \
+    DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT='http://[::1]:9' "${_kgF[@]}"
 # An https:// request reaches the stub as CONNECT: the request line is inside TLS.
 _kT='CONNECT other.invalid:443'
 kg 'R1: -F https:// with a key does not warn' keywarn '' "$_kT" \

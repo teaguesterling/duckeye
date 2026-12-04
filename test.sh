@@ -2942,11 +2942,12 @@ gated sitting_duck has     'ast:py reads a suffixless file as Python'  'def hell
 gated sitting_duck has     'AST:py lower-cases the family'             'def hello'     $DUCKEYE -t md -f AST:py "$TMP/script"
 gated sitting_duck has     'ast:html is the syntax tree, not the HTML reader' '<p>kumquat</p>' $DUCKEYE -t md -f ast:html "$TMP/frag.html"
 gated sitting_duck has     '-d -f ast:py gives read_ast rows'          'function_definition' $DUCKEYE -d -t csv -f ast:py "$TMP/script"
-# 3. log[:X] reads through panduck: blocks in document mode, the event table under -d.
+# 3. log[:X] reads through panduck: blocks in document mode (one paragraph per event,
+#    its message, under a heading per group or the format), the event table under -d.
 #    Red at 1c25885: no log family.
-families has     'log:pytest_text reads events as blocks'    'test_kumquat' $DUCKEYE -t md -f log:pytest_text "$TMP/ci.log"
-families has     '-f log finds the format from content'      'test_kumquat' $DUCKEYE -t md -f log "$TMP/ci.log"
-families has     'standard input reads with -f log:X'        'test_kumquat' bash -c "$DUCKEYE -t md -f log:pytest_text - <'$TMP/ci.log'"
+families has     'log:pytest_text reads events as blocks'    '# pytest_text' $DUCKEYE -t md -f log:pytest_text "$TMP/ci.log"
+families has     '-f log finds the format from content'      '# pytest_text' $DUCKEYE -t md -f log "$TMP/ci.log"
+families has     'standard input reads with -f log:X'        '# pytest_text' bash -c "$DUCKEYE -t md -f log:pytest_text - <'$TMP/ci.log'"
 families has     '-d -f log:X is the event table'            'severity'     $DUCKEYE -d -t csv -f log:pytest_text "$TMP/ci.log"
 families has     '-w filters log events'                     'test_kumquat' $DUCKEYE -t csv -f log:pytest_text -w "status = 'FAIL'" "$TMP/ci.log"
 families no_leak '-w drops the other events'                 'test_ok'      $DUCKEYE -t csv -f log:pytest_text -w "status = 'FAIL'" "$TMP/ci.log"

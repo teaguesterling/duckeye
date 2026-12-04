@@ -287,6 +287,7 @@ where the AST loses content, which is why `-t md` no longer goes through one.
 > curl. duckeye exports `QUERY_FARM_TELEMETRY_OPT_OUT=1` for every DuckDB process it
 > starts, `--init` and `--update` included: without it, each load of `http_client`
 > also connects to `duckdb-in.query-farm.services`.
+> An unset `DUCKEYE_QUERYFARM` gets the default list (`textplot http_client`).
 > That is a THIRD-PARTY binary source: set `DUCKEYE_QUERYFARM=` to
 > decline it and lose `-Z` sparklines and profile histograms, and `-F` and `-R`. Everything else — rendering, `-T`, `-S`, `-s`, `-Q` and every writer — is
 > unaffected.

@@ -121,10 +121,11 @@ DUCKEYE_VERSION=0.27.0
 # http_client is here for -F and -R, which send their requests with its http_post
 # instead of curl. On DuckDB 2.0+ the community build is a stub whose load names
 # Query.Farm as its home (MEASURED 2026-12-03 on 2.0.1).
-: "${DUCKEYE_QUERYFARM:=textplot http_client}"
+: "${DUCKEYE_QUERYFARM=textplot http_client}"
 # Documented at https://query.farm/products/extensions/ ("Builds are signed and
 # verified"). A THIRD-PARTY binary source: overridable so a caller who does not want
-# it can set DUCKEYE_QUERYFARM= and lose -Z, -F and -R.
+# it can set DUCKEYE_QUERYFARM= and lose -Z, -F and -R. `=`, not `:=`: only an UNSET
+# variable gets the default, so an empty one really declines Query.Farm.
 #
 # duckeye runs NO probe to answer this, and that is not tidiness. `--version` must
 # work, and stay silent, with NOTHING else on PATH: test.sh's `version needs nothing
@@ -462,7 +463,7 @@ Env:
                      (default: duck_block_utils markdown webbed zim pdf yaml
                       toml read_lines duck_tails zipfs sitting_duck panduck dmb)
   DUCKEYE_QUERYFARM  --init installs these from Query.Farm's repo, a THIRD-PARTY
-                     source (default: textplot http_client). Set empty to
+                     source (default when unset: textplot http_client). Set empty to
                      decline it and lose -Z sparklines and profile histograms,
                      and -F and -R, which send their requests with http_client.
   DUCKEYE_QUERYFARM_URL  that repo's prefix
@@ -545,6 +546,10 @@ duckeye_need_exts() {
       # The second shape is agent mode's JSON error (DUCKEYE_AGENT).
       [[ $line == *Error:* || $line == '{"exception_type"'* ]] && { reason=$line; break; }
     done <<<"$err"
+    # A DUCKEYE_QUERYFARM without textplot (empty declines Query.Farm) makes the LOAD
+    # unqualified, and --init will not install it: name the variable, as -F and -R do.
+    [[ $e != textplot || " ${DUCKEYE_QUERYFARM-} " == *" textplot "* ]] ||
+      die "extension textplot did not load: DUCKEYE_QUERYFARM ('${DUCKEYE_QUERYFARM-}') leaves it out; add textplot to DUCKEYE_QUERYFARM, or unset it" 2
     ver=$(duckdb -version 2>/dev/null)
     die "extension $e did not load on this DuckDB (${ver%% *})
   $reason
@@ -561,7 +566,9 @@ init() {
     case $repo in
       core)       list=$DUCKEYE_OFFICIAL ;;
       community)  list=$DUCKEYE_COMMUNITY ;;
-      query_farm) list=$DUCKEYE_QUERYFARM ;;
+      query_farm) list=$DUCKEYE_QUERYFARM
+        [[ -n ${list//[[:space:]]/} ]] ||
+          printf '%-20s %-10s %s\n' '-' "$repo" 'declined: DUCKEYE_QUERYFARM is empty, nothing installed from Query.Farm (-Z, -F and -R will not work)' ;;
     esac
     for e in $list; do
       printf '%-20s %-10s ' "$e" "$repo"

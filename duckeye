@@ -82,7 +82,7 @@ DUCKEYE_VERSION=0.27.0
 # man, whose pandoc ASTs panduck reads. It went unnoticed for five days because the
 # machine it was developed on had panduck installed by hand, and CI, which starts
 # empty and was red the whole time, was not being read.
-: "${DUCKEYE_COMMUNITY:=duck_block_utils markdown webbed zim pdf yaml toml read_lines duck_tails zipfs sitting_duck panduck dmb}"
+: "${DUCKEYE_COMMUNITY:=duck_block_utils markdown webbed zim pdf yaml toml read_lines duck_tails zipfs sitting_duck panduck dmb duck_hunt}"
 
 # textplot is NOT in the list above: Query.Farm's own repository serves it.
 # MEASURED 2026-10-29 on 2.0.0: the community registry still serves a binary whose
@@ -345,7 +345,15 @@ Options:
                          Under -d, FMT names a DuckDB reader: csv, parquet, json, pdf, yaml, ...
                          md and html read a document's blocks (for stdin), and table reads
                          one table block's content JSON {"headers": [...], "rows": [...]}
-  -w, --where EXPR       SQL WHERE clause for data modes (-d, -z, -Z); implies -d
+                         FAMILY:SUB names a reader family (only the family is lower-cased):
+                           ast:LANG         code via sitting_duck in LANG   -f ast:py script
+                           log[:FORMAT]     a log via duck_hunt (panduck)   -f log:pytest_text ci.log
+                           transcript[:RT]  a session via quackie_stack     -f transcript:claude-code s.jsonl
+                           doc:FMT          FMT's document reader           -f doc:html page.txt
+                           data:FMT         FMT's data reader; implies -d   -f data:json events.json
+                         log and transcript need a panduck with format families; under -d
+                         they give the event table, which -w filters
+  -w, --where EXPR      SQL WHERE clause for data modes (-d, -z, -Z); implies -d
   -c, --columns A,B      keep only these columns, in this order, after -w and -l. Names
                          are quoted for you: -c 'Name,Model ID'. Implies -d
   -x, --as-data          read a selection as data. A lone table block, or a code block
@@ -592,6 +600,8 @@ init() {
       fi
     done
   done
+  # -f transcript reads through quackie_stack, which is not on the community registry.
+  printf '%-20s %-10s %s\n' quackie_stack - 'not installed: not on the community registry; -f transcript needs it'
   dbu_body_floor
   return $rc
 }
@@ -988,6 +998,12 @@ sniff() {
     html|pdf|docx|odt|epub|rtf|rst|org|ipynb|textile|mediawiki|zim|\
     csv|tsv|json|jsonl|ndjson|parquet|xlsx|yaml|toml|py|sh|rb|js)
                         sniffed=$name ;;
+    # A family answer (panduck #225 and later). duckeye adds no guess of its own: these
+    # arms only route what panduck names. Read at panduck 57320f0 (reader_sniff.cpp): the
+    # sniff answers no family yet; doc_reader's own 'auto' guesses a .log inside panduck.
+    ast:?*)             sniffed=auto ast_lang=${name#ast:} ;;
+    log|log:*|transcript|transcript:*)
+                        sniffed=family fam_fmt=$name ;;
     *) die "panduck reads ${1:-standard input} as format $name, which duckeye has no route for; name another with -f" 64 ;;
   esac
 }
@@ -1060,7 +1076,8 @@ while (( $# )); do
                    if [[ $1 == --sheet=* ]]; then sheet=${1#--sheet=}
                    elif [[ $# -ge 2 ]]; then sheet=$2; shift; fi
                    [[ -n $sheet ]] || die '--sheet needs a FILE' 64 ;;
-    -f|--from|--format) [[ $# -ge 2 ]] || die '-f needs an input format' 64; fmt=$(lower "$2"); shift ;;
+    # As typed: the family split below lower-cases the family only, never the sub.
+    -f|--from|--format) [[ $# -ge 2 ]] || die '-f needs an input format' 64; fmt=$2; shift ;;
     -t|--to)       [[ $# -ge 2 ]] || die '-t needs an output format' 64; out_fmt=$(lower "$2"); shift ;;
     -i|--input)    [[ $# -ge 2 ]] || die '-i needs a FILE' 64; in_file=$2; shift ;;
     -c|--columns)  [[ $# -ge 2 ]] || die '-c needs a comma-separated column list' 64
@@ -1109,6 +1126,54 @@ while (( $# )); do
   shift
 done
 set -- "${positional[@]}"
+
+# -f FAMILY:SUB (chief-of-staff panduck/multiformat-readers-design.md, Layer 2). Split on
+# the FIRST ':' only and lower-case only the family: a sub such as log:regexp:^ERR or a
+# config:<path> is case-sensitive, and panduck receives it unchanged. A value with no ':'
+# is lower-cased as it always was, except that bare log and transcript are families.
+#   ast:X          sitting_duck with language X, duckeye's own arm, no panduck call (C3)
+#   log[:X]        duck_hunt, through panduck's family rows (doc_reader / doc_table)
+#   transcript[:X] quackie_stack, the same way
+#   doc:X, data:X  duckeye strips the prefix; data:X also sets -d
+fam_fmt= ast_lang= fmt_prefix=
+if [[ -n $fmt ]]; then
+  if [[ $fmt == *:* ]]; then fam=$(lower "${fmt%%:*}") fam_sub=${fmt#*:}
+  else fam=$(lower "$fmt") fam_sub=; fmt=$fam
+       [[ $fam == log || $fam == transcript ]] || fam=; fi
+  case $fam in
+    '') ;;
+    ast)
+      [[ -n $fam_sub ]] || die '-f ast: needs a language (e.g. -f ast:py); a bare -f ast picks it from the content' 64
+      fmt=ast ast_lang=$fam_sub ;;
+    log|transcript)
+      [[ -n ${selector:-} || -n $find_query ]] &&
+        die "-Q is for ast: -f $fam reads events, not a syntax tree. Drop -Q, or filter rows with -w" 64
+      fmt=$fam fam_fmt=$fam${fam_sub:+:$fam_sub} ;;
+    doc|data)
+      [[ -n $fam_sub ]] || die "-f $fam: needs a format, e.g. -f doc:html or -f data:json" 64
+      fmt=$(lower "$fam_sub") fmt_prefix=$fam
+      # A format with a reader of only the other kind names the family that has it.
+      case $fam:$fmt in
+        doc:csv|doc:tsv|doc:txt|doc:text|doc:parquet|doc:pq|doc:ndjson|doc:jsonl|doc:yaml|doc:yml|\
+        doc:toml|doc:excel|doc:xlsx|doc:xls|doc:zip|doc:git|doc:lines|doc:table)
+          die "-f doc:$fmt: duckeye reads $fmt only as data; use -f data:$fmt" 64 ;;
+        data:docx|data:odt|data:epub|data:rst|data:org|data:tex|data:latex|data:rtf|data:textile|\
+        data:mediawiki|data:ipynb|data:pandoc|data:pandoc_ast|data:zim)
+          die "-f data:$fmt: duckeye reads $fmt only as a document; use -f doc:$fmt" 64 ;;
+      esac
+      if [[ $fam == doc ]]; then
+        [[ $mode == summary || $mode == profile ]] &&
+          die "-f doc:$fmt reads a document; -z and -Z summarise data. Use -f data:$fmt" 64
+      else
+        [[ -n $explicit_doc ]] &&
+          die "-D reads FILE as a document; -f data:$fmt reads rows. Use -f doc:$fmt" 64
+        [[ $mode == full ]] && mode=raw
+        [[ $mode == raw || $mode == summary || $mode == profile ]] ||
+          die "-f data:$fmt reads rows; it does not combine with -T, -S or -s" 64
+      fi ;;
+    *) die "unknown format family '$fam' in -f $fam:$fam_sub; the families are ast, log, transcript, doc, data" 64 ;;
+  esac
+fi
 
 # A run with -F or -R refuses every gone setting here, before any request is sent. The
 # Tiiny host served both options: its replacement is the one for -F, else the one for -R.
@@ -1272,8 +1337,11 @@ case $norm in
   ruby)           norm=rb ;;
   c++)            norm=cpp ;;
   pandoc|pandoc_ast) norm=pandoc_ast ;;
+  log|transcript) norm=family ;;   # the .family arm: panduck's family rows
   ast|code)
-    if [[ -f $f ]]; then
+    if [[ -n $ast_lang ]]; then
+      norm=auto              # ast:X names the language; nothing to sniff
+    elif [[ -f $f ]]; then
       sniff '' "$f"          # the bytes alone: -f code names the content, not the suffix
       case $sniffed in
         py|sh|rb|js) norm=$sniffed ;;
@@ -1310,6 +1378,26 @@ if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
     *.zip) [[ -f $f ]] && { sniff "$f" "$f"; norm=$sniffed; } ;;
     *)     sniff "$f" "$f"; norm=$sniffed ;;
   esac
+fi
+
+# A family read needs panduck's family rows, and the family's extension. Both are asked
+# here, once, so a missing piece is exit 2 with one line rather than a raw Catalog Error.
+# doc_tables lists a family read through the same checks doc_reader and doc_table make,
+# without reading the events (panduck test/sql/format_families.test), so its refusal is
+# panduck's own "needs <ext>: INSTALL <ext> FROM community; LOAD <ext>" line.
+if [[ -n $fam_fmt ]]; then
+  fam_rc=0
+  fam_out=$(duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql panduck)
+    SELECT count(*) FROM duckdb_functions() WHERE function_name = 'panduck_reader_families';
+    SELECT count(*) FROM doc_tables('$(q "$f")', format := '$(q "$fam_fmt")');" 2>"$tmp/family.err") || fam_rc=$?
+  IFS= read -r fam_has <<<"$fam_out"
+  [[ $fam_has == 0 ]] &&
+    die "-f $fam_fmt needs a panduck with format families (panduck_reader_families); run \`duckeye --update\`" 2
+  if (( fam_rc != 0 )); then
+    fam_err=$(grep -m1 -o 'panduck: .*' "$tmp/family.err")
+    [[ $fam_err == *' needs '*': INSTALL '* ]] && die "${fam_err%\"*}" 2
+    die "${fam_err:-$(cat "$tmp/family.err")}" 1
+  fi
 fi
 
 f_no_ref="${f%@*}"
@@ -1374,7 +1462,7 @@ fi
 # Some producers check the filename, not just the bytes — read_markdown_blocks and
 # sitting_duck reject anything without the expected extension. Rename spooled stdin
 # or create a temporary symlink so DuckDB's scanners accept the file.
-if [[ -n $norm && $norm != auto && $f != *\** && $f != *\?* && $f != zim://* && ( -f $f || -n ${from_stdin:-} ) ]]; then
+if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f != zim://* && ( -f $f || -n ${from_stdin:-} ) ]]; then
   base=$(basename "$f")
   if [[ $base != *.$norm ]]; then
     if [[ -n ${from_stdin:-} ]]; then
@@ -1388,6 +1476,8 @@ if [[ -n $norm && $norm != auto && $f != *\** && $f != *\?* && $f != zim://* && 
 fi
 
 src=$(q "$f")
+# ast:X names sitting_duck's language; empty keeps sitting_duck's own detection.
+ast_lang_arg=; [[ -n $ast_lang ]] && ast_lang_arg=", '$(q "$ast_lang")'"
 # $pat is a SQL EXPRESSION, not a literal: the glob translation is duckeye_like() in
 # the SQL core, so every use splices it unquoted. Only -S and -s read it, so only they
 # create the macro; a mode that never needed it cannot fail on it.
@@ -1891,11 +1981,14 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
                        from="git_log('${local_repo:-.}')"; exts="duck_tails" ;;
     lines)             from="read_lines('$src')"; exts="read_lines" ;;
     ast|code)          if [[ -n ${selector:-} ]]; then
-                         from="ast_select('$src', '$(q "$selector")')"
+                         from="ast_select('$src', '$(q "$selector")'${ast_lang:+, language := '$(q "$ast_lang")'})"
                        else
-                         from="read_ast('$src', peek := 'full')"
+                         from="read_ast('$src'${ast_lang:+, '$(q "$ast_lang")'}, peek := 'full')"
                        fi
                        exts="sitting_duck" ;;
+    # The family's event table, all of its columns: logs are tabular already, and -w
+    # filters them (design decision 9).
+    log|transcript)    from="doc_table('$src', 1, format := '$(q "$fam_fmt")')"; exts="panduck" ;;
     *)                 die "unknown format for -d: $fmt" ;;
   esac
 
@@ -1921,7 +2014,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     case $from in
       read_ast\(*)
         selector=$(compile_astcss "$find_query" "$(code_lang_hint)") || exit $?
-        from="ast_select('$src', '$(q "$selector")')" ;;
+        from="ast_select('$src', '$(q "$selector")'${ast_lang:+, language := '$(q "$ast_lang")'})" ;;
       read_*_blocks\(*|read_panduck_doc\(*)
         selector=$(compile_astcss "$find_query" document) || exit $? ;;
       *) die "-F finds document blocks or code, and $f is read as data; drop -F or use -w" 64 ;;
@@ -2528,7 +2621,7 @@ case "$case_key" in                # NB: patterns unquoted, or globbing is disab
     # node's peek is the whole file -- measured byte-identical on this script, 118,647
     # bytes. Note duck_block_code takes (language, content), in that order.
     if [[ -n ${selector:-} ]]; then
-      premacro+="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src', peek := 'full');
+      premacro+="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src'$ast_lang_arg, peek := 'full');
 CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM ast_select_from('__ast', '$(q "$selector")'); "
       # All definitions: the outline renders them, with their signature headings. Any
       # statement: print each OUTERMOST match as source, in file order -- a nested match
@@ -2563,17 +2656,23 @@ CREATE OR REPLACE TEMP TABLE __sel AS
                           AND p.node_id < s.node_id AND s.node_id <= p.node_id + p.descendant_count))
 END AS blocks"
     elif [[ $mode == full ]]; then
-      premacro+="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src', peek := 'full');
+      premacro+="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src'$ast_lang_arg, peek := 'full');
 CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
       # One file: its source. A glob: each file's source under a heading naming it.
       doc="SELECT flatten(list(CASE WHEN n > 1 THEN list_concat([duck_block_heading(file_path, 1)], duckeye_code_at(language, peek, start_line))
                               ELSE duckeye_code_at(language, peek, start_line) END ORDER BY file_path)) AS blocks
 FROM (SELECT *, count(*) OVER () AS n FROM __ast WHERE depth = 0)"
     else
-      premacro+="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src', peek := 'full');
+      premacro+="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src'$ast_lang_arg, peek := 'full');
 CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
-      doc="SELECT flatten(list(blocks)) AS blocks FROM ast_to_blocks_list('$src')"
+      doc="SELECT flatten(list(blocks)) AS blocks FROM ast_to_blocks_list('$src'${ast_lang:+, language := '$(q "$ast_lang")'})"
     fi ;;
+  .family)
+    # log and transcript: panduck reads the family (doc_reader format := 'log:X'), and
+    # reaches duck_hunt or quackie_stack itself. The probe above already refused a
+    # panduck without family rows and a missing extension.
+    exts="panduck"
+    doc="SELECT list(b) AS blocks FROM doc_reader('$src', format := '$(q "$fam_fmt")') b" ;;
   *.docx|*.odt|*.epub|*.org|*.tex|*.rtf|*.textile|*.mediawiki|*.ipynb)
     # panduck reads these natively: no pandoc(1) process, no AST round-trip through
     # a pipe, and no dependency on duck_block_utils' deprecated pandoc_ast_to_blocks.

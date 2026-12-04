@@ -119,6 +119,26 @@ $ cat data.parquet | duckeye -d -f parquet -    # under -d it names a DuckDB rea
 $ cat log.csv | duckeye -f csv -w "level = 'ERROR'" -
 ```
 
+`-f` also takes a reader family, as `FAMILY:SUB`. duckeye splits on the first `:` and
+lower-cases only the family, so a sub such as `log:regexp:^ERR` keeps its case:
+
+```console
+$ duckeye -f ast:py script                  # code via sitting_duck, language py
+$ duckeye -f ast:html page.html             # the HTML syntax tree, not the HTML reader
+$ duckeye -f log:pytest_text ci.log         # a log via duck_hunt, as blocks
+$ duckeye -f log ci.log                     # duck_hunt finds the log format itself
+$ duckeye -d -f log:cargo_build build.log -w "severity = 'error'"   # the event table
+$ duckeye -f transcript:claude-code s.jsonl # a session transcript via quackie_stack
+$ duckeye -f doc:html page.txt              # the same as -f html
+$ duckeye -f data:json events.json          # the same as -d -f json
+```
+
+`ast:LANG` is duckeye's own sitting_duck route and needs no panduck. `log` and
+`transcript` read through panduck's format families (a panduck release after v0.15.0)
+and need duck_hunt or quackie_stack. `duckeye --init` installs duck_hunt; quackie_stack
+is not on the community registry yet, so `-f transcript` needs it installed by hand.
+`-Q` works on `ast` only. An unknown family exits 64 and lists the five.
+
 Under `-d` the input is data rather than prose, and the candidates are too easily
 confused for guessing to be safe, so stdin there requires `-f` rather than picking for
 you.

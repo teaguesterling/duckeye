@@ -2893,6 +2893,88 @@ dies_with '-d -F on a data file is refused'        '-F finds document blocks or 
 # would say "has 2 tables" without ever applying -F.
 dies_with '-F -x applies the selection first'      '2 blocks matched' env DUCKEYE_MOCK_ASTCSS='table' $DUCKEYE -F 'the tables' -x "$TMP/tbl.md"
 
+# --- -f families: ast:X, log[:X], transcript[:X], doc:X, data:X ---------------------
+# The design is chief-of-staff's panduck multiformat-readers-design.md, Layer 2 (round-2
+# names). log and transcript read through panduck's family rows (panduck #225), which no
+# released panduck carries yet. Those cases SKIP, by name, when panduck_reader_families()
+# is absent, so a run on the released panduck reports them instead of passing them.
+fam_on=
+duckdb -c 'LOAD panduck; SELECT count(*) FROM panduck_reader_families();' >/dev/null 2>&1 && fam_on=1
+[[ -n $fam_on ]] || printf 'note: panduck has no panduck_reader_families(); the log and transcript cases skip\n'
+families() { if [[ -n $fam_on ]]; then "$@"; else skipping "$2" "panduck has no panduck_reader_families() (needs a release with panduck #225)"; fi; }
+old_panduck() { if [[ -z $fam_on ]]; then "$@"; else skipping "$2" "panduck has family rows; this case checks the refusal on an older one"; fi; }
+# exits_with NAME CODE PATTERN ARGS... -- exit status EXACTLY CODE and PATTERN in stderr.
+exits_with() { local n=$1 code=$2 pat=$3; shift 3
+  _run "$@"
+  if (( _rc == code )) && [[ $_err == *"$pat"* ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (rc %s, stderr %q)\n' "$n" "$_rc" "${_err:0:200}"; fi; }
+
+printf 'def hello():\n    return 1\n' >"$TMP/script"            # Python, no suffix
+printf '<p>kumquat</p>\n' >"$TMP/frag.html"
+cat >"$TMP/ci.log" <<'EOF'
+============================= test session starts ==============================
+platform linux -- Python 3.12.0, pytest-8.0.0
+collected 2 items
+
+tests/test_parse.py::test_ok PASSED                                      [ 50%]
+tests/test_parse.py::test_kumquat FAILED                                 [100%]
+
+=================================== FAILURES ===================================
+_________________________________ test_kumquat _________________________________
+    def test_kumquat():
+>       assert 1 == 2
+E       assert 1 == 2
+
+tests/test_parse.py:5: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_parse.py::test_kumquat - assert 1 == 2
+========================= 1 failed, 1 passed in 0.01s ==========================
+EOF
+printf '{"type":"user","message":{"role":"user","content":"hi"},"sessionId":"s1","uuid":"u1","timestamp":"2026-12-04T00:00:00Z"}\n' >"$TMP/session.jsonl"
+
+# 1. -f splits on the first ':' and lower-cases only the family. Red at 1c25885: duckeye
+#    lower-cases the whole value and has no families, so the value is an unknown suffix.
+refuses64 'unknown family lists the five families'   'ast, log, transcript, doc, data' $DUCKEYE -f bogus:x "$TMP/doc.md"
+refuses64 'the sub keeps its case'                  "bogus:KeepCase"                  $DUCKEYE -f BOGUS:KeepCase "$TMP/doc.md"
+# 2. ast:X is sitting_duck with language X, even where X is also a document format.
+#    Red at 1c25885: 'ast:py' is not a format duckeye knows.
+gated sitting_duck has     'ast:py reads a suffixless file as Python'  'def hello'     $DUCKEYE -t md -f ast:py "$TMP/script"
+gated sitting_duck has     'AST:py lower-cases the family'             'def hello'     $DUCKEYE -t md -f AST:py "$TMP/script"
+gated sitting_duck has     'ast:html is the syntax tree, not the HTML reader' '<p>kumquat</p>' $DUCKEYE -t md -f ast:html "$TMP/frag.html"
+gated sitting_duck has     '-d -f ast:py gives read_ast rows'          'function_definition' $DUCKEYE -d -t csv -f ast:py "$TMP/script"
+# 3. log[:X] reads through panduck: blocks in document mode (one paragraph per event,
+#    its message, under a heading per group or the format), the event table under -d.
+#    Red at 1c25885: no log family.
+families has     'log:pytest_text reads events as blocks'    '# pytest_text' $DUCKEYE -t md -f log:pytest_text "$TMP/ci.log"
+families has     '-f log finds the format from content'      '# pytest_text' $DUCKEYE -t md -f log "$TMP/ci.log"
+families has     'standard input reads with -f log:X'        '# pytest_text' bash -c "$DUCKEYE -t md -f log:pytest_text - <'$TMP/ci.log'"
+families has     '-d -f log:X is the event table'            'severity'     $DUCKEYE -d -t csv -f log:pytest_text "$TMP/ci.log"
+families has     '-w filters log events'                     'test_kumquat' $DUCKEYE -t csv -f log:pytest_text -w "status = 'FAIL'" "$TMP/ci.log"
+families no_leak '-w drops the other events'                 'test_ok'      $DUCKEYE -t csv -f log:pytest_text -w "status = 'FAIL'" "$TMP/ci.log"
+# 4. doc:X and data:X: duckeye strips them; data:X sets -d. Red at 1c25885: no prefixes.
+has       'doc:md is the markdown reader'            'alpha body' $DUCKEYE -t md -f doc:md "$TMP/doc.md"
+has       'data:csv reads rows, as -d -f csv'        '1,2'        $DUCKEYE -t csv -f data:csv "$TMP/cols.csv"
+has       'DATA:csv lower-cases the family'          '1,2'        $DUCKEYE -t csv -f DATA:csv "$TMP/cols.csv"
+refuses64 '-D with data:X is refused'                'data:'      $DUCKEYE -D -f data:csv "$TMP/cols.csv"
+refuses64 'doc: with no format is refused'           'doc:'       $DUCKEYE -f doc: "$TMP/doc.md"
+refuses64 'data: with no format is refused'          'data:'      $DUCKEYE -f data: "$TMP/cols.csv"
+refuses64 '-z with doc:X is refused'                 'doc:'       $DUCKEYE -z -f doc:md "$TMP/doc.md"
+refuses64 'doc:parquet names the data family'        'data:parquet' $DUCKEYE -f doc:parquet "$TMP/cols.csv"
+refuses64 'data:docx names the doc family'           'doc:docx'   $DUCKEYE -f data:docx "$TMP/doc.md"
+# 5. -Q is for ast. Red at 1c25885: no log or transcript family to refuse.
+refuses64 '-Q with log is refused'                   '-Q is for ast' $DUCKEYE -Q function -f log "$TMP/ci.log"
+refuses64 '-Q with transcript is refused'            '-Q is for ast' $DUCKEYE -Q function -f transcript:claude-code "$TMP/session.jsonl"
+# 6. With no -f the C3 order holds, and duckeye adds no guess of its own: a .log is not a
+#    code or data suffix, so panduck_sniff_format is asked. Released panduck answers NULL
+#    for it, and duckeye refuses the suffix (measured at 1c25885, exit 2). Green at the
+#    base too: it pins that duckeye did not add a log guess of its own.
+old_panduck exits_with 'a .log with no -f gets no duckeye guess' 2 'unsupported extension' $DUCKEYE -t md "$TMP/ci.log"
+# 7. Missing pieces. Red at 1c25885: -f log is an unknown suffix there.
+old_panduck exits_with '-f log on a panduck without families' 2 'duckeye --update' $DUCKEYE -f log "$TMP/ci.log"
+families    exits_with 'transcript without quackie_stack gives panduck'"'"'s line' 2 \
+  'needs quackie_stack: INSTALL quackie_stack FROM community; LOAD quackie_stack' \
+  $DUCKEYE -f transcript:claude-code "$TMP/session.jsonl"
+
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then
   printf ', %d known-broken upstream' "$known"

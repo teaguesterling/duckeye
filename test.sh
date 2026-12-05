@@ -714,7 +714,11 @@ fi
 sent_any() { : >"$TMP/spy/sql"; PATH="$TMP/spy:$PATH" $DUCKEYE "$@" >/dev/null 2>&1; cat "$TMP/spy/sql"; }
 # sent_in FILE ARGS... -- as sent, with FILE on standard input.
 sent_in() { local i=$1; shift; : >"$TMP/spy/sql"; PATH="$TMP/spy:$PATH" $DUCKEYE "$@" <"$i" >/dev/null && cat "$TMP/spy/sql"; }
-has 'c3: a .md file asks panduck by name and bytes' "panduck_sniff_format('$TMP/doc.md', NULL, (SELECT content FROM read_blob(" \
+# Name and bytes, not the SQL that carries the bytes: the name is the first argument,
+# the MIME is NULL, and the bytes argument is not NULL.
+has 'c3: a .md file asks panduck by name' "panduck_sniff_format('$TMP/doc.md', NULL," \
+    sent -T "$TMP/doc.md"
+no_leak 'c3: a .md file gives panduck its bytes' "panduck_sniff_format('$TMP/doc.md', NULL, NULL)" \
     sent -T "$TMP/doc.md"
 has 'c3: a .md file still reads as markdown' '  Alpha'  $DUCKEYE -T "$TMP/doc.md"
 has 'c3: a .ipynb file asks panduck' "panduck_sniff_format('$TMP/nb.ipynb', NULL," sent "$TMP/nb.ipynb"
@@ -739,7 +743,9 @@ has 'c3: a no-suffix html page reads by its first bytes' 'html body text' $DUCKE
 printf '#!/usr/bin/env python3\nclass Worker:\n    pass\n' >"$TMP/runme"
 has 'c3: a no-suffix python script reads by its shebang' 'Worker' $DUCKEYE -T "$TMP/runme"
 # Standard input has no name: panduck gets NULL for it, not the spool file's name.
-has 'c3: stdin asks panduck with no name and no MIME' 'panduck_sniff_format(NULL, NULL, (SELECT content' \
+has 'c3: stdin asks panduck with no name and no MIME' 'panduck_sniff_format(NULL, NULL,' \
+    sent_in "$TMP/doc.md" -T -
+no_leak 'c3: stdin gives panduck its bytes' 'panduck_sniff_format(NULL, NULL, NULL)' \
     sent_in "$TMP/doc.md" -T -
 has 'c3: stdin markdown still reads as markdown' '  Alpha' bash -c "$DUCKEYE -T - <'$TMP/doc.md'"
 # A URL: the name only, MIME NULL. The query string is not part of the suffix.

@@ -1710,6 +1710,19 @@ if (( $(id -u) != 0 )); then
   _sdf 'an unreadable file tries source' no "$TMP/sdf/unread"
   chmod 644 "$TMP/sdf/unread/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension"
 else skipping 'an unreadable file tries source' 'root reads any file'; fi
+# cap with a NUL in the child's stderr: the status must still read as a number, and a
+# failed child must not read as success (review F5, probe nul-stderr).
+_capnul() {
+  eval "$(sed -n '/^cap() {/,/^}/p' "${DUCKEYE%% *}")"
+  cap sh -c "printf e1 >&2; printf 'x\\0y' >&2; printf out; exit $1" 2>/dev/null
+  printf 'rc=%s\n' "$cap_rc"
+}
+_r=$(_capnul 3)
+if [[ $_r =~ ^rc=[0-9]+$ && $_r != rc=0 ]]; then pass=$((pass+1)); printf '  ok   %s\n' 'cap: NUL in stderr, a failed child stays a failure'
+else fail=$((fail+1)); printf '  FAIL %s (%s)\n' 'cap: NUL in stderr, a failed child stays a failure' "$_r"; fi
+_r=$(_capnul 0)
+if [[ $_r =~ ^rc=[0-9]+$ ]]; then pass=$((pass+1)); printf '  ok   %s\n' 'cap: NUL in stderr, the status is a number'
+else fail=$((fail+1)); printf '  FAIL %s (%s)\n' 'cap: NUL in stderr, the status is a number' "$_r"; fi
 # Both builds: a real error in a whole-file view is not retried (one duckdb process,
 # a non-zero exit), as at 958cc410.
 srccnt -f ast:nosuchlang -t text "$TMP/src.py"; _rc=$?

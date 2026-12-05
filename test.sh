@@ -3312,8 +3312,7 @@ old_panduck() { if [[ -z $fam_on ]]; then "$@"; else skipping "$2" "panduck has 
 # reads transcripts (case 9) and cannot check the refusal for its absence (case 7).
 qs_on=
 duckdb -c 'LOAD quackie_stack;' >/dev/null 2>&1 && qs_on=1
-# no_quackie wraps a families call, so the case name is its third word.
-no_quackie() { if [[ -z $qs_on ]]; then "$@"; else skipping "$3" "quackie_stack is installed; this case checks the refusal without it"; fi; }
+no_quackie() { if [[ -z $qs_on ]]; then "$@"; else skipping "$2" "quackie_stack is installed; this case checks the refusal without it"; fi; }
 # exits_with NAME CODE PATTERN ARGS... -- exit status EXACTLY CODE and PATTERN in stderr.
 exits_with() { local n=$1 code=$2 pat=$3; shift 3
   _run "$@"
@@ -3382,8 +3381,11 @@ refuses64 '-Q with transcript is refused'            '-Q is for ast' $DUCKEYE -Q
 old_panduck exits_with 'a .log with no -f gets no duckeye guess' 2 'unsupported extension' $DUCKEYE -t md "$TMP/ci.log"
 # 7. Missing pieces. Red at 1c25885: -f log is an unknown suffix there.
 old_panduck exits_with '-f log on a panduck without families' 2 'duckeye --update' $DUCKEYE -f log "$TMP/ci.log"
-no_quackie families exits_with 'transcript without quackie_stack gives panduck'"'"'s line' 2 \
-  'needs quackie_stack: INSTALL quackie_stack FROM community; LOAD quackie_stack' \
+#    transcript reads quackie_stack directly (decision b5194cf9), so the refusal is
+#    duckeye's own, needs no panduck families, and does not send the user to the
+#    community repository, which does not serve quackie_stack.
+no_quackie exits_with 'transcript without quackie_stack says what is missing' 2 \
+  'needs quackie_stack, which is not installed (the community repository does not serve it)' \
   $DUCKEYE -f transcript:claude-code "$TMP/session.jsonl"
 
 # 8. The family VIEWS. panduck puts a log event's facts in attributes (severity,

@@ -3308,6 +3308,12 @@ duckdb -c 'LOAD panduck; SELECT count(*) FROM panduck_reader_families();' >/dev/
 [[ -n $fam_on ]] || printf 'note: panduck has no panduck_reader_families(); the log and transcript cases skip\n'
 families() { if [[ -n $fam_on ]]; then "$@"; else skipping "$2" "panduck has no panduck_reader_families() (needs a release with panduck #225)"; fi; }
 old_panduck() { if [[ -z $fam_on ]]; then "$@"; else skipping "$2" "panduck has family rows; this case checks the refusal on an older one"; fi; }
+# quackie_stack is not on the community repository; a run that installs a local build
+# reads transcripts (case 9) and cannot check the refusal for its absence (case 7).
+qs_on=
+duckdb -c 'LOAD quackie_stack;' >/dev/null 2>&1 && qs_on=1
+# no_quackie wraps a families call, so the case name is its third word.
+no_quackie() { if [[ -z $qs_on ]]; then "$@"; else skipping "$3" "quackie_stack is installed; this case checks the refusal without it"; fi; }
 # exits_with NAME CODE PATTERN ARGS... -- exit status EXACTLY CODE and PATTERN in stderr.
 exits_with() { local n=$1 code=$2 pat=$3; shift 3
   _run "$@"
@@ -3376,9 +3382,52 @@ refuses64 '-Q with transcript is refused'            '-Q is for ast' $DUCKEYE -Q
 old_panduck exits_with 'a .log with no -f gets no duckeye guess' 2 'unsupported extension' $DUCKEYE -t md "$TMP/ci.log"
 # 7. Missing pieces. Red at 1c25885: -f log is an unknown suffix there.
 old_panduck exits_with '-f log on a panduck without families' 2 'duckeye --update' $DUCKEYE -f log "$TMP/ci.log"
-families    exits_with 'transcript without quackie_stack gives panduck'"'"'s line' 2 \
+no_quackie families exits_with 'transcript without quackie_stack gives panduck'"'"'s line' 2 \
   'needs quackie_stack: INSTALL quackie_stack FROM community; LOAD quackie_stack' \
   $DUCKEYE -f transcript:claude-code "$TMP/session.jsonl"
+
+# 8. The family VIEWS. panduck puts a log event's facts in attributes (severity,
+#    ref_file, ref_line, error_code), and duck_block_utils' renderers print only content,
+#    so a reader saw the message with no severity and no place. The terminal view and
+#    -t text must show them: they are what a reader of a build log needs, WHICH error
+#    and WHERE. Red at 8bd4bf4.
+cat >"$TMP/build.log" <<'EOF'
+   Compiling demo v0.1.0 (/work/demo)
+error[E0425]: cannot find value `x` in this scope
+ --> src/main.rs:3:13
+  |
+3 |     println!("{}", x);
+  |                    ^ not found in this scope
+
+warning: unused variable: `y`
+ --> src/lib.rs:7:9
+  |
+7 |     let y = 2;
+  |         ^ help: if this is intentional, prefix it with an underscore: `_y`
+
+error: could not compile `demo` (bin "demo") due to 1 previous error
+EOF
+families has     'log view: severity, code and file:line'    'error[E0425] src/main.rs:3: cannot find value' $DUCKEYE -f log:cargo_build "$TMP/build.log"
+families has     'log -t text: severity, code and file:line' 'error[E0425] src/main.rs:3: cannot find value' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
+families has     'log -t text: a warning keeps its severity' 'warning src/lib.rs:7: unused variable' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
+#    The writers keep panduck's output: -t md is a format other tools read, and HTML
+#    already carries the facts as attributes. The marks are for the renderers only.
+families no_leak '-t md is panduck'"'"'s markdown, unmarked' 'error[E0425] src/main.rs' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+families has     '-t html keeps the facts as attributes'     'ref_file="src/main.rs"' $DUCKEYE -t html -f log:cargo_build "$TMP/build.log"
+# 9. A transcript turn says WHO speaks, and a tool call reads as a tool call, not as one
+#    more heading among the agent's own. Needs quackie_stack, which the community
+#    repository does not serve (case 7), so these skip, by name, without it. Red at
+#    8bd4bf4 with quackie_stack installed.
+cat >"$TMP/tool.jsonl" <<'EOF'
+{"type":"user","message":{"role":"user","content":"list the files"},"sessionId":"s1","uuid":"u1","timestamp":"2026-12-04T00:00:00Z"}
+{"type":"assistant","message":{"role":"assistant","model":"m","content":[{"type":"text","text":"Looking now."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"sessionId":"s1","uuid":"u2","parentUuid":"u1","timestamp":"2026-12-04T00:00:01Z"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"kumquat.txt"}]},"sessionId":"s1","uuid":"u3","parentUuid":"u2","timestamp":"2026-12-04T00:00:02Z"}
+{"type":"assistant","message":{"role":"assistant","model":"m","content":[{"type":"text","text":"One file."}]},"sessionId":"s1","uuid":"u4","parentUuid":"u3","timestamp":"2026-12-04T00:00:03Z"}
+EOF
+transcripts() { if [[ -n $fam_on && -n $qs_on ]]; then "$@"; else skipping "$2" "needs panduck families and quackie_stack (quackie_stack is not on the community repository)"; fi; }
+transcripts has 'transcript: the user turn is labelled'  '[user]'$'\n\n''list the files' $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
+transcripts has 'transcript: the agent turn is labelled' '[agent]'$'\n\n''Looking now.'  $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
+transcripts has 'transcript: a tool call is set apart'   'tool: Bash'                    $DUCKEYE -f transcript:claude-code "$TMP/tool.jsonl"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

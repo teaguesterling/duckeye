@@ -36,7 +36,11 @@ TARGET=${1:-./duckeye}
 # UNRESOLVED against a path that works -- the same false-positive shape as the stale
 # list above, from the opposite direction. Any extension duckeye loads for ANY format
 # belongs here, not only the ones it always loads.
-: "${DUCKEYE_CHECK_EXTS:=$DUCKEYE_BASE webbed markdown panduck sitting_duck zim pdf excel yaml toml zipfs duck_tails read_lines textplot}"
+#
+# quackie_stack is here for -f transcript (read_session). It is not on the community
+# registry, so CI cannot install it: owner_of names it, and read_session is reported
+# UNVERIFIABLE there, not UNRESOLVED.
+: "${DUCKEYE_CHECK_EXTS:=$DUCKEYE_BASE webbed markdown panduck sitting_duck zim pdf excel yaml toml zipfs duck_tails read_lines textplot quackie_stack}"
 
 command -v duckdb >/dev/null || { echo 'duckdb not on PATH' >&2; exit 2; }
 [[ -r $TARGET ]] || { echo "cannot read $TARGET" >&2; exit 2; }
@@ -111,6 +115,9 @@ owner_of() {
       # registry serves a textplot binary for 2.0.0 that will not LOAD, because the
       # extension moved to Query.Farm's own repository.
       textplot)     case $fn in tp_*)                       printf 'textplot';     return 0 ;; esac ;;
+      # quackie_stack's reader is read_session, not quackie_stack_*, so the default arm
+      # cannot defend it. The registry does not serve quackie_stack at all.
+      quackie_stack) case $fn in read_session|read_session_*) printf 'quackie_stack'; return 0 ;; esac ;;
       *)            case $fn in "${e}_"*)                  printf '%s' "$e";      return 0 ;; esac ;;
     esac
   done

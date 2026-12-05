@@ -1643,7 +1643,9 @@ if [[ -n $sd_source ]]; then
   printf '#!/usr/bin/env bash\necho "$$" >>"$CINT_LOG"\ncase "$*" in *"style := '"'source'"'"*) trap "" INT; exec sleep 30 ;; esac\nexec "$CINT_REAL" "$@"\n' >"$TMP/cint/duckdb"
   chmod +x "$TMP/cint/duckdb"
   : >"$TMP/cint.log"
-  env PATH="$TMP/cint:$PATH" CINT_REAL="$(command -v duckdb)" CINT_LOG="$TMP/cint.log" \
+  # A background job of a script starts with SIGINT ignored, and an ignored signal
+  # cannot be trapped: --default-signal gives duckeye the SIGINT a terminal gives it.
+  env --default-signal=INT PATH="$TMP/cint:$PATH" CINT_REAL="$(command -v duckdb)" CINT_LOG="$TMP/cint.log" \
     setsid $DUCKEYE -t text "$TMP/src.py" >"$TMP/cint.out" 2>"$TMP/cint.err" &
   _pid=$!
   for _i in $(seq 100); do [[ -s $TMP/cint.log ]] && break; sleep 0.1; done

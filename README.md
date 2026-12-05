@@ -258,10 +258,11 @@ reader. See [Data files and profiling](#data-files-and-profiling).
 
 **`-t unparse` reformats source code.** sitting_duck rebuilds the code from its syntax
 tree with the language's default style, and duckeye prints it as plain code. Use it on
-minified or badly formatted code. The output is not the file's bytes: whitespace and
-layout change. With `-Q`, only the selected code is printed (`duckeye -t unparse -Q
-'.func' app.min.js`). It is for source code only, and the `duckdb` language does not
-unparse; use `-f ast:sql` there.
+badly formatted code. The output is not the file's bytes: whitespace and layout change.
+Today (sitting_duck v1.19.0 and v1.20.0) it adds spaces and fixes indentation but adds
+no line breaks, so a one-line minified file stays one line. With `-Q`, only the selected
+code is printed (`duckeye -t unparse -Q '.func' app.py`). It is for source code only, and
+the `duckdb` language does not unparse; use `-f ast:sql` there.
 
 **`-t md` does not shell out.** It calls `duck_blocks_to_md`, one of the
 duck_blocks writers, so *writing* markdown needs no `pandoc` binary and takes no

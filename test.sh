@@ -1596,11 +1596,27 @@ if [[ -n $sd_source ]]; then
   has 'source view keeps file line numbers for -n' $'     5\tdef f(x):' $DUCKEYE -n -t text "$TMP/src.py"
   has 'source view prints the definition heading'  $'\n# f(x)\n' $DUCKEYE -t md "$TMP/src.py"
   has '-T on code stays the outline'               'm(self)' $DUCKEYE -T "$TMP/src.py"
+  # A ' in the file name: duckeye escapes it for SQL, and the file still gets 'source'.
+  cp "$TMP/src.py" "$TMP/src'q.py"
+  has "source view of a file with ' in its name" $'\n# f(x)\n' $DUCKEYE -t md "$TMP/src'q.py"
+  # No probe: a whole-file view is one duckdb process, as at 958cc410. A wrapper on PATH
+  # counts the duckdb processes duckeye starts.
+  mkdir -p "$TMP/srccnt"
+  printf '#!/bin/sh\necho x >>"$SRCCNT_LOG"\nexec "$SRCCNT_REAL" "$@"\n' >"$TMP/srccnt/duckdb"
+  chmod +x "$TMP/srccnt/duckdb"
+  : >"$TMP/srccnt.log"
+  env PATH="$TMP/srccnt:$PATH" SRCCNT_REAL="$(command -v duckdb)" SRCCNT_LOG="$TMP/srccnt.log" \
+    $DUCKEYE -t text "$TMP/src.py" >/dev/null 2>&1
+  _n=$(wc -l <"$TMP/srccnt.log")
+  if (( _n == 1 )); then pass=$((pass+1)); printf '  ok   %s\n' 'source view runs one duckdb process'
+  else fail=$((fail+1)); printf '  FAIL %s (%s processes)\n' 'source view runs one duckdb process' "$_n"; fi
 else
   for _f in src.py src.rs src_script; do skipping "source view of $_f: every byte, with headings" 'no style source'; done
   skipping 'source view keeps file line numbers for -n' 'no style source'
   skipping 'source view prints the definition heading'  'no style source'
   skipping '-T on code stays the outline'               'no style source'
+  skipping "source view of a file with ' in its name"   'no style source'
+  skipping 'source view runs one duckdb process'        'no style source'
   # The fallback: today's single code block, every byte, and no style error leaks out.
   has     'no style source: the view falls back, every byte' 'bytes=same' srctrip "$TMP/src.py"
   ok      'no style source: the text view exits 0' $DUCKEYE -t text "$TMP/src.py"
@@ -1611,6 +1627,11 @@ has 'empty code file renders with no error' 'bytes=same headings=no' srctrip "$T
 # byte, exit 0). Style 'source' alone fails on it with DuckDB's decode error.
 printf 'x = "caf\xe9"\ndef g():\n    pass\n' > "$TMP/src_latin1.py"
 has 'non-UTF-8 code file renders with no error' 'def g():' $DUCKEYE -t text "$TMP/src_latin1.py"
+# Both builds: a code point above U+10FFFF passes iconv but fails style 'source' with
+# "Failure in decode". Any file 'source' cannot read renders as at 958cc410.
+printf 'x = "\xf4\x90\x80\x80"\ndef c():\n    pass\n' > "$TMP/src_above.py"
+has 'code point above U+10FFFF renders its text' 'def c():' $DUCKEYE -t text "$TMP/src_above.py"
+ok  'code point above U+10FFFF exits 0'          $DUCKEYE -t text "$TMP/src_above.py"
 # -n USED to be the row limit. Reading `-n 5` as "number lines, file 5" would fail far
 # from the cause, so a bare number after -n refuses and names the new flag.
 dies_with 'old -n N names -l'  'use -l' $DUCKEYE -r -n 2 "$TMP/test_code.py"

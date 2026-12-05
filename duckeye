@@ -355,7 +355,9 @@ Options:
   -t, --to FMT           write the output as FMT. For a document: ansi (default),
                          text, md, html, pandoc (a Pandoc AST) or blocks
                          (duck_blocks JSON) -- applies after -S/-s, so a section
-                         converts on its own. Under -d, -z or -Z, FMT names a
+                         converts on its own. unparse: source code rebuilt and
+                         formatted by sitting_duck (not byte-exact; takes -Q).
+                         Under -d, -z or -Z, FMT names a
                          DuckDB writer: box, csv, tsv, json, jsonl, md, html,
                          latex, line, list, ascii, column, table, insert, quote
                          Not for -T, or an archive's corpus listings
@@ -919,7 +921,10 @@ emit() {
     blocks)    printf 'to_json(%s)' "$1" ;;
     md)        printf 'duck_blocks_to_md(%s)' "$1" ;;
     pandoc)    printf 'to_json(duck_blocks_to_pandoc_ast(%s))' "$1" ;;
-    *)         die "unknown output format: $out_fmt (ansi, text, md, html, pandoc, blocks)" 64 ;;
+    # -t unparse: the code blocks' text alone, with no frame and no colour, so the
+    # output can go to a file or another tool as code.
+    unparse)   printf 'array_to_string(list_transform(%s, lambda b: b.content), chr(10))' "$1" ;;
+    *)         die "unknown output format: $out_fmt (ansi, text, md, html, pandoc, blocks, unparse)" 64 ;;
   esac
 }
 
@@ -972,6 +977,8 @@ data_mode_for() {
                        printf '%s' "$1" ;;
     ansi|text|pandoc|blocks)
       die "-t $1 is a document format; under -d/-z/-Z the output is a data table ($DATA_FORMATS)" 64 ;;
+    unparse)
+      die "-t unparse is for source code only; it does not apply to data (-d, -z, -Z or a data file)" 64 ;;
     *) die "unknown output format: $1
   documents:       ansi, text, md, html, pandoc, blocks
   data (-d/-z/-Z): $DATA_FORMATS" 64 ;;
@@ -1326,6 +1333,14 @@ if [[ $out_fmt != ansi ]]; then
     esac
     emit x >/dev/null                     # reject an unknown format before doing work
     [[ $mode == toc ]] && die '-t does not apply to -T: the outline is already plain text' 64
+    # -S/-s cut document sections from blocks; ast_unparse_from rebuilds syntax tree
+    # nodes, so it cannot take a section. -n would number the NEW lines as file lines.
+    if [[ $out_fmt == unparse ]]; then
+      [[ $mode == section || $mode == search ]] &&
+        die '-t unparse takes -Q to choose code, not -S or -s' 64
+      [[ -n $number_lines ]] &&
+        die '-t unparse makes new lines, so -n cannot number them as file lines' 64
+    fi
   fi
 fi
 
@@ -2824,6 +2839,34 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
     die "unsupported extension: ${f##*/}" 2 ;;
 esac
 
+# -t unparse: the code rebuilt from its syntax tree by sitting_duck's ast_unparse_from,
+# with the language's default preset. It reads no file: whitespace and layout are
+# sitting_duck's, so the text is not the file's bytes. It replaces the view built above,
+# so src_doc (the whole-file 'source' run) does not apply.
+#
+# ast_unparse_from needs a WHOLE subtree: given only the nodes -Q matched, it printed
+# nothing (measured, v1.19.0). So a selection takes each match with its descendants.
+# The duckdb language (sitting_duck#197) does not unparse, yet it gives no error, only
+# wrong text ("1 unknown_table_ref"), so it is refused by name. The run below turns
+# that error, and any other, into one line.
+if [[ $out_fmt == unparse ]]; then
+  [[ -n ${code_src:-} ]] || die "-t unparse is for source code only; '$f' is not source code" 64
+  if [[ -n ${selector:-} ]]; then
+    premacro+="CREATE OR REPLACE TEMP TABLE __unp AS SELECT DISTINCT a.* FROM __ast a JOIN __sel s
+  ON a.file_path = s.file_path AND a.node_id BETWEEN s.node_id AND s.node_id + s.descendant_count; "
+  else
+    premacro+="CREATE OR REPLACE TEMP VIEW __unp AS SELECT * FROM __ast; "
+  fi
+  doc="SELECT CASE WHEN (SELECT bool_or(language = 'duckdb') FROM __unp)
+  THEN error('duckeye: the duckdb language does not unparse')
+  ELSE (SELECT flatten(list(duck_block_code(l.language, rtrim(u.source, chr(10))) ORDER BY u.file_path))
+        FROM ast_unparse_from('__unp') u
+        JOIN (SELECT file_path, any_value(language) AS language FROM __unp GROUP BY file_path) l
+          ON l.file_path = u.file_path)
+END AS blocks"
+  src_doc=
+fi
+
 
 if [[ $f == http://* || $f == https://* ]]; then
   exts="$exts http"
@@ -3158,6 +3201,20 @@ elif [[ -n $src_doc && $sql == *"$src_doc"* ]]; then
     [[ -n $premacro ]] && duck+=(-s "$premacro")
     duck+=(-s "${sql//"$src_doc"/"$src_doc_base"}")
     "${duck[@]}" >"$out" || exit $?
+  fi
+elif [[ $out_fmt == unparse ]]; then
+  # One line, never DuckDB's own error. Only a failed run pays for the probes: is
+  # ast_unparse_from there at all, and which language did the input parse as?
+  if "${duck[@]}" >"$out" 2>"$tmp/unparse.err"; then
+    cat "$tmp/unparse.err" >&2
+  else
+    has_unparse=$(duckdb -list -noheader -s "$load" -s "SELECT count(*) FROM duckdb_functions()
+      WHERE function_name = 'ast_unparse_from';" 2>/dev/null) || has_unparse=
+    [[ $has_unparse == 0 ]] &&
+      die '-t unparse needs a sitting_duck with ast_unparse_from; run `duckeye --update`' 2
+    unparse_lang=$(duckdb -list -noheader -s "$load" -s "SELECT string_agg(DISTINCT language, ', ')
+      FROM read_ast('$src'$ast_lang_arg);" 2>/dev/null) || unparse_lang=
+    die "-t unparse: sitting_duck cannot unparse ${unparse_lang:-${ast_lang:-this}} code" 2
   fi
 else
   "${duck[@]}" >"$out" || exit $?

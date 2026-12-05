@@ -256,6 +256,13 @@ are document formats and those modes emit a data table, so there `-t` names a Du
 *writer* instead (`box`, `csv`, `json`, `jsonl`, `md`, …) — the mirror of `-f` naming a
 reader. See [Data files and profiling](#data-files-and-profiling).
 
+**`-t unparse` reformats source code.** sitting_duck rebuilds the code from its syntax
+tree with the language's default style, and duckeye prints it as plain code. Use it on
+minified or badly formatted code. The output is not the file's bytes: whitespace and
+layout change. With `-Q`, only the selected code is printed (`duckeye -t unparse -Q
+'.func' app.min.js`). It is for source code only, and the `duckdb` language does not
+unparse; use `-f ast:sql` there.
+
 **`-t md` does not shell out.** It calls `duck_blocks_to_md`, one of the
 duck_blocks writers, so *writing* markdown needs no `pandoc` binary and takes no
 round trip through a Pandoc AST. `-t pandoc` is the only format that builds one.
@@ -862,7 +869,8 @@ it to `DUCKEYE_EXTS`.
 -i, --input FILE       input file; same as giving FILE positionally
 -f, --from FMT         treat input as FMT instead of guessing; under data modes,
                        names a DuckDB reader (csv, parquet, json, yaml, toml, xlsx, pdf, lines, zip, git, ast)
--t, --to FMT           ansi (default), text, md, html, pandoc, blocks; under data modes,
+-t, --to FMT           ansi (default), text, md, html, pandoc, blocks, unparse (code
+                       rebuilt by sitting_duck); under data modes,
                        names a DuckDB writer (box, csv, tsv, json, jsonl, md, html, latex,
                        line, list, ascii, column, table, insert, quote)
 -o, --output FILE      write to FILE instead of stdout (names a FILE, not a format)

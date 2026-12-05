@@ -144,7 +144,8 @@ Which code views carry positions (2026-11-10; the two sitting_duck rows updated 
 
 | View | Built by | `start_line` on blocks | `-n` |
 |---|---|---|---|
-| plain code view | duckeye (`duckeye_code_at`) | yes | numbers |
+| plain code view, one file | sitting_duck `ast_to_blocks_list` style `'source'` from v1.20.0 | yes (measured on v1.20.0 at 4661c044) | numbers |
+| plain code view: a glob, an empty file, a sitting_duck before v1.20.0, or a file `'source'` cannot read (bytes DuckDB does not decode) | duckeye (`duckeye_code_at`, one block per file) | yes (measured on v1.20.0 and v1.19.0) | numbers |
 | `-Q` statement match | duckeye (`duckeye_code_at` + `duckeye_source_lines`) | yes | numbers |
 | `-Q '.func'` / `'.class'` | sitting_duck `ast_to_blocks_from` | from v1.19.0; no before | numbers from v1.19.0; refuses before |
 | `-S`/`-s` on code | sitting_duck `ast_to_blocks_list` | from v1.19.0; no before | numbers from v1.19.0; refuses before |
@@ -152,6 +153,20 @@ Which code views carry positions (2026-11-10; the two sitting_duck rows updated 
 | `-R --json` candidates | duckeye `rerank_candidates` | as `start_line`/`end_line` fields | n/a. Its `content` still has the dedent bug |
 
 The sitting_duck ask is in `docs/briefs/2026-11-10-sitting-duck-block-positions.md`.
+
+A one-file code view tries style `'source'` in the one duckdb run duckeye makes. SQL
+cannot catch its errors (an unknown style before v1.20.0, a decode failure on bytes
+DuckDB does not read), so if that run fails, duckeye runs the query once more with
+the `duckeye_code_at` view in its place, and shows that. On v1.20.0 this costs no
+extra process; before v1.20.0 it costs one failed run. If the rerun also fails, its
+error is the one the user sees.
+
+`'source'` renders one block per definition. `-t blocks` joins back to every byte of
+the file; `-t text` and `-t md` show the file split at each definition (blank lines,
+or a closed and reopened fence, at each cut).
+
+`-T`, `-S`, `-s` and `-Q` keep style `'outline'`: their units are definitions, and
+`'source'` puts the comment lines above a definition into the tile before it.
 
 ### `duckeye_toc_text(blocks)` and `duckeye_toc_json(blocks)`: table macros
 

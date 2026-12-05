@@ -2827,19 +2827,23 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
     # itself; the probe above refused a panduck without family rows. transcript: duckeye
     # calls quackie_stack's read_session (see the probe). Each LOAD is its own statement,
     # before the SELECT, so read_session and the markdown parser it calls are bound.
+    # read_session returns its rows in no fixed order (3 transcript cases failed on
+    # panduck main), so the transcript list is put in element_order before rendering.
+    fam_order=''
     if [[ -n $fam_runtime ]]; then
       exts="markdown duck_block_utils quackie_stack"
       fam_rows="SELECT kind, element_type, content, level, encoding, attributes, element_order
         FROM read_session('$src', runtime := '$(q "$fam_runtime")', filename := false)"
+      fam_order=' ORDER BY b.element_order'
     else
       exts="panduck"
       fam_rows="SELECT * FROM doc_reader('$src', format := '$(q "$fam_fmt")')"
     fi
-    doc="SELECT list(b) AS blocks FROM ($fam_rows) b"
+    doc="SELECT list(b$fam_order) AS blocks FROM ($fam_rows) b"
     # The renderers print content only; the facts go into it (group "family").
     if [[ $out_fmt == ansi || $out_fmt == text ]]; then
       premacro+=$DUCKEYE_SQL_FAMILY
-      doc="SELECT duckeye_family_marks(list(b)) AS blocks FROM ($fam_rows) b"
+      doc="SELECT duckeye_family_marks(list(b$fam_order)) AS blocks FROM ($fam_rows) b"
     fi ;;
   *.docx|*.odt|*.epub|*.org|*.tex|*.rtf|*.textile|*.mediawiki|*.ipynb)
     # panduck reads these natively: no pandoc(1) process, no AST round-trip through

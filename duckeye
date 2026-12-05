@@ -2763,7 +2763,7 @@ FROM (SELECT *, count(*) OVER () AS n FROM __ast WHERE depth = 0)"
       # runs once more with today's view (src_doc_base). No probe process: a v1.20.0
       # view is one duckdb run, as before. A sitting_duck that reports a release before
       # v1.20.0 (sd_before_source) is not asked, so that view is one run too.
-      if [[ $src != *[*?]* && -s $src ]] && ! sd_before_source; then
+      if [[ $src != *[*?]* && -s $f ]] && ! sd_before_source; then
         src_doc_base=$doc
         doc="SELECT blocks FROM ast_to_blocks_list('$src'${ast_lang:+, language := '$(q "$ast_lang")'}, style := 'source', include_metadata := false)"
         src_doc=$doc

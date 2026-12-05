@@ -783,7 +783,12 @@ has     'c3: a local .zip still asks panduck' "panduck_sniff_format('$TMP/c3.zip
 # A kept suffix wins over the bytes, as it did before C3: panduck reads an HTML page
 # saved as .ts as html (measured), but duckeye reads a .ts as code.
 cp "$TMP/doc.html" "$TMP/c3page.ts"
-has     'c3: kept: a code suffix wins over its bytes' "read_ast('$TMP/c3page.ts'" sent_any "$TMP/c3page.ts"
+# The code route names the file to sitting_duck: read_ast, or ast_to_blocks_list when
+# the whole-file view tries style 'source' (sitting_duck v1.20.0).
+_s=$(sent_any "$TMP/c3page.ts")
+if [[ $_s == *"read_ast('$TMP/c3page.ts'"* || $_s == *"ast_to_blocks_list('$TMP/c3page.ts'"* ]]; then
+  pass=$((pass+1)); printf '  ok   %s\n' 'c3: kept: a code suffix wins over its bytes'
+else fail=$((fail+1)); printf '  FAIL %s\n' 'c3: kept: a code suffix wins over its bytes'; fi
 # Schemes and data modes name their own route; they were not asked at b3ad001 either.
 no_leak 'c3: kept: zim:// does not ask panduck' 'panduck_sniff_format' sent_any 'zim://c3.zim/A'
 no_leak 'c3: kept: git:// does not ask panduck' 'panduck_sniff_format' sent_any "git://$TMP/c3repo/x.md"
@@ -1565,8 +1570,9 @@ fi
 # A whole code file is viewed through sitting_duck's ast_to_blocks style 'source' (v1.20.0):
 # every byte of the file, cut into whole-line code blocks, with a heading for each
 # definition. Before v1.20.0 that style is an error, and duckeye falls back to today's
-# one code block. PROBED, as duckeye probes it: the feature, not the version string (a
-# local build reports its commit, not v1.20.0).
+# one code block. duckeye has no probe run: it reads the version in the extension
+# file's footer, and on a 'source' error reruns with today's view. The suite PROBES the
+# feature here, not the version string (a local build reports its commit, not v1.20.0).
 printf 'x = 1\n' > "$TMP/src_probe.py"
 sd_source=
 duckdb -c "LOAD sitting_duck; SELECT count(*) FROM ast_to_blocks_list('$TMP/src_probe.py', style := 'source');" \
@@ -1589,6 +1595,24 @@ printf '#!/usr/bin/env python3\nimport os\n\n# helper\ndef f(x):\n    return x\n
 printf '// lib\nuse std::fmt;\n\nstruct P { x: i32 }\n\nfn main() {\n    println!("{}", 1);\n}\n' > "$TMP/src.rs"
 printf '#!/bin/sh\n# say hi\ngreet() {\n  echo hi\n}\ngreet\n' > "$TMP/src_script"
 : > "$TMP/src_empty.py"
+# srccnt ARGS... runs duckeye ARGS with a duckdb wrapper first on PATH. The wrapper
+# counts the duckdb processes duckeye starts ($TMP/srccnt.log, one line each) and keeps
+# their arguments ($TMP/srccnt.args). It returns duckeye's exit code.
+mkdir -p "$TMP/srccnt"
+printf '#!/bin/sh\necho x >>"$SRCCNT_LOG"\nprintf "%%s\\n" "$@" >>"$SRCCNT_LOG.args"\nexec "$SRCCNT_REAL" "$@"\n' >"$TMP/srccnt/duckdb"
+chmod +x "$TMP/srccnt/duckdb"
+srccnt() {
+  : >"$TMP/srccnt.log"; : >"$TMP/srccnt.log.args"
+  env PATH="$TMP/srccnt:$PATH" SRCCNT_REAL="$(command -v duckdb)" SRCCNT_LOG="$TMP/srccnt.log" \
+    $DUCKEYE "$@" >/dev/null 2>&1
+  local rc=$?; cp "$TMP/srccnt.log.args" "$TMP/srccnt.args"; return $rc
+}
+# cnt_is N NAME: the last srccnt started N duckdb processes.
+cnt_is() {
+  local n; n=$(wc -l <"$TMP/srccnt.log")
+  if (( n == $1 )); then pass=$((pass+1)); printf '  ok   %s\n' "$2"
+  else fail=$((fail+1)); printf '  FAIL %s (%s processes)\n' "$2" "$n"; fi
+}
 if [[ -n $sd_source ]]; then
   for _f in src.py src.rs src_script; do
     has "source view of $_f: every byte, with headings" 'bytes=same headings=yes' srctrip "$TMP/$_f"
@@ -1599,17 +1623,13 @@ if [[ -n $sd_source ]]; then
   # A ' in the file name: duckeye escapes it for SQL, and the file still gets 'source'.
   cp "$TMP/src.py" "$TMP/src'q.py"
   has "source view of a file with ' in its name" $'\n# f(x)\n' $DUCKEYE -t md "$TMP/src'q.py"
-  # No probe: a whole-file view is one duckdb process, as at 958cc410. A wrapper on PATH
-  # counts the duckdb processes duckeye starts.
-  mkdir -p "$TMP/srccnt"
-  printf '#!/bin/sh\necho x >>"$SRCCNT_LOG"\nexec "$SRCCNT_REAL" "$@"\n' >"$TMP/srccnt/duckdb"
-  chmod +x "$TMP/srccnt/duckdb"
-  : >"$TMP/srccnt.log"
-  env PATH="$TMP/srccnt:$PATH" SRCCNT_REAL="$(command -v duckdb)" SRCCNT_LOG="$TMP/srccnt.log" \
-    $DUCKEYE -t text "$TMP/src.py" >/dev/null 2>&1
-  _n=$(wc -l <"$TMP/srccnt.log")
-  if (( _n == 1 )); then pass=$((pass+1)); printf '  ok   %s\n' 'source view runs one duckdb process'
-  else fail=$((fail+1)); printf '  FAIL %s (%s processes)\n' 'source view runs one duckdb process' "$_n"; fi
+  # No probe: a whole-file view is one duckdb process, as at 958cc410.
+  srccnt -t text "$TMP/src.py"
+  cnt_is 1 'source view runs one duckdb process'
+  # One parse: style 'source' reads the file itself, so no read_ast table beside it.
+  _n=$(grep -c 'read_ast(' "$TMP/srccnt.args")
+  if (( _n == 0 )); then pass=$((pass+1)); printf '  ok   %s\n' 'source view parses the file once (no read_ast)'
+  else fail=$((fail+1)); printf '  FAIL %s (%s read_ast lines)\n' 'source view parses the file once (no read_ast)' "$_n"; fi
 else
   for _f in src.py src.rs src_script; do skipping "source view of $_f: every byte, with headings" 'no style source'; done
   skipping 'source view keeps file line numbers for -n' 'no style source'
@@ -1620,6 +1640,71 @@ else
   # The fallback: today's single code block, every byte, and no style error leaks out.
   has     'no style source: the view falls back, every byte' 'bytes=same' srctrip "$TMP/src.py"
   ok      'no style source: the text view exits 0' $DUCKEYE -t text "$TMP/src.py"
+  # A release that reports a version before v1.20.0 is not asked for 'source': no
+  # failed run first, so the view is one duckdb process.
+  srccnt -t text "$TMP/src.py"
+  cnt_is 1 'no style source: a whole-file view runs one duckdb process'
+fi
+# Both builds: sd_before_source, which reads sitting_duck's version from the extension
+# file's metadata footer, says "before v1.20.0" only for a readable footer whose version
+# is v1.N.x with N < 20 (or v0.x), in every file found. A missing, short or unreadable
+# file, a local build's commit, v1.20.0 or a future v2.x all read as "may have
+# 'source'": the view tries it, with the narrowed rerun, and never fails for it.
+eval "$(sed -n '/^sd_before_source() {/,/^}/p' "${DUCKEYE%% *}")"
+sdfoot() { # sdfoot DIR VERSION: a fake sitting_duck file whose footer holds VERSION
+  mkdir -p "$1/.duckdb/extensions/v2.0.1/linux_amd64"
+  python3 -c 'import sys
+f = [b""] * 8; f[3] = b"CPP"; f[4] = sys.argv[2].encode(); f[5] = b"v2.0.1"; f[6] = b"linux_amd64"; f[7] = b"4"
+open(sys.argv[1], "wb").write(b"\x7fELF" + b"\0" * 64 + b"".join(x.ljust(32, b"\0") for x in f) + b"\0" * 256)' \
+    "$1/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension" "$2"
+}
+_sdf() { # _sdf NAME WANT(yes|no) DIR
+  local got=no; HOME=$3 sd_before_source && got=yes
+  if [[ $got == "$2" ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$1"
+  else fail=$((fail+1)); printf '  FAIL %s (said %s)\n' "$1" "$got"; fi
+}
+sdfoot "$TMP/sdf/old" v1.19.0;      _sdf 'footer v1.19.0 reads as before source' yes "$TMP/sdf/old"
+sdfoot "$TMP/sdf/new" v1.20.0;      _sdf 'footer v1.20.0 tries source'          no  "$TMP/sdf/new"
+sdfoot "$TMP/sdf/commit" 4661c044f8; _sdf 'footer with a commit tries source'   no  "$TMP/sdf/commit"
+sdfoot "$TMP/sdf/v2" v2.1.0;        _sdf 'footer v2.x tries source'             no  "$TMP/sdf/v2"
+mkdir -p "$TMP/sdf/none";           _sdf 'no extension file tries source'       no  "$TMP/sdf/none"
+mkdir -p "$TMP/sdf/short/.duckdb/extensions/v2.0.1/linux_amd64"
+printf 'short' >"$TMP/sdf/short/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension"
+_sdf 'a file too short for a footer tries source' no "$TMP/sdf/short"
+sdfoot "$TMP/sdf/mixed" v1.19.0; mkdir -p "$TMP/sdf/mixed/.duckdb/extensions/v2.1.0/linux_amd64"
+cp "$TMP/sdf/commit/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension" "$TMP/sdf/mixed/.duckdb/extensions/v2.1.0/linux_amd64/"
+_sdf 'v1.19.0 beside a commit build tries source' no "$TMP/sdf/mixed"
+if (( $(id -u) != 0 )); then
+  sdfoot "$TMP/sdf/unread" v1.19.0; chmod 000 "$TMP/sdf/unread/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension"
+  _sdf 'an unreadable file tries source' no "$TMP/sdf/unread"
+  chmod 644 "$TMP/sdf/unread/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension"
+else skipping 'an unreadable file tries source' 'root reads any file'; fi
+# Both builds: a real error in a whole-file view is not retried (one duckdb process,
+# a non-zero exit), as at 958cc410.
+srccnt -f ast:nosuchlang -t text "$TMP/src.py"; _rc=$?
+cnt_is 1 '-f ast:nosuchlang runs one duckdb process'
+if (( _rc != 0 )); then pass=$((pass+1)); printf '  ok   %s\n' '-f ast:nosuchlang exits non-zero'
+else fail=$((fail+1)); printf '  FAIL %s (rc 0)\n' '-f ast:nosuchlang exits non-zero'; fi
+# Both builds: Ctrl-C during the first run stops duckeye. duckdb exits 1, with no
+# message, on SIGINT (measured), so the stand-in below does the same; it blocks the
+# first run until the SIGINT comes, then exits 1 (3 if none comes in 20 s). It is
+# Python because a job started with & here begins with SIGINT ignored, and sh cannot
+# trap a signal ignored on entry; duckdb, like Python, sets its own handler.
+# No rerun, a non-zero exit, no output.
+mkdir -p "$TMP/srcint"
+printf '#!/bin/sh\necho x >>"$SRCCNT_LOG"\nif [ ! -e "$SRCINT_READY" ]; then\n  exec python3 -c "import signal,sys,time; signal.signal(signal.SIGINT, lambda *a: sys.exit(1)); open(sys.argv[1], \\"w\\").close(); time.sleep(20); sys.exit(3)" "$SRCINT_READY"\nfi\nexec "$SRCCNT_REAL" "$@"\n' >"$TMP/srcint/duckdb"
+chmod +x "$TMP/srcint/duckdb"
+: >"$TMP/srccnt.log"; rm -f "$TMP/srcint.ready"
+env PATH="$TMP/srcint:$PATH" SRCCNT_REAL="$(command -v duckdb)" SRCCNT_LOG="$TMP/srccnt.log" \
+  SRCINT_READY="$TMP/srcint.ready" setsid $DUCKEYE -t text "$TMP/src.py" >"$TMP/srcint.out" 2>/dev/null &
+_p=$!
+for _i in $(seq 1 250); do [[ -e $TMP/srcint.ready ]] && break; sleep 0.02; done
+kill -INT -- -"$_p" 2>/dev/null; wait "$_p"; _rc=$?
+_n=$(wc -l <"$TMP/srccnt.log")
+if [[ -e $TMP/srcint.ready ]] && (( _rc != 0 && _n == 1 )) && [[ ! -s $TMP/srcint.out ]]; then
+  pass=$((pass+1)); printf '  ok   %s\n' 'Ctrl-C on a whole-file view stops: no rerun, non-zero exit'
+else
+  fail=$((fail+1)); printf '  FAIL %s (rc %s, %s processes, %s B out)\n' 'Ctrl-C on a whole-file view stops: no rerun, non-zero exit' "$_rc" "$_n" "$(wc -c <"$TMP/srcint.out")"
 fi
 # Both builds: an empty code file renders with no error, as at 958cc410.
 has 'empty code file renders with no error' 'bytes=same headings=no' srctrip "$TMP/src_empty.py"
@@ -3435,6 +3520,53 @@ transcripts has 'transcript: a tool call is set apart'   'tool: Bash'           
 #     (exit 1, #61 F1). A HOME with no extensions is that machine. Red at 8bd4bf4.
 mkdir -p "$TMP/home-bare"
 exits_with '-f log with no panduck installed' 2 'needs panduck' env HOME="$TMP/home-bare" $DUCKEYE -f log "$TMP/ci.log"
+
+echo '-t unparse (sitting_duck ast_unparse_from)'
+# -t unparse prints a code file rebuilt from its syntax tree by sitting_duck, with the
+# language's default preset. It is for code a person cannot read as written: minified, or
+# formatted badly. The output is NOT the file's bytes, so these tests assert structure (the
+# indent step, spaces around operators), never a snapshot of sitting_duck's formatter.
+# PROBED, as duckeye probes it: the function, not the version string.
+printf 'def f(a,b):\n  if a:\n    return a+b\n  return [1,2,3]\nz=3\n' > "$TMP/min.py"
+printf 'package main\nfunc add(a int,b int) int {return a+b}\n' > "$TMP/min.go"
+printf 'SELECT 1;\n' > "$TMP/q.sql"
+if [[ " $unavailable " == *" sitting_duck "* ]] ||
+   ! duckdb -c "LOAD sitting_duck; SELECT source FROM ast_unparse_code('x=1', 'python');" >/dev/null 2>&1; then
+  for _n in 'unparse: python' 'unparse: go' 'unparse: -Q' 'unparse: stdin' 'unparse: duckdb'; do
+    skipping "$_n" "sitting_duck has no ast_unparse_from (needs v1.15 or later)"
+  done
+else
+  has 'unparse: python spaces an operator'           'return a + b'    $DUCKEYE -t unparse "$TMP/min.py"
+  has 'unparse: python indents 4 spaces per level'   $'\n        return a + b' $DUCKEYE -t unparse "$TMP/min.py"
+  no_leak 'unparse: python keeps no 2-space indent'  $'\n  if a:'      $DUCKEYE -t unparse "$TMP/min.py"
+  ok 'unparse: python output is plain code that parses' bash -c \
+    "$DUCKEYE -t unparse '$TMP/min.py' | python3 -c 'import ast,sys; ast.parse(sys.stdin.read())'"
+  has 'unparse: go spaces a parameter list'          'func add(a int, b int) int' $DUCKEYE -t unparse "$TMP/min.go"
+  has 'unparse: -Q prints the selected function'     'return a + b'    $DUCKEYE -t unparse -Q '.func' "$TMP/min.py"
+  no_leak 'unparse: -Q leaves out what it did not select' 'z' \
+      $DUCKEYE -t unparse -Q '.func' "$TMP/min.py"
+  has 'unparse: stdin with -f py'                    'return a + b' \
+      bash -c "$DUCKEYE -t unparse -f py < '$TMP/min.py'"
+  # sitting_duck#197: the duckdb language does not unparse. It gives no error, only a
+  # wrong text ("1 unknown_table_ref"), so duckeye has to refuse it by name.
+  exits_with 'unparse: duckdb language exits 2 naming it' 2 'duckdb' \
+      $DUCKEYE -t unparse -f ast:duckdb "$TMP/q.sql"
+  no_leak 'unparse: duckdb language prints no unparse junk' 'unknown_table_ref' \
+      bash -c "$DUCKEYE -t unparse -f ast:duckdb '$TMP/q.sql' 2>&1"
+  # -t unparse:PRESET passes PRESET to ast_unparse_from. sitting_duck gives the default
+  # output for a name it does not know, with no error (measured, v1.19.0 and v1.20.0),
+  # so duckeye refuses an unknown name itself.
+  has 'unparse:tabs indents with a tab'              $'\n\tif a:'      $DUCKEYE -t unparse:tabs "$TMP/min.py"
+  has 'unparse:default is a known preset'            'return a + b'    $DUCKEYE -t unparse:default "$TMP/min.py"
+  refuses64 'unparse: an unknown preset is refused'  'preset'          $DUCKEYE -t unparse:bogus "$TMP/min.py"
+fi
+refuses64 'unparse: an empty preset is refused'      'preset'          $DUCKEYE -t unparse: "$TMP/min.py"
+# Usage errors need no sitting_duck: each is refused before any query runs.
+refuses64 'unparse: -S is refused'                   '-t unparse' $DUCKEYE -t unparse -S f "$TMP/min.py"
+refuses64 'unparse: -s is refused'                   '-t unparse' $DUCKEYE -t unparse -s add "$TMP/min.py"
+refuses64 'unparse: markdown is not code'            'code only'  $DUCKEYE -t unparse "$TMP/doc.md"
+refuses64 'unparse: -d is not code'                  'code only'  $DUCKEYE -t unparse -d "$TMP/min.py"
+refuses64 'unparse: a data file is not code'         'code only'  $DUCKEYE -t unparse "$TMP/cols.csv"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

@@ -2748,9 +2748,11 @@ FROM (SELECT *, count(*) OVER () AS n FROM __ast WHERE depth = 0)"
       # whole-line code blocks with a heading for each definition, so the reader can
       # navigate the file. Each block carries start_line, so -n still numbers file lines.
       # An empty file gives no blocks; coalesce keeps today's one empty block for it.
-      # A file 'source' cannot read (not UTF-8) fails with DuckDB's own error, as
-      # read_ast does on this route without it. A glob keeps one block per file.
-      if [[ $src != *[*?]* ]] && sd_has_source; then
+      # 'source' re-reads the file as UTF-8 and FAILS on other bytes ("Failure in
+      # decode", measured), where today's view prints them as '?'. So a file iconv does
+      # not pass as UTF-8 keeps today's view, with no new error. A glob keeps one block
+      # per file.
+      if [[ $src != *[*?]* ]] && sd_has_source && iconv -f UTF-8 -t UTF-8 "$src" >/dev/null 2>&1; then
         doc="SELECT coalesce(
   (SELECT blocks FROM ast_to_blocks_list('$src'${ast_lang:+, language := '$(q "$ast_lang")'}, style := 'source', include_metadata := false)),
   (SELECT duckeye_code_at(language, peek, start_line) FROM __ast WHERE depth = 0)) AS blocks"

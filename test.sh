@@ -1636,7 +1636,32 @@ if [[ -n $sd_source ]]; then
   _n=$(grep -c 'read_ast(' "$TMP/srccnt.args")
   if (( _n == 0 )); then pass=$((pass+1)); printf '  ok   %s\n' 'source view parses the file once (no read_ast)'
   else fail=$((fail+1)); printf '  FAIL %s (%s read_ast lines)\n' 'source view parses the file once (no read_ast)' "$_n"; fi
+  # Ctrl-C during the 'source' view: duckeye stops duckdb and its own subshells, waits
+  # for them, and exits 130 with no output and no rerun. The stub duckdb ignores SIGINT
+  # in the 'source' run, as a long parse does, so only duckeye can stop it.
+  mkdir -p "$TMP/cint"
+  printf '#!/usr/bin/env bash\necho "$$" >>"$CINT_LOG"\ncase "$*" in *"style := '"'source'"'"*) trap "" INT; exec sleep 30 ;; esac\nexec "$CINT_REAL" "$@"\n' >"$TMP/cint/duckdb"
+  chmod +x "$TMP/cint/duckdb"
+  : >"$TMP/cint.log"
+  env PATH="$TMP/cint:$PATH" CINT_REAL="$(command -v duckdb)" CINT_LOG="$TMP/cint.log" \
+    setsid $DUCKEYE -t text "$TMP/src.py" >"$TMP/cint.out" 2>"$TMP/cint.err" &
+  _pid=$!
+  for _i in $(seq 100); do [[ -s $TMP/cint.log ]] && break; sleep 0.1; done
+  _pg=$(ps -o pgid= -p "$_pid" | tr -d ' ')
+  kill -INT -- "-$_pg"
+  sleep 2
+  _left=$(pgrep -g "$_pg" | wc -l)
+  if kill -0 "$_pid" 2>/dev/null; then _rc=running; else wait "$_pid"; _rc=$?; fi
+  _starts=$(wc -l <"$TMP/cint.log")
+  if [[ $_left == 0 && $_rc == 130 && ! -s $TMP/cint.out && $_starts == 1 ]]; then
+    pass=$((pass+1)); printf '  ok   %s\n' 'Ctrl-C on the source view stops duckdb, exits 130'
+  else fail=$((fail+1))
+    printf '  FAIL %s (left=%s rc=%s stdout=%s starts=%s)\n' 'Ctrl-C on the source view stops duckdb, exits 130' \
+      "$_left" "$_rc" "$(wc -c <"$TMP/cint.out")" "$_starts"
+  fi
+  kill -KILL -- "-$_pg" 2>/dev/null; wait "$_pid" 2>/dev/null
 else
+  skipping 'Ctrl-C on the source view stops duckdb, exits 130' 'no style source'
   for _f in src.py src.rs src_script; do skipping "source view of $_f: every byte, with headings" 'no style source'; done
   skipping 'source view keeps file line numbers for -n' 'no style source'
   skipping 'source view prints the definition heading'  'no style source'

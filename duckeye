@@ -706,7 +706,7 @@ sd_before_source() {
   local f v n=0
   for f in "$HOME"/.duckdb/extensions/*/*/sitting_duck.duckdb_extension; do
     [[ -f $f ]] || continue
-    v=$(tail -c 512 "$f" | head -c 160 | tail -c 32 | tr -d '\0')
+    v=$(tail -c 512 "$f" 2>/dev/null | head -c 160 | tail -c 32 | tr -d '\0')
     [[ $v =~ ^v(0|1)\.([0-9]+)\. ]] || return 1
     (( BASH_REMATCH[1] == 0 || 10#${BASH_REMATCH[2]} < 20 )) || return 1
     n=$((n+1))

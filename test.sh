@@ -1648,9 +1648,12 @@ if (( _rc != 0 )); then pass=$((pass+1)); printf '  ok   %s\n' '-f ast:nosuchlan
 else fail=$((fail+1)); printf '  FAIL %s (rc 0)\n' '-f ast:nosuchlang exits non-zero'; fi
 # Both builds: Ctrl-C during the first run stops duckeye. duckdb exits 1, with no
 # message, on SIGINT (measured), so the stand-in below does the same; it blocks the
-# first run until the SIGINT comes, then exits 1. No rerun, a non-zero exit, no output.
+# first run until the SIGINT comes, then exits 1 (3 if none comes in 20 s). It is
+# Python because a job started with & here begins with SIGINT ignored, and sh cannot
+# trap a signal ignored on entry; duckdb, like Python, sets its own handler.
+# No rerun, a non-zero exit, no output.
 mkdir -p "$TMP/srcint"
-printf '#!/bin/sh\necho x >>"$SRCCNT_LOG"\nif [ ! -e "$SRCINT_READY" ]; then\n  trap "exit 1" INT\n  : >"$SRCINT_READY"\n  while :; do sleep 0.05; done\nfi\nexec "$SRCCNT_REAL" "$@"\n' >"$TMP/srcint/duckdb"
+printf '#!/bin/sh\necho x >>"$SRCCNT_LOG"\nif [ ! -e "$SRCINT_READY" ]; then\n  exec python3 -c "import signal,sys,time; signal.signal(signal.SIGINT, lambda *a: sys.exit(1)); open(sys.argv[1], \\"w\\").close(); time.sleep(20); sys.exit(3)" "$SRCINT_READY"\nfi\nexec "$SRCCNT_REAL" "$@"\n' >"$TMP/srcint/duckdb"
 chmod +x "$TMP/srcint/duckdb"
 : >"$TMP/srccnt.log"; rm -f "$TMP/srcint.ready"
 env PATH="$TMP/srcint:$PATH" SRCCNT_REAL="$(command -v duckdb)" SRCCNT_LOG="$TMP/srccnt.log" \

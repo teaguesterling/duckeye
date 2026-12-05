@@ -1562,6 +1562,51 @@ cause=unattributed
 dies_with '-n on definitions refuses until sitting_duck' 'line numbers' \
     $DUCKEYE -n -Q '.func#cancel' -t text "$TMP/test_code.py"
 fi
+# A whole code file is viewed through sitting_duck's ast_to_blocks style 'source' (v1.20.0):
+# every byte of the file, cut into whole-line code blocks, with a heading for each
+# definition. Before v1.20.0 that style is an error, and duckeye falls back to today's
+# one code block. PROBED, as duckeye probes it: the feature, not the version string (a
+# local build reports its commit, not v1.20.0).
+printf 'x = 1\n' > "$TMP/src_probe.py"
+sd_source=
+duckdb -c "LOAD sitting_duck; SELECT count(*) FROM ast_to_blocks_list('$TMP/src_probe.py', style := 'source');" \
+  >/dev/null 2>&1 && sd_source=1
+printf 'note: sitting_duck style source %s\n' "${sd_source:+available}${sd_source:-unavailable (source tests skip)}"
+# srctrip FILE -> "bytes=<same|DIFF> headings=<yes|no>" for `duckeye -t blocks FILE`: the code
+# blocks joined in order against the file's bytes, and whether any heading block is there.
+srctrip() {
+  local j=$TMP/.srctrip.json
+  $DUCKEYE -t blocks "$1" >"$j" || return
+  duckdb -noheader -list -c "
+    WITH a AS (SELECT content::JSON AS j FROM read_text('$j')),
+    b AS (SELECT i, a.j->(i::INTEGER) AS x FROM a, range(json_array_length(a.j)::BIGINT) t(i))
+    SELECT printf('bytes=%s headings=%s',
+      CASE WHEN coalesce(string_agg(x->>'content', '' ORDER BY i) FILTER (WHERE x->>'element_type' = 'code'), '')
+              = (SELECT content FROM read_text('$1')) THEN 'same' ELSE 'DIFF' END,
+      CASE WHEN count(*) FILTER (WHERE x->>'element_type' = 'heading') > 0 THEN 'yes' ELSE 'no' END) FROM b"
+}
+printf '#!/usr/bin/env python3\nimport os\n\n# helper\ndef f(x):\n    return x\n\nclass C:\n    def m(self):\n        pass\n\nprint(f(1))\n' > "$TMP/src.py"
+printf '// lib\nuse std::fmt;\n\nstruct P { x: i32 }\n\nfn main() {\n    println!("{}", 1);\n}\n' > "$TMP/src.rs"
+printf '#!/bin/sh\n# say hi\ngreet() {\n  echo hi\n}\ngreet\n' > "$TMP/src_script"
+: > "$TMP/src_empty.py"
+if [[ -n $sd_source ]]; then
+  for _f in src.py src.rs src_script; do
+    has "source view of $_f: every byte, with headings" 'bytes=same headings=yes' srctrip "$TMP/$_f"
+  done
+  has 'source view keeps file line numbers for -n' $'     5\tdef f(x):' $DUCKEYE -n -t text "$TMP/src.py"
+  has 'source view prints the definition heading'  'f(x)' $DUCKEYE -t md "$TMP/src.py"
+  has '-T on code stays the outline'               'm(self)' $DUCKEYE -T "$TMP/src.py"
+else
+  for _f in src.py src.rs src_script; do skipping "source view of $_f: every byte, with headings" 'no style source'; done
+  skipping 'source view keeps file line numbers for -n' 'no style source'
+  skipping 'source view prints the definition heading'  'no style source'
+  skipping '-T on code stays the outline'               'no style source'
+  # The fallback: today's single code block, every byte, and no style error leaks out.
+  has     'no style source: the view falls back, every byte' 'bytes=same' srctrip "$TMP/src.py"
+  ok      'no style source: the text view exits 0' $DUCKEYE -t text "$TMP/src.py"
+fi
+# Both builds: an empty code file renders with no error, as at 958cc410.
+has 'empty code file renders with no error' 'bytes=same headings=no' srctrip "$TMP/src_empty.py"
 # -n USED to be the row limit. Reading `-n 5` as "number lines, file 5" would fail far
 # from the cause, so a bare number after -n refuses and names the new flag.
 dies_with 'old -n N names -l'  'use -l' $DUCKEYE -r -n 2 "$TMP/test_code.py"

@@ -3293,10 +3293,13 @@ elif [[ -n $src_doc && $sql == *"$src_doc"* ]]; then
 elif [[ $out_fmt == unparse ]]; then
   # One line, never DuckDB's own error. Only a failed run pays for the probes: is
   # ast_unparse_from there at all, and which language did the input parse as?
-  if "${duck[@]}" >"$out" 2>"$tmp/unparse.err"; then
-    cat "$tmp/unparse.err" >&2
+  # Its stdout and stderr are held in variables (cap), not files.
+  cap "${duck[@]}"
+  if (( cap_rc == 0 )); then
+    out=$cap_out
+    printf %s "$cap_err" >&2
   else
-    grep -q 'duckeye: unknown unparse preset' "$tmp/unparse.err" &&
+    [[ $cap_err == *'duckeye: unknown unparse preset'* ]] &&
       die "-t unparse: sitting_duck has no preset '$unparse_preset' (black, pep8, gofmt, prettier, rustfmt, llvm, google, tabs, 2spaces, 4spaces)" 64
     has_unparse=$(duckdb -list -noheader -s "$load" -s "SELECT count(*) FROM duckdb_functions()
       WHERE function_name = 'ast_unparse_from';" 2>/dev/null) || has_unparse=

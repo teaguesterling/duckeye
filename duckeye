@@ -280,7 +280,7 @@ EOF
 #   duck_blocks_render_ansi and duck_blocks_to_text print content alone, so the terminal
 #   showed "cannot find value `x`" with no severity, no place, no code, and turns with no
 #   speaker. duckeye_family_marks(blocks) writes them into the text a renderer prints:
-#     a block with severity   "error[E0425] src/main.rs:3: <message>"
+#     (a log event's facts: group "log" writes them as text, so no mark is needed)
 #     a turn with an actor    a "[user]" / "[agent · thinking]" paragraph before it
 #     a tool call's heading   "tool: Bash · ls"
 #   -t md, -t html and -t blocks do NOT get it: they are formats, and html already keeps
@@ -296,12 +296,6 @@ CREATE OR REPLACE MACRO duckeye_family_marks(blocks) AS
                list_transform(blocks, lambda fb: fb.attributes['role'])[1:-2])),
     lambda fp:
       CASE
-        WHEN fp[1].kind = 'block' AND fp[1].attributes['severity'] IS NOT NULL THEN
-          [struct_update(fp[1], content := fp[1].attributes['severity']
-             || coalesce('[' || fp[1].attributes['error_code'] || ']', '')
-             || coalesce(' ' || fp[1].attributes['ref_file']
-                         || coalesce(':' || fp[1].attributes['ref_line'], ''), '')
-             || ': ' || coalesce(fp[1].content, ''))]
         WHEN fp[1].kind = 'block' AND fp[1].element_type = 'heading'
              AND fp[2] IN ('tool_call', 'tool_result_late') THEN
           [struct_update(fp[1], content := 'tool: ' || fp[1].content)]
@@ -312,6 +306,65 @@ CREATE OR REPLACE MACRO duckeye_family_marks(blocks) AS
                         || coalesce(' · ' || fp[1].attributes['role'], '') || ']',
              attributes := map_from_entries([('derived', 'true')])), fp[1]]
         ELSE [fp[1]] END));
+EOF
+
+# Group "log": needs duck_hunt. -f log[:X] in document mode (decision b5194cf9: a
+#   duckeye stopgap until duck_hunt ships read_duck_hunt_blocks). Teague 2026-12-05,
+#   record 22a8cca3: panduck's blocks kept the message and put the facts in attributes,
+#   which -t md drops. Here the facts are TEXT, so every writer and -s keep them:
+#     # <tool_name>                      one per tool, in first-seen order
+#     events with no ref_file            fact line (+ code block), under the tool
+#     ## <ref_file>                      one per file, in first-seen order
+#       **sev** `file:line:col` code `test` — message
+#       ```text log_content ```          only when it says more than the message
+#   Attributes keep the facts for html and -t blocks. Not carried: event_id (order),
+#   structured_data, fingerprint, similarity_score, pattern_id, event_type.
+#   group/scope/unit are attributes of the event, not headings (record 22a8cca3).
+IFS= read -r -d '' DUCKEYE_SQL_LOG <<'EOF' || :
+CREATE OR REPLACE MACRO duckeye_log_blocks(src, fmt) AS TABLE
+WITH ev AS (
+  SELECT *, coalesce(nullif(tool_name, ''), 'log') AS t_, nullif(ref_file, '') AS f_
+  FROM read_duck_hunt_log(src, fmt)),
+k AS (
+  SELECT *, min(event_id) OVER (PARTITION BY t_) AS t_first,
+         CASE WHEN f_ IS NULL THEN 0 ELSE min(event_id) OVER (PARTITION BY t_, f_) END AS f_first
+  FROM ev),
+fact AS (
+  SELECT *, '**' || coalesce(nullif(severity, ''), 'info') || '**'
+    || coalesce(' `' || f_ || coalesce(':' || ref_line, '') || coalesce(':' || ref_column, '') || '`', '')
+    || coalesce(' ' || nullif(error_code, ''), '')
+    || coalesce(' `' || nullif(test_name, '') || '`', '')
+    || ' — ' || coalesce(nullif(message, ''), log_content, '') AS fl
+  FROM k),
+b AS (
+  SELECT t_first, -1 AS f_first, 0 AS e, 0 AS part, 'heading' AS element_type, 1 AS level, t_ AS content,
+         MAP {'heading_level': '1', 'tool_name': t_} AS attributes
+  FROM fact GROUP BY t_first, t_
+  UNION ALL
+  SELECT t_first, f_first, 0, 0, 'heading', 2, f_, MAP {'heading_level': '2', 'ref_file': f_}
+  FROM fact WHERE f_ IS NOT NULL GROUP BY t_first, f_first, f_
+  UNION ALL
+  SELECT t_first, f_first, event_id, 1, 'paragraph', 1, fl,
+    map_from_entries(list_filter([
+      {'key': 'severity', 'value': severity}, {'key': 'status', 'value': status}, {'key': 'ref_file', 'value': f_}, {'key': 'ref_line', 'value': ref_line::VARCHAR},
+      {'key': 'ref_column', 'value': ref_column::VARCHAR}, {'key': 'error_code', 'value': error_code}, {'key': 'test_name', 'value': test_name},
+      {'key': 'function_name', 'value': function_name}, {'key': 'category', 'value': category}, {'key': 'suggestion', 'value': suggestion},
+      {'key': 'log_line_start', 'value': log_line_start::VARCHAR}, {'key': 'log_line_end', 'value': log_line_end::VARCHAR},
+      {'key': 'execution_time', 'value': CASE WHEN execution_time > 0 THEN execution_time::VARCHAR END},
+      {'key': 'scope', 'value': scope}, {'key': 'group', 'value': "group"}, {'key': 'unit', 'value': unit},
+      {'key': 'principal', 'value': principal}, {'key': 'origin', 'value': origin}, {'key': 'target', 'value': target}, {'key': 'actor_type', 'value': actor_type},
+      {'key': 'started_at', 'value': started_at}, {'key': 'external_id', 'value': external_id}],
+      lambda kv: kv.value IS NOT NULL AND kv.value <> ''))
+  FROM fact
+  UNION ALL
+  SELECT t_first, f_first, event_id, 2, 'code', 1, log_content,
+    MAP {'language': 'text', 'log_line_start': log_line_start::VARCHAR,
+         'log_line_end': log_line_end::VARCHAR}
+  FROM fact
+  WHERE coalesce(trim(log_content), '') <> '' AND trim(log_content) <> trim(coalesce(message, '')))
+SELECT 'block' AS kind, element_type, content, level, 'text' AS encoding, attributes,
+       (row_number() OVER (ORDER BY t_first, f_first, e, part) - 1)::INTEGER AS element_order
+FROM b ORDER BY t_first, f_first, e, part;
 EOF
 
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
@@ -330,7 +383,8 @@ emit_sql() {
   printf -- '-- group: blocks\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_BLOCKS"
   printf -- '-- group: toc\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_TOC"
   printf -- '-- group: notes\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_NOTES"
-  printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_FAMILY"
+  printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_FAMILY"
+  printf -- '-- group: log\n-- needs: duck_hunt\n%s' "$DUCKEYE_SQL_LOG"
 }
 
 usage() {
@@ -406,7 +460,7 @@ Options:
                          one table block's content JSON {"headers": [...], "rows": [...]}
                          FAMILY:SUB names a reader family (only the family is lower-cased):
                            ast:LANG         code via sitting_duck in LANG   -f ast:py script
-                           log[:FORMAT]     a log via duck_hunt (panduck)   -f log:pytest_text ci.log
+                           log[:FORMAT]     a log via duck_hunt            -f log:pytest_text ci.log
                            transcript[:RT]  a session via quackie_stack     -f transcript:claude-code s.jsonl
                            doc:FMT          FMT's document reader           -f doc:html page.txt
                            data:FMT         FMT's data reader; implies -d   -f data:json events.json
@@ -1497,7 +1551,7 @@ fi
 # duckeye calls each extension). duckeye calls quackie_stack's read_session itself, after
 # loading markdown and duck_block_utils, which read_session's turns need: through panduck
 # with only panduck loaded, every transcript read was a Catalog Error (exit 1, measured at
-# 8bd4bf4 on panduck 0b76514). log stays on panduck's route for now; it moves next.
+# 8bd4bf4 on panduck 0b76514). log left panduck's route the same way (record 22a8cca3).
 # quackie_stack is not on the community repository, so the refusal says so.
 fam_runtime=
 if [[ $fam_fmt == transcript* ]]; then
@@ -1505,22 +1559,12 @@ if [[ $fam_fmt == transcript* ]]; then
   duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql quackie_stack)" >/dev/null 2>&1 ||
     die "-f $fam_fmt needs quackie_stack, which is not installed (the community repository does not serve it): build it from teaguesterling/duckdb_quackie_stack and INSTALL it from the file" 2
 elif [[ -n $fam_fmt ]]; then
-  fam_rc=0
-  fam_out=$(duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql panduck)
-    SELECT count(*) FROM duckdb_functions() WHERE function_name = 'panduck_reader_families';
-    SELECT count(*) FROM doc_tables('$(q "$f")', format := '$(q "$fam_fmt")');" 2>"$tmp/family.err") || fam_rc=$?
-  IFS= read -r fam_has <<<"$fam_out"
-  [[ $fam_has == 0 ]] &&
-    die "-f $fam_fmt needs a panduck with format families (panduck_reader_families); run \`duckeye --update\`" 2
-  if (( fam_rc != 0 )); then
-    # No panduck installed at all: DuckDB's LOAD says 'Extension ".../panduck.duckdb_extension"
-    # not found' (#61 F1, measured). The same missing piece as an old panduck, so exit 2.
-    grep -q 'panduck\.duckdb_extension" not found' "$tmp/family.err" &&
-      die "-f $fam_fmt needs panduck, which is not installed; run \`duckeye --update\`" 2
-    fam_err=$(grep -m1 -o 'panduck: .*' "$tmp/family.err")
-    [[ $fam_err == *' needs '*': INSTALL '* ]] && die "${fam_err%\"*}" 2
-    die "${fam_err:-$(cat "$tmp/family.err")}" 1
-  fi
+  # log: duckeye calls duck_hunt's read_duck_hunt_log itself (decision b5194cf9), so the
+  # one missing piece is duck_hunt. DuckDB's own LOAD error is exit 1 and names a path
+  # (#61 F1); this is exit 2 and names the fix. duck_hunt is on the community repository.
+  fam_log=${fam_fmt#log}; fam_log=${fam_log#:}; fam_log=${fam_log:-auto}
+  duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt)" >/dev/null 2>&1 ||
+    die "-f $fam_fmt needs duck_hunt, which is not installed; run \`duckeye --update\`" 2
 fi
 
 f_no_ref="${f%@*}"
@@ -2111,7 +2155,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
                        exts="sitting_duck" ;;
     # The family's event table, all of its columns: logs are tabular already, and -w
     # filters them (design decision 9).
-    log)               from="doc_table('$src', 1, format := '$(q "$fam_fmt")')"; exts="panduck" ;;
+    log)               from="read_duck_hunt_log('$src', '$(q "$fam_log")')"; exts="duck_hunt" ;;
     # quackie_stack's own rows, called directly (decision b5194cf9; see the probe).
     transcript)        from="read_session('$src', runtime := '$(q "$fam_runtime")', filename := false)"
                        exts="markdown duck_block_utils quackie_stack" ;;
@@ -2813,8 +2857,8 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
       doc="SELECT flatten(list(blocks)) AS blocks FROM ast_to_blocks_list('$src'${ast_lang:+, language := '$(q "$ast_lang")'})"
     fi ;;
   .family)
-    # log: panduck reads the family (doc_reader format := 'log:X') and reaches duck_hunt
-    # itself; the probe above refused a panduck without family rows. transcript: duckeye
+    # log: duckeye's duckeye_log_blocks over read_duck_hunt_log (group "log"); the probe
+    # above refused a machine without duck_hunt. transcript: duckeye
     # calls quackie_stack's read_session (see the probe). Each LOAD is its own statement,
     # before the SELECT, so read_session and the markdown parser it calls are bound.
     # read_session returns its rows in no fixed order (3 transcript cases failed on
@@ -2826,8 +2870,9 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
         FROM read_session('$src', runtime := '$(q "$fam_runtime")', filename := false)"
       fam_order=' ORDER BY b.element_order'
     else
-      exts="panduck"
-      fam_rows="SELECT * FROM doc_reader('$src', format := '$(q "$fam_fmt")')"
+      exts="duck_hunt"
+      premacro+=$DUCKEYE_SQL_LOG
+      fam_rows="SELECT * FROM duckeye_log_blocks('$src', '$(q "$fam_log")')"
     fi
     doc="SELECT list(b$fam_order) AS blocks FROM ($fam_rows) b"
     # The renderers print content only; the facts go into it (group "family").

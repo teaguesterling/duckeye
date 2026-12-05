@@ -3380,6 +3380,46 @@ families    exits_with 'transcript without quackie_stack gives panduck'"'"'s lin
   'needs quackie_stack: INSTALL quackie_stack FROM community; LOAD quackie_stack' \
   $DUCKEYE -f transcript:claude-code "$TMP/session.jsonl"
 
+echo '-t unparse (sitting_duck ast_unparse_from)'
+# -t unparse prints a code file rebuilt from its syntax tree by sitting_duck, with the
+# language's default preset. It is for code a person cannot read as written: minified, or
+# formatted badly. The output is NOT the file's bytes, so these tests assert structure (the
+# indent step, spaces around operators), never a snapshot of sitting_duck's formatter.
+# PROBED, as duckeye probes it: the function, not the version string.
+printf 'def f(a,b):\n  if a:\n    return a+b\n  return [1,2,3]\nz=3\n' > "$TMP/min.py"
+printf 'package main\nfunc add(a int,b int) int {return a+b}\n' > "$TMP/min.go"
+printf 'SELECT 1;\n' > "$TMP/q.sql"
+if [[ " $unavailable " == *" sitting_duck "* ]] ||
+   ! duckdb -c "LOAD sitting_duck; SELECT source FROM ast_unparse_code('x=1', 'python');" >/dev/null 2>&1; then
+  for _n in 'unparse: python' 'unparse: go' 'unparse: -Q' 'unparse: stdin' 'unparse: duckdb'; do
+    skipping "$_n" "sitting_duck has no ast_unparse_from (needs v1.15 or later)"
+  done
+else
+  has 'unparse: python spaces an operator'           'return a + b'    $DUCKEYE -t unparse "$TMP/min.py"
+  has 'unparse: python indents 4 spaces per level'   $'\n        return a + b' $DUCKEYE -t unparse "$TMP/min.py"
+  no_leak 'unparse: python keeps no 2-space indent'  $'\n  if a:'      $DUCKEYE -t unparse "$TMP/min.py"
+  ok 'unparse: python output is plain code that parses' bash -c \
+    "$DUCKEYE -t unparse '$TMP/min.py' | python3 -c 'import ast,sys; ast.parse(sys.stdin.read())'"
+  has 'unparse: go spaces a parameter list'          'func add(a int, b int) int' $DUCKEYE -t unparse "$TMP/min.go"
+  has 'unparse: -Q prints the selected function'     'return a + b'    $DUCKEYE -t unparse -Q '.func' "$TMP/min.py"
+  no_leak 'unparse: -Q leaves out what it did not select' 'z' \
+      $DUCKEYE -t unparse -Q '.func' "$TMP/min.py"
+  has 'unparse: stdin with -f py'                    'return a + b' \
+      bash -c "$DUCKEYE -t unparse -f py < '$TMP/min.py'"
+  # sitting_duck#197: the duckdb language does not unparse. It gives no error, only a
+  # wrong text ("1 unknown_table_ref"), so duckeye has to refuse it by name.
+  exits_with 'unparse: duckdb language exits 2 naming it' 2 'duckdb' \
+      $DUCKEYE -t unparse -f ast:duckdb "$TMP/q.sql"
+  no_leak 'unparse: duckdb language prints no unparse junk' 'unknown_table_ref' \
+      bash -c "$DUCKEYE -t unparse -f ast:duckdb '$TMP/q.sql' 2>&1"
+fi
+# Usage errors need no sitting_duck: each is refused before any query runs.
+refuses64 'unparse: -S is refused'                   '-t unparse' $DUCKEYE -t unparse -S f "$TMP/min.py"
+refuses64 'unparse: -s is refused'                   '-t unparse' $DUCKEYE -t unparse -s add "$TMP/min.py"
+refuses64 'unparse: markdown is not code'            'code only'  $DUCKEYE -t unparse "$TMP/doc.md"
+refuses64 'unparse: -d is not code'                  'code only'  $DUCKEYE -t unparse -d "$TMP/min.py"
+refuses64 'unparse: a data file is not code'         'code only'  $DUCKEYE -t unparse "$TMP/cols.csv"
+
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then
   printf ', %d known-broken upstream' "$known"

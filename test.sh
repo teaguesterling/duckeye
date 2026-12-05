@@ -1571,7 +1571,7 @@ printf 'x = 1\n' > "$TMP/src_probe.py"
 sd_source=
 duckdb -c "LOAD sitting_duck; SELECT count(*) FROM ast_to_blocks_list('$TMP/src_probe.py', style := 'source');" \
   >/dev/null 2>&1 && sd_source=1
-printf 'note: sitting_duck style source %s\n' "${sd_source:+available}${sd_source:-unavailable (source tests skip)}"
+printf 'note: sitting_duck style source %s\n' "$([[ -n $sd_source ]] && echo available || echo 'unavailable (source tests skip)')"
 # srctrip FILE -> "bytes=<same|DIFF> headings=<yes|no>" for `duckeye -t blocks FILE`: the code
 # blocks joined in order against the file's bytes, and whether any heading block is there.
 srctrip() {
@@ -1594,7 +1594,7 @@ if [[ -n $sd_source ]]; then
     has "source view of $_f: every byte, with headings" 'bytes=same headings=yes' srctrip "$TMP/$_f"
   done
   has 'source view keeps file line numbers for -n' $'     5\tdef f(x):' $DUCKEYE -n -t text "$TMP/src.py"
-  has 'source view prints the definition heading'  'f(x)' $DUCKEYE -t md "$TMP/src.py"
+  has 'source view prints the definition heading'  $'\n# f(x)\n' $DUCKEYE -t md "$TMP/src.py"
   has '-T on code stays the outline'               'm(self)' $DUCKEYE -T "$TMP/src.py"
 else
   for _f in src.py src.rs src_script; do skipping "source view of $_f: every byte, with headings" 'no style source'; done

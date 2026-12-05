@@ -1565,8 +1565,9 @@ fi
 # A whole code file is viewed through sitting_duck's ast_to_blocks style 'source' (v1.20.0):
 # every byte of the file, cut into whole-line code blocks, with a heading for each
 # definition. Before v1.20.0 that style is an error, and duckeye falls back to today's
-# one code block. PROBED, as duckeye probes it: the feature, not the version string (a
-# local build reports its commit, not v1.20.0).
+# one code block. duckeye has no probe run: it reads the version in the extension
+# file's footer, and on a 'source' error reruns with today's view. The suite PROBES the
+# feature here, not the version string (a local build reports its commit, not v1.20.0).
 printf 'x = 1\n' > "$TMP/src_probe.py"
 sd_source=
 duckdb -c "LOAD sitting_duck; SELECT count(*) FROM ast_to_blocks_list('$TMP/src_probe.py', style := 'source');" \

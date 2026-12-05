@@ -695,6 +695,25 @@ lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 # SQL single-quoted literal: double the quotes.
 q() { printf '%s' "${1//\'/\'\'}"; }
 
+# True when every sitting_duck in duckdb's default extension folder reports a release
+# before v1.20.0, the first with ast_to_blocks style 'source'. The version comes from
+# the extension file's own metadata footer (512 bytes at its end; the fifth 32-byte
+# field is the extension version, measured on v1.19.0 and a v1.20.0 build), so no
+# duckdb process is started. A local build reports a commit, not a version, and an
+# install outside the default folder is not found: both read as "may have 'source'",
+# and the view tries it, as before.
+sd_before_source() {
+  local f v n=0
+  for f in "$HOME"/.duckdb/extensions/*/*/sitting_duck.duckdb_extension; do
+    [[ -f $f ]] || continue
+    v=$(tail -c 512 "$f" | head -c 160 | tail -c 32 | tr -d '\0')
+    [[ $v =~ ^v(0|1)\.([0-9]+)\. ]] || return 1
+    (( BASH_REMATCH[1] == 0 || 10#${BASH_REMATCH[2]} < 20 )) || return 1
+    n=$((n+1))
+  done
+  (( n > 0 ))
+}
+
 # Aliases: dep auto-pages on tty; der defaults to raw data mode
 #
 # ${0##*/} rather than $(basename "$0"): identical for a path with or without slashes, but
@@ -1553,7 +1572,7 @@ pat="duckeye_like('$(q "$arg")')"
 # functions take the pattern RAW. Translating first would make `Al*a` the literal
 # `Al%a`. $pat stays for zim_suggest and zim_search, which still match in SQL.
 pat_raw="'$(q "$arg")'"
-exts= doc= zim_open= premacro= data_pre= whole_doc= src_doc= src_doc_base=
+exts= doc= zim_open= premacro= data_pre= whole_doc= src_doc= src_doc_base= src_ast_pre=
 [[ $mode == section || $mode == search ]] && premacro=$DUCKEYE_SQL_PURE
 [[ $mode == toc ]] && premacro=$DUCKEYE_SQL_TOC
 # -n numbers source lines in a rendered view. A data mode prints rows, and -T prints
@@ -2723,8 +2742,9 @@ CREATE OR REPLACE TEMP TABLE __sel AS
                           AND p.node_id < s.node_id AND s.node_id <= p.node_id + p.descendant_count))
 END AS blocks"
     elif [[ $mode == full ]]; then
-      premacro+="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src'$ast_lang_arg, peek := 'full');
+      src_ast_pre="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src'$ast_lang_arg, peek := 'full');
 CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
+      premacro+=$src_ast_pre
       # One file: its source. A glob: each file's source under a heading naming it.
       doc="SELECT flatten(list(CASE WHEN n > 1 THEN list_concat([duck_block_heading(file_path, 1)], duckeye_code_at(language, peek, start_line))
                               ELSE duckeye_code_at(language, peek, start_line) END ORDER BY file_path)) AS blocks
@@ -2732,20 +2752,20 @@ FROM (SELECT *, count(*) OVER () AS n FROM __ast WHERE depth = 0)"
       # One file, when sitting_duck has style 'source' (v1.20.0): the same bytes, cut into
       # whole-line code blocks with a heading for each definition, so the reader can
       # navigate the file. Each block carries start_line, so -n still numbers file lines.
-      # An empty file gives no blocks; coalesce keeps today's one empty block for it.
-      # A glob keeps one block per file.
+      # 'source' parses the file itself, so that run leaves out the __ast table above
+      # (src_ast_pre; see the run below): one parse, not two. An empty file gives no
+      # blocks, so it keeps today's view (the -s test), and a glob keeps one block per file.
       #
       # SQL cannot catch a 'source' error, and there are two: before v1.20.0 the style
       # is unknown, and 'source' re-reads the file and FAILS on bytes DuckDB does not
       # decode ("Failure in decode", measured), where today's view prints them as '?'.
-      # So the run tries 'source', and only if it fails, runs once more with today's
-      # view (src_doc_base; see the run below). No probe process: a v1.20.0 view is one
-      # duckdb run, as before. Before v1.20.0 it is a failed run plus the rerun.
-      if [[ $src != *[*?]* ]]; then
+      # So the run tries 'source', and only if it fails with one of those two errors,
+      # runs once more with today's view (src_doc_base). No probe process: a v1.20.0
+      # view is one duckdb run, as before. A sitting_duck that reports a release before
+      # v1.20.0 (sd_before_source) is not asked, so that view is one run too.
+      if [[ $src != *[*?]* && -s $src ]] && ! sd_before_source; then
         src_doc_base=$doc
-        doc="SELECT coalesce(
-  (SELECT blocks FROM ast_to_blocks_list('$src'${ast_lang:+, language := '$(q "$ast_lang")'}, style := 'source', include_metadata := false)),
-  (SELECT duckeye_code_at(language, peek, start_line) FROM __ast WHERE depth = 0)) AS blocks"
+        doc="SELECT blocks FROM ast_to_blocks_list('$src'${ast_lang:+, language := '$(q "$ast_lang")'}, style := 'source', include_metadata := false)"
         src_doc=$doc
       fi
     else
@@ -3148,12 +3168,24 @@ SQL
     fi
   fi
 elif [[ -n $src_doc && $sql == *"$src_doc"* ]]; then
-  # A whole code file tries style 'source' (see where src_doc is set). If that run
-  # fails, its error is held back and the same query runs once more with today's view
-  # in its place. If the rerun fails too, its error is what the user sees, as before.
+  # A whole code file tries style 'source' (see where src_doc is set), without the
+  # __ast table: 'source' parses the file itself. If that run fails with one of the
+  # two 'source' errors, the error is held back and the same query runs once more
+  # with today's view and its __ast table. Any other failure (a bad -f ast:LANG,
+  # Ctrl-C: duckdb then exits 1 with no message) ends duckeye with that run's
+  # message and exit code, as before: no rerun.
+  src_pre=${premacro/"$src_ast_pre"/}
+  duck=(duckdb $(duckdb_color_mode) -list -noheader -s "$load")
+  [[ -n $src_pre ]] && duck+=(-s "$src_pre")
+  duck+=(-s "$sql")
   if "${duck[@]}" >"$out" 2>"$tmp/source.err"; then
     cat "$tmp/source.err" >&2
   else
+    src_rc=$?
+    if ! grep -qE "unknown style 'source'|Failure in decode" "$tmp/source.err"; then
+      cat "$tmp/source.err" >&2
+      exit $src_rc
+    fi
     duck=(duckdb $(duckdb_color_mode) -list -noheader -s "$load")
     [[ -n $premacro ]] && duck+=(-s "$premacro")
     duck+=(-s "${sql//"$src_doc"/"$src_doc_base"}")

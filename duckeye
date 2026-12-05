@@ -713,6 +713,9 @@ cap() {
   { IFS= read -rd '' cap_err; IFS= read -rd '' cap_rc; cap_out=$(cat; printf .); cap_out=${cap_out%.}; } < <(
     { _o=$("$@"; _r=$?; printf .; exit $_r); _r=$?; printf '\0%s\0%s' "$_r" "${_o%.}"; } 2>&1)
   trap - INT TERM
+  # A NUL in the child's stderr shifts the fields, so the status read is not a number.
+  # (( )) would read that as 0, success: it is a failure (EX_SOFTWARE) instead.
+  [[ $cap_rc =~ ^[0-9]+$ ]] || cap_rc=70
 }
 
 # cap_stop: TERM every process this shell started (duckdb, the subshells), KILL any

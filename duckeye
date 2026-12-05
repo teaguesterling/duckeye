@@ -2798,6 +2798,10 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
     # reaches duck_hunt or quackie_stack itself. The probe above already refused a
     # panduck without family rows and a missing extension.
     exts="panduck"
+    # A transcript's turns are markdown, which panduck parses through the MARKDOWN
+    # extension (parse_markdown_to_duck_blocks). Autoload is off, so without this every
+    # transcript read was exit 1, a Catalog Error (measured at 8bd4bf4 on panduck 0b76514).
+    [[ $fam_fmt == transcript* ]] && exts+=" markdown"
     doc="SELECT list(b) AS blocks FROM doc_reader('$src', format := '$(q "$fam_fmt")') b"
     # The renderers print content only; the facts go into it (group "family").
     if [[ $out_fmt == ansi || $out_fmt == text ]]; then

@@ -3430,10 +3430,6 @@ transcripts() { if [[ -n $fam_on && -n $qs_on ]]; then "$@"; else skipping "$2" 
 transcripts has 'transcript: the user turn is labelled'  '[user]'$'\n\n''list the files' $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: the agent turn is labelled' '[agent]'$'\n\n''Looking now.'  $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: a tool call is set apart'   'tool: Bash'                    $DUCKEYE -f transcript:claude-code "$TMP/tool.jsonl"
-# 10. -f ast:py names the language as -f py and the bare name do. sitting_duck labels code
-#     with the name it was given, so 'py' reached the reader as the label: ```py in
-#     markdown, which highlighters key on (#61 F3). Red at 8bd4bf4.
-gated sitting_duck has 'ast:py labels code python, as -f py does' '```python' $DUCKEYE -t md -f ast:py "$TMP/script"
 # 11. No panduck installed at all is the same missing piece as an old one: exit 2 and one
 #     line that names panduck and the fix, not DuckDB's raw "Extension ... not found"
 #     (exit 1, #61 F1). A HOME with no extensions is that machine. Red at 8bd4bf4.

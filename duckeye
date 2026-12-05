@@ -275,6 +275,45 @@ CREATE OR REPLACE MACRO duckeye_drop_note_bodies(blocks) AS (
                                     lambda b: b.attributes['id']) AS ids)));
 EOF
 
+# Group "family": DuckDB core only. -f log and -f transcript, the renderers only.
+#   panduck puts a log event's facts and a transcript turn's speaker in ATTRIBUTES, and
+#   duck_blocks_render_ansi and duck_blocks_to_text print content alone, so the terminal
+#   showed "cannot find value `x`" with no severity, no place, no code, and turns with no
+#   speaker. duckeye_family_marks(blocks) writes them into the text a renderer prints:
+#     a block with severity   "error[E0425] src/main.rs:3: <message>"
+#     a turn with an actor    a "[user]" / "[agent · thinking]" paragraph before it
+#     a tool call's heading   "tool: Bash · ls"
+#   -t md, -t html and -t blocks do NOT get it: they are formats, and html already keeps
+#   the facts as attributes. The right home is the renderers (duck_block_utils); this
+#   group goes when render_ansi and to_text print them. The previous block's role comes
+#   from a zipped list, not blocks[i - 1]: a lambda that names `blocks` copies it per call.
+#   Lambda names fb/fp: a caller's FROM alias is often b, and DuckDB binds a macro's
+#   lambda b.attributes to that column (measured: a GROUP BY Binder Error).
+IFS= read -r -d '' DUCKEYE_SQL_FAMILY <<'EOF' || :
+CREATE OR REPLACE MACRO duckeye_family_marks(blocks) AS
+  flatten(list_transform(
+    list_zip(blocks, list_prepend(NULL::VARCHAR,
+               list_transform(blocks, lambda fb: fb.attributes['role'])[1:-2])),
+    lambda fp:
+      CASE
+        WHEN fp[1].kind = 'block' AND fp[1].attributes['severity'] IS NOT NULL THEN
+          [struct_update(fp[1], content := fp[1].attributes['severity']
+             || coalesce('[' || fp[1].attributes['error_code'] || ']', '')
+             || coalesce(' ' || fp[1].attributes['ref_file']
+                         || coalesce(':' || fp[1].attributes['ref_line'], ''), '')
+             || ': ' || coalesce(fp[1].content, ''))]
+        WHEN fp[1].kind = 'block' AND fp[1].element_type = 'heading'
+             AND fp[2] IN ('tool_call', 'tool_result_late') THEN
+          [struct_update(fp[1], content := 'tool: ' || fp[1].content)]
+        WHEN fp[1].kind = 'block' AND fp[1].attributes['actor'] IS NOT NULL
+             AND fp[1].element_type NOT IN ('code', 'section') THEN
+          [struct_update(fp[1], element_type := 'paragraph',
+             content := '[' || fp[1].attributes['actor']
+                        || coalesce(' · ' || fp[1].attributes['role'], '') || ']',
+             attributes := map_from_entries([('derived', 'true')])), fp[1]]
+        ELSE [fp[1]] END));
+EOF
+
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
 # planned duckdb-wasm app) ships THIS text rather than a copy of it. Each group says what
 # it needs, because DuckDB binds a macro when it is created: a host loads those extensions
@@ -290,7 +329,8 @@ emit_sql() {
   printf -- '-- group: pure\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_PURE"
   printf -- '-- group: blocks\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_BLOCKS"
   printf -- '-- group: toc\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_TOC"
-  printf -- '-- group: notes\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_NOTES"
+  printf -- '-- group: notes\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_NOTES"
+  printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_FAMILY"
 }
 
 usage() {
@@ -2758,7 +2798,12 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
     # reaches duck_hunt or quackie_stack itself. The probe above already refused a
     # panduck without family rows and a missing extension.
     exts="panduck"
-    doc="SELECT list(b) AS blocks FROM doc_reader('$src', format := '$(q "$fam_fmt")') b" ;;
+    doc="SELECT list(b) AS blocks FROM doc_reader('$src', format := '$(q "$fam_fmt")') b"
+    # The renderers print content only; the facts go into it (group "family").
+    if [[ $out_fmt == ansi || $out_fmt == text ]]; then
+      premacro+=$DUCKEYE_SQL_FAMILY
+      doc="SELECT duckeye_family_marks(list(b)) AS blocks FROM doc_reader('$src', format := '$(q "$fam_fmt")') b"
+    fi ;;
   *.docx|*.odt|*.epub|*.org|*.tex|*.rtf|*.textile|*.mediawiki|*.ipynb)
     # panduck reads these natively: no pandoc(1) process, no AST round-trip through
     # a pipe, and no dependency on duck_block_utils' deprecated pandoc_ast_to_blocks.

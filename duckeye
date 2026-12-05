@@ -1540,6 +1540,9 @@ fi
 # Data files default to raw table mode
 if [[ $mode == full && -z $data_ast ]] && is_data_file; then
   mode=raw
+  # The -t check above ran before a data file turned into data mode.
+  [[ $out_fmt == unparse ]] &&
+    die "-t unparse is for source code only; it does not apply to data (-d, -z, -Z or a data file)" 64
 fi
 if [[ -n $sheet ]]; then
   [[ $mode == raw || $mode == summary || $mode == profile ]] &&

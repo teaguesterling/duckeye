@@ -1625,11 +1625,19 @@ fi
 # Some producers check the filename, not just the bytes — read_markdown_blocks and
 # sitting_duck reject anything without the expected extension. Rename spooled stdin
 # or create a temporary symlink so DuckDB's scanners accept the file.
+# Markdown needs no symlink: its text goes to parse_markdown_to_duck_blocks, which gives
+# the same blocks (md_reader below). The other formats keep the symlink: their readers
+# take a file name only (read_ast and ast_to_blocks_list for code, read_pdf, the pandoc
+# readers), and none takes a format argument (measured on sitting_duck 1.19.0 and
+# 4661c044f8, panduck 0.15.0).
+md_text=
 if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f != zim://* && ( -f $f || -n ${from_stdin:-} ) ]]; then
   base=$(basename "$f")
   if [[ $base != *.$norm ]]; then
     if [[ -n ${from_stdin:-} ]]; then
       mv "$f" "$f.$norm" && f=$f.$norm
+    elif [[ $norm == md ]]; then
+      md_text=1
     else
       target_path=$(realpath "$f" 2>/dev/null || readlink -f "$f" 2>/dev/null || echo "$PWD/$f")
       need_tmp
@@ -1640,6 +1648,10 @@ if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f 
 fi
 
 src=$(q "$f")
+# The markdown reader as a table: one duck_block per row, by name or (md_text) by text.
+md_reader="read_markdown_blocks('$src')"
+[[ -n $md_text ]] &&
+  md_reader="(SELECT unnest(parse_markdown_to_duck_blocks(content), max_depth := 2) FROM read_text('$src'))"
 # ast:X names sitting_duck's language; empty keeps sitting_duck's own detection.
 ast_lang_arg=; [[ -n $ast_lang ]] && ast_lang_arg=", '$(q "$ast_lang")'"
 # $pat is a SQL EXPRESSION, not a literal: the glob translation is duckeye_like() in
@@ -2070,7 +2082,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       # and to JSON data, and both are documented that way; routing them to blocks instead
       # would change behaviour that works.
       elif [[ $key == *.md || $key == *.markdown ]]; then
-        from="read_markdown_blocks('$src')"; exts="markdown"
+        from=$md_reader; exts="markdown"
       elif [[ $key == *.htm || $key == *.html ]]; then
         from="read_html_blocks('$src')"; exts="webbed"
       elif [[ $key == *.docx || $key == *.odt || $key == *.epub || $key == *.org || \
@@ -2135,7 +2147,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     excel|xlsx|xls)    from="read_xlsx('$src')"; exts="excel" ;;
     zip)               from="zip_contents('$src')"; exts="zipfs" ;;
     # Documents by name, so stdin can be read as blocks too (stdin under -d needs -f).
-    md|markdown)       from="read_markdown_blocks('$src')"; exts="markdown" ;;
+    md|markdown)       from=$md_reader; exts="markdown" ;;
     html|htm)          from="read_html_blocks('$src')"; exts="webbed" ;;
     # One table block's content on its own, {"headers": [...], "rows": [[...]]} -- what
     # `-t blocks` writes in a table's content field. panduck reads it back, typed.
@@ -2667,7 +2679,7 @@ case "$case_key" in                # NB: patterns unquoted, or globbing is disab
     doc="SELECT zim_to_blocks('$(q "${rest%%.zim/*}.zim")', '$(q "${rest#*.zim/}")') AS blocks" ;;
   *.md|*.markdown)
     exts="markdown"
-    doc="SELECT list(b) AS blocks FROM read_markdown_blocks('$src') b" ;;
+    doc="SELECT list(b) AS blocks FROM $md_reader b" ;;
   *.htm|*.html)
     exts="webbed"
     doc="SELECT list(b) AS blocks FROM read_html_blocks('$src'$html_args) b" ;;

@@ -695,6 +695,18 @@ lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 # SQL single-quoted literal: double the quotes.
 q() { printf '%s' "${1//\'/\'\'}"; }
 
+# cap CMD...: run CMD and keep its stdout in cap_out, its stderr in cap_err and its exit
+# status in cap_rc, with no file. The stream from the process substitution is stderr,
+# NUL, the status, NUL, then stdout. stderr and the status are short, so `read` takes
+# them; stdout can be large, so `cat` takes it in blocks. Measured: a 2 MB stdout takes
+# 0.33 s, where `read -d ''` alone took 2.6 s. Trailing newlines are kept; NUL bytes
+# are not (bash cannot hold them).
+cap() {
+  local _o _r
+  { IFS= read -rd '' cap_err; IFS= read -rd '' cap_rc; cap_out=$(cat; printf .); cap_out=${cap_out%.}; } < <(
+    { _o=$("$@"; _r=$?; printf .; exit $_r); _r=$?; printf '\0%s\0%s' "$_r" "${_o%.}"; } 2>&1)
+}
+
 # True when every sitting_duck in duckdb's default extension folder reports a release
 # before v1.20.0, the first with ast_to_blocks style 'source'. The version comes from
 # the extension file's own metadata footer (512 bytes at its end; the fifth 32-byte
@@ -1057,23 +1069,22 @@ setmode() { [[ $mode == full || $mode == "$1" ]] || die 'use only one of -T, -S,
 # (duckeye-android read a .md page as HTML that way, 2026-12-02).
 # Not called in $(...): its refusals must end duckeye, not a subshell.
 sniff() {
-  local nm=NULL hd=NULL out rc=0 has name
+  local nm=NULL hd=NULL has name
   sniffed=
   [[ -n $1 ]] && nm="'$(q "$1")'"
-  if [[ -n $2 && -f $2 ]]; then
-    head -c 1024 "$2" >"$tmp/sniff.head" 2>/dev/null
-    hd="(SELECT content FROM read_blob('$(q "$tmp/sniff.head")'))"
-  fi
+  # The first bytes go in the SQL as a hex literal: no copy of them on disk.
+  [[ -n $2 && -f $2 ]] &&
+    hd="from_hex('$(head -c 1024 "$2" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')')"
   # The catalog line comes first: on a panduck before 0.15.0 the call is a Catalog Error.
-  out=$(duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql panduck)
+  cap duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql panduck)
     SELECT count(*) FROM duckdb_functions() WHERE function_name = 'panduck_sniff_format';
-    SELECT coalesce(panduck_sniff_format($nm, NULL, $hd), '');" 2>"$tmp/sniff.err") || rc=$?
-  { IFS= read -r has; IFS= read -r name; } <<<"$out"
+    SELECT coalesce(panduck_sniff_format($nm, NULL, $hd), '');"
+  { IFS= read -r has; IFS= read -r name; } <<<"$cap_out"
   [[ $has == 0 ]] &&
     die 'reading a file without -f needs panduck 0.15.0 or later (panduck_sniff_format); run `duckeye --update`' 2
-  (( rc == 0 )) ||
+  (( cap_rc == 0 )) ||
     die "cannot sniff the format of ${1:-standard input}; name it with -f
-  $(grep -m1 'Error' "$tmp/sniff.err")" 2
+  $(grep -m1 'Error' <<<"$cap_err")" 2
   # Every name panduck returns, measured on panduck 0.15.0 (its reader registry, its
   # table kinds, text, pandoc and four code languages), maps to a route here.
   case $name in
@@ -1348,8 +1359,21 @@ if [[ $out_fmt != ansi ]]; then
   fi
 fi
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/duckeye.XXXXXX") || die 'cannot create temp directory'
-trap 'rm -rf "$tmp"' EXIT
+# The temp folder is made only by a route that still needs a file (Teague, 2026-12-04:
+# "nothing should require a temporary directory"). A view of a FILE makes none. What
+# still needs one: standard input (style 'source' re-reads its file from disk, measured
+# on sitting_duck v1.20.0, and a zip document must be seekable), a name the scanners
+# would reject (a symlink with the right extension), a sheet path with glob characters,
+# and the -F/-R LLM payloads. Call need_tmp in the main shell, never inside $(...):
+# a subshell's $tmp and its folder would be lost.
+tmp=
+need_tmp() {
+  [[ -n $tmp ]] && return
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/duckeye.XXXXXX") || die 'cannot create temp directory'
+}
+trap '[[ -n $tmp ]] && rm -rf "$tmp"' EXIT
+# -F and -R write their payloads from inside $(...), so they get the folder up front.
+[[ -n ${find_query:-} || -n ${rank_criterion:-} ]] && need_tmp
 
 # Three ways in -- positional, -i, and stdin -- so the precedence is stated rather
 # than left to whichever branch runs first. Giving both is an error, not a silent
@@ -1367,6 +1391,7 @@ f=${1:-}
 # because the section and search queries read the document more than once, and because
 # sniffing has to look at the first bytes without consuming them.
 if [[ $f == - || ( -z $f && ! -t 0 ) ]]; then
+  need_tmp
   f=$tmp/stdin from_stdin=1
   cat >"$f" || die 'cannot read standard input'
   [[ -s $f ]] || die 'standard input was empty'
@@ -1472,17 +1497,16 @@ fi
 # without reading the events (panduck test/sql/format_families.test), so its refusal is
 # panduck's own "needs <ext>: INSTALL <ext> FROM community; LOAD <ext>" line.
 if [[ -n $fam_fmt ]]; then
-  fam_rc=0
-  fam_out=$(duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql panduck)
+  cap duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql panduck)
     SELECT count(*) FROM duckdb_functions() WHERE function_name = 'panduck_reader_families';
-    SELECT count(*) FROM doc_tables('$(q "$f")', format := '$(q "$fam_fmt")');" 2>"$tmp/family.err") || fam_rc=$?
-  IFS= read -r fam_has <<<"$fam_out"
+    SELECT count(*) FROM doc_tables('$(q "$f")', format := '$(q "$fam_fmt")');"
+  IFS= read -r fam_has <<<"$cap_out"
   [[ $fam_has == 0 ]] &&
     die "-f $fam_fmt needs a panduck with format families (panduck_reader_families); run \`duckeye --update\`" 2
-  if (( fam_rc != 0 )); then
-    fam_err=$(grep -m1 -o 'panduck: .*' "$tmp/family.err")
+  if (( cap_rc != 0 )); then
+    fam_err=$(grep -m1 -o 'panduck: .*' <<<"$cap_err")
     [[ $fam_err == *' needs '*': INSTALL '* ]] && die "${fam_err%\"*}" 2
-    die "${fam_err:-$(cat "$tmp/family.err")}" 1
+    die "${fam_err:-$(printf %s "$cap_err")}" 1
   fi
 fi
 
@@ -1555,6 +1579,7 @@ if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f 
       mv "$f" "$f.$norm" && f=$f.$norm
     else
       target_path=$(realpath "$f" 2>/dev/null || readlink -f "$f" 2>/dev/null || echo "$PWD/$f")
+      need_tmp
       link_name="$tmp/$base.$norm"
       ln -sf "$target_path" "$link_name" && f=$link_name
     fi
@@ -2125,16 +2150,15 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     probe_load="SET autoload_known_extensions=false; $(duckeye_load_sql $exts $DUCKEYE_EXTS)"
     # One count of real tables and of embedded data blocks. The catalog line comes first:
     # on a panduck before 0.15.0 the count itself is a Binder Error on embedded.
-    probe_rc=0
-    probe=$(duckdb -noheader -list -separator $'\t' -c "$probe_load
+    cap duckdb -noheader -list -separator $'\t' -c "$probe_load
       SELECT count(*) FROM duckdb_functions()
         WHERE function_name = 'doc_table' AND list_contains(parameters, 'embedded');
       SELECT count(*) FILTER (WHERE kind = 'table'), count(*) FILTER (WHERE kind <> 'table')
-        FROM doc_tables('$src'$dt_fmt, embedded := 'all');" 2>"$tmp/probe.err") || probe_rc=$?
-    { IFS= read -r has_embedded; IFS=$'\t' read -r n_real n_emb; } <<<"$probe"
+        FROM doc_tables('$src'$dt_fmt, embedded := 'all');"
+    { IFS= read -r has_embedded; IFS=$'\t' read -r n_real n_emb; } <<<"$cap_out"
     [[ $has_embedded == 0 ]] &&
       die '-x needs panduck 0.15.0 or later (doc_table embedded); run `duckeye --update`' 2
-    (( ${probe_rc:-0} == 0 )) || die "$(cat "$tmp/probe.err")" 1
+    (( cap_rc == 0 )) || die "$(printf %s "$cap_err")" 1
     if [[ -n $extract_kind ]]; then
       (( extract_n <= n_real )) || die "nothing matched $extract in $f" 1
       from="doc_table('$src', $extract_n$dt_fmt)"
@@ -2184,12 +2208,13 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     case $f in http://*|https://*|s3://*) ;; *) probe_load="SET autoload_known_extensions=false; " ;; esac
     duckeye_need_exts $exts $DUCKEYE_EXTS
     probe_load+=$(duckeye_load_sql $exts $DUCKEYE_EXTS)
-    probe=$(duckdb -noheader -list -separator $'\t' -c "$probe_load $data_pre
+    cap duckdb -noheader -list -separator $'\t' -c "$probe_load $data_pre
       SELECT count(*), count(*) FILTER (WHERE b.element_type = 'table'),
              coalesce(any_value(b.element_type), ''),
              coalesce(lower(any_value(b.attributes['language'])), '')
-      FROM __duckeye_m;" 2>"$tmp/probe.err") || die "$(cat "$tmp/probe.err")" 1
-    IFS=$'\t' read -r m_n m_tables m_type m_lang <<<"$probe"
+      FROM __duckeye_m;"
+    (( cap_rc == 0 )) || die "$(printf %s "$cap_err")" 1
+    IFS=$'\t' read -r m_n m_tables m_type m_lang <<<"$cap_out"
     where_lbl=$f; [[ -n ${from_stdin:-} ]] && where_lbl='standard input'
     if [[ -n ${whole_doc:-} ]]; then
       (( m_n > 0 )) || die "-x: $where_lbl has no table. -d gives its blocks as rows" 1
@@ -2940,6 +2965,7 @@ if [[ -n $sheet ]]; then
   [[ $sheet == /* ]] || sheet_src=$PWD/$sheet
   # DuckDB reads *, ? and [ in a path as a glob, which can name a different file.
   if [[ $sheet_src == *[\*\?\[]* ]]; then
+    need_tmp
     ln -s "$sheet_src" "$tmp/sheet.dcs" || die "cannot read sheet $sheet"
     sheet_src=$tmp/sheet.dcs
   fi
@@ -3079,13 +3105,13 @@ fi
 # Only duckeye's own lines pass: a ~/.duckdbrc may print to stdout.
 if [[ -n $sheet ]]; then
   # A sheet's text can reach a message, so control bytes but tab and newline are removed.
-  sheet_rc=0
-  warnings=$(duckdb -list -noheader -s "$load" -s "$sheet_sql" -s "SELECT regexp_replace(concat('duckeye: ',
+  cap duckdb -list -noheader -s "$load" -s "$sheet_sql" -s "SELECT regexp_replace(concat('duckeye: ',
     '$(q "$sheet")', ':', line, ':', \"column\", ': ', severity, ': ', message),
     '[\x00-\x08\x0B-\x1F\x7F-\x9F]', '', 'g')
-    FROM dcs_check(getvariable('duckeye_sheet'));" 2>"$tmp/sheet.err") || sheet_rc=$?
+    FROM dcs_check(getvariable('duckeye_sheet'));"
+  warnings=$(printf %s "$cap_out") sheet_rc=$cap_rc
   # DuckDB names the path it was given, which may be the temporary link: show the user's name.
-  sheet_err=$(<"$tmp/sheet.err")
+  sheet_err=$(printf %s "$cap_err")
   [[ -n $sheet_err ]] &&
     printf '%s\n' "${sheet_err//"$sheet_src"/"$sheet"}" | tr -d '\000-\010\013-\037\177' >&2
   (( sheet_rc == 0 )) || die "cannot use sheet $sheet: DuckDB could not read or check it" "$sheet_rc"
@@ -3106,8 +3132,12 @@ span_rows() {
 }
 page=(cat); [[ -n $do_page && -n $DUCKEYE_PAGER ]] && page=($DUCKEYE_PAGER)
 
-# Buffered so an empty result can be reported instead of printed as silence.
-out=$tmp/out
+# Buffered so an empty result can be reported instead of printed as silence. The
+# buffer is a variable, not a file: a view needs no temp folder. The '.' keeps the
+# trailing newlines that $(...) would strip; NUL bytes, which bash cannot hold, never
+# reach here (duckdb's -list output is text).
+out=
+run_out() { out=$("$@"; local r=$?; printf .; exit $r) || return; out=${out%.}; }
 
 if [[ -n $rank_criterion ]]; then
   if [[ -n ${code_src:-} ]]; then
@@ -3125,7 +3155,7 @@ if [[ -n $rank_criterion ]]; then
 
   if [[ ! -s $cand_file ]] || grep -qE '^([[:space:]]*\[[[:space:]]*\]|[[:space:]]*null|[[:space:]]*)$' "$cand_file"; then
     if [[ -n $json_out ]]; then
-      echo "[]" >"$out"
+      out=$'[]\n'
     else
       die "no candidates available to rank in $f"
     fi
@@ -3158,10 +3188,10 @@ SELECT string_agg(chr(27) || '[1;36m─── [' || printf('%.2f', score) || '] 
 SQL
     fi
 
-    duckdb $(duckdb_color_mode) -list -noheader < "$rank_sql_file" >"$out" || exit $?
-    if ! grep -q '[^[:space:]]' "$out"; then
+    run_out duckdb $(duckdb_color_mode) -list -noheader < "$rank_sql_file" || exit $?
+    if [[ $out != *[^[:space:]]* ]]; then
       if [[ -n $json_out ]]; then
-        echo "[]" >"$out"
+        out=$'[]\n'
       else
         die "no candidates scored at or above threshold $rank_threshold for '$rank_criterion'"
       fi
@@ -3178,25 +3208,27 @@ elif [[ -n $src_doc && $sql == *"$src_doc"* ]]; then
   duck=(duckdb $(duckdb_color_mode) -list -noheader -s "$load")
   [[ -n $src_pre ]] && duck+=(-s "$src_pre")
   duck+=(-s "$sql")
-  if "${duck[@]}" >"$out" 2>"$tmp/source.err"; then
-    cat "$tmp/source.err" >&2
+  # Its stderr is held in a variable (cap), not a file.
+  cap "${duck[@]}"
+  if (( cap_rc == 0 )); then
+    out=$cap_out
+    printf %s "$cap_err" >&2
   else
-    src_rc=$?
-    if ! grep -qE "unknown style 'source'|Failure in decode" "$tmp/source.err"; then
-      cat "$tmp/source.err" >&2
-      exit $src_rc
+    if [[ $cap_err != *"unknown style 'source'"* && $cap_err != *'Failure in decode'* ]]; then
+      printf %s "$cap_err" >&2
+      exit "$cap_rc"
     fi
     duck=(duckdb $(duckdb_color_mode) -list -noheader -s "$load")
     [[ -n $premacro ]] && duck+=(-s "$premacro")
     duck+=(-s "${sql//"$src_doc"/"$src_doc_base"}")
-    "${duck[@]}" >"$out" || exit $?
+    run_out "${duck[@]}" || exit $?
   fi
 else
-  "${duck[@]}" >"$out" || exit $?
+  run_out "${duck[@]}" || exit $?
 fi
 
 # duckdb prints a blank line for a single NULL row, so test for real content.
-if ! grep -q '[^[:space:]]' "$out"; then
+if [[ $out != *[^[:space:]]* ]]; then
   case $mode in
     toc)     die "no headings in $f" ;;
     section|search)
@@ -3233,9 +3265,9 @@ fi
 # -o FILE bypasses the pager and the colour decision entirely: a file is not a
 # terminal, so escapes are stripped regardless of what want_color says about stdout.
 if [[ -n $out_file ]]; then
-  sed $'s/\x1b\\[[0-9;]*m//g' "$out" > "$out_file" || die "cannot write $out_file" 1
+  printf %s "$out" | sed $'s/\x1b\\[[0-9;]*m//g' > "$out_file" || die "cannot write $out_file" 1
 elif want_color; then
-  "${page[@]}" <"$out"
+  printf %s "$out" | "${page[@]}"
 else
-  sed $'s/\x1b\\[[0-9;]*m//g' "$out" | "${page[@]}"
+  printf %s "$out" | sed $'s/\x1b\\[[0-9;]*m//g' | "${page[@]}"
 fi

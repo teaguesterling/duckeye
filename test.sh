@@ -1607,6 +1607,10 @@ else
 fi
 # Both builds: an empty code file renders with no error, as at 958cc410.
 has 'empty code file renders with no error' 'bytes=same headings=no' srctrip "$TMP/src_empty.py"
+# Both builds: a code file that is not UTF-8 renders as at 958cc410 ('?' for the bad
+# byte, exit 0). Style 'source' alone fails on it with DuckDB's decode error.
+printf 'x = "caf\xe9"\ndef g():\n    pass\n' > "$TMP/src_latin1.py"
+has 'non-UTF-8 code file renders with no error' 'def g():' $DUCKEYE -t text "$TMP/src_latin1.py"
 # -n USED to be the row limit. Reading `-n 5` as "number lines, file 5" would fail far
 # from the cause, so a bare number after -n refuses and names the new flag.
 dies_with 'old -n N names -l'  'use -l' $DUCKEYE -r -n 2 "$TMP/test_code.py"

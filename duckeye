@@ -413,8 +413,9 @@ Options:
                            transcript[:RT]  a session via quackie_stack     -f transcript:claude-code s.jsonl
                            doc:FMT          FMT's document reader           -f doc:html page.txt
                            data:FMT         FMT's data reader; implies -d   -f data:json events.json
-                         log and transcript need a panduck with format families; under -d
-                         they give the event table, which -w filters
+                         log needs a panduck with format families; transcript needs
+                         quackie_stack (built from its repo; not on the community registry).
+                         Under -d they give the event table, which -w filters
   -w, --where EXPR      SQL WHERE clause for data modes (-d, -z, -Z); implies -d
   -c, --columns A,B      keep only these columns, in this order, after -w and -l. Names
                          are quoted for you: -c 'Name,Model ID'. Implies -d

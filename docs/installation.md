@@ -12,9 +12,9 @@
   table reads, call panduck functions that arrived in 0.15.0. On an older panduck
   they exit 2 with a line that says to run `duckeye --update`.
 * **`http_client` from Query.Farm** for `-F` and `-R`. `duckeye --init` installs it. The requests, and a `DUCKEYE_LLM_KEY` or `DUCKEYE_API_KEY`, go through DuckDB, not curl. The key goes to DuckDB on stdin, so it stays off `ps`. A key sent over `http://` to a host that is not loopback prints a warning and is still sent.
-* **`-f log` and `-f transcript`** need a panduck with format families, a release after
-  v0.15.0. With panduck v0.15.0 they exit 2 with a line that says to run `duckeye --update`.
-  `-f transcript` also needs the `quackie_stack` extension. It is not on the community
+* **`-f log`** needs a panduck with format families, a release after v0.15.0. With
+  panduck v0.15.0 it exits 2 with a line that says to run `duckeye --update`.
+  `-f transcript` needs no panduck. It needs the `quackie_stack` extension. It is not on the community
   registry, so build it from its repository.
 * **Pandoc** is not needed. `.rst`, `.docx`, `.epub`, `.odt`, `.tex`, `.org`, `.ipynb`, `.rtf`, `.textile` and `.mediawiki` read through the `panduck` extension.
 

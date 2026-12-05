@@ -88,10 +88,10 @@ It changes only the family to lower case, so a sub such as `log:regexp:^ERR` kee
 
 `-Q` works on `ast` only. `log` and `transcript` need extra parts:
 
-* `log` and `transcript` need a panduck with format families, a release after v0.15.0.
+* `log` needs a panduck with format families, a release after v0.15.0.
   `duckeye --update` installs the newest one the registry serves.
 * `log` also needs `duck_hunt`, which `duckeye --init` installs.
-* `transcript` also needs `quackie_stack`. It is not on the community registry, so build it
+* `transcript` needs no panduck. It needs `quackie_stack`. It is not on the community registry, so build it
   from its repository.
 
 ```console

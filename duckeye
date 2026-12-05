@@ -356,7 +356,8 @@ Options:
                          text, md, html, pandoc (a Pandoc AST) or blocks
                          (duck_blocks JSON) -- applies after -S/-s, so a section
                          converts on its own. unparse: source code rebuilt and
-                         formatted by sitting_duck (not byte-exact; takes -Q).
+                         formatted by sitting_duck (not byte-exact; takes -Q);
+                         unparse:PRESET picks its style (black, gofmt, tabs, ...).
                          Under -d, -z or -Z, FMT names a
                          DuckDB writer: box, csv, tsv, json, jsonl, md, html,
                          latex, line, list, ascii, column, table, insert, quote
@@ -1321,6 +1322,13 @@ fi
 #
 # `ansi` stays the sentinel for "no -t given", so an explicit `-t ansi` under a data
 # mode means the default rather than an error. Not worth a second variable to detect.
+# -t unparse:PRESET names sitting_duck's formatting preset (black, gofmt, tabs, ...).
+# Split on the first ':'; the rest goes to ast_unparse_from unchanged.
+unparse_preset=
+if [[ $out_fmt == unparse:* ]]; then
+  unparse_preset=${out_fmt#unparse:} out_fmt=unparse
+  [[ -n $unparse_preset ]] || die '-t unparse: needs a preset name after the colon (black, gofmt, tabs, ...)' 64
+fi
 if [[ $out_fmt != ansi ]]; then
   if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     # die runs in this command substitution's SUBSHELL, so its exit status has to be
@@ -2857,10 +2865,23 @@ if [[ $out_fmt == unparse ]]; then
   else
     premacro+="CREATE OR REPLACE TEMP VIEW __unp AS SELECT * FROM __ast; "
   fi
-  doc="SELECT CASE WHEN (SELECT bool_or(language = 'duckdb') FROM __unp)
+  # A preset name sitting_duck does not know gives the default rules, with no error
+  # (measured, v1.19.0 and v1.20.0), and it has no list of names. So a name is known
+  # when its rules differ from the default rules (every preset changes at least 31
+  # rules), or when it is one of sitting_duck's two names for the default itself.
+  preset_arg= preset_check=
+  if [[ -n $unparse_preset ]]; then
+    preset_arg=", preset := '$(q "$unparse_preset")'"
+    preset_check="WHEN lower('$(q "$unparse_preset")') NOT IN ('default', 'standard')
+   AND (SELECT count(*) FROM (SELECT * FROM ast_unparse_rules('', '$(q "$unparse_preset")')
+                              EXCEPT ALL SELECT * FROM ast_unparse_rules(''))) = 0
+  THEN error('duckeye: unknown unparse preset')
+  "
+  fi
+  doc="SELECT CASE ${preset_check}WHEN (SELECT bool_or(language = 'duckdb') FROM __unp)
   THEN error('duckeye: the duckdb language does not unparse')
   ELSE (SELECT flatten(list(duck_block_code(l.language, rtrim(u.source, chr(10))) ORDER BY u.file_path))
-        FROM ast_unparse_from('__unp') u
+        FROM ast_unparse_from('__unp'$preset_arg) u
         JOIN (SELECT file_path, any_value(language) AS language FROM __unp GROUP BY file_path) l
           ON l.file_path = u.file_path)
 END AS blocks"
@@ -3208,6 +3229,8 @@ elif [[ $out_fmt == unparse ]]; then
   if "${duck[@]}" >"$out" 2>"$tmp/unparse.err"; then
     cat "$tmp/unparse.err" >&2
   else
+    grep -q 'duckeye: unknown unparse preset' "$tmp/unparse.err" &&
+      die "-t unparse: sitting_duck has no preset '$unparse_preset' (black, pep8, gofmt, prettier, rustfmt, llvm, google, tabs, 2spaces, 4spaces)" 64
     has_unparse=$(duckdb -list -noheader -s "$load" -s "SELECT count(*) FROM duckdb_functions()
       WHERE function_name = 'ast_unparse_from';" 2>/dev/null) || has_unparse=
     [[ $has_unparse == 0 ]] &&

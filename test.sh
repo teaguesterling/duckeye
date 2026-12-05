@@ -1589,6 +1589,24 @@ printf '#!/usr/bin/env python3\nimport os\n\n# helper\ndef f(x):\n    return x\n
 printf '// lib\nuse std::fmt;\n\nstruct P { x: i32 }\n\nfn main() {\n    println!("{}", 1);\n}\n' > "$TMP/src.rs"
 printf '#!/bin/sh\n# say hi\ngreet() {\n  echo hi\n}\ngreet\n' > "$TMP/src_script"
 : > "$TMP/src_empty.py"
+# srccnt ARGS... runs duckeye ARGS with a duckdb wrapper first on PATH. The wrapper
+# counts the duckdb processes duckeye starts ($TMP/srccnt.log, one line each) and keeps
+# their arguments ($TMP/srccnt.args). It returns duckeye's exit code.
+mkdir -p "$TMP/srccnt"
+printf '#!/bin/sh\necho x >>"$SRCCNT_LOG"\nprintf "%%s\\n" "$@" >>"$SRCCNT_LOG.args"\nexec "$SRCCNT_REAL" "$@"\n' >"$TMP/srccnt/duckdb"
+chmod +x "$TMP/srccnt/duckdb"
+srccnt() {
+  : >"$TMP/srccnt.log"; : >"$TMP/srccnt.log.args"
+  env PATH="$TMP/srccnt:$PATH" SRCCNT_REAL="$(command -v duckdb)" SRCCNT_LOG="$TMP/srccnt.log" \
+    $DUCKEYE "$@" >/dev/null 2>&1
+  local rc=$?; cp "$TMP/srccnt.log.args" "$TMP/srccnt.args"; return $rc
+}
+# cnt_is N NAME: the last srccnt started N duckdb processes.
+cnt_is() {
+  local n; n=$(wc -l <"$TMP/srccnt.log")
+  if (( n == $1 )); then pass=$((pass+1)); printf '  ok   %s\n' "$2"
+  else fail=$((fail+1)); printf '  FAIL %s (%s processes)\n' "$2" "$n"; fi
+}
 if [[ -n $sd_source ]]; then
   for _f in src.py src.rs src_script; do
     has "source view of $_f: every byte, with headings" 'bytes=same headings=yes' srctrip "$TMP/$_f"
@@ -1599,17 +1617,13 @@ if [[ -n $sd_source ]]; then
   # A ' in the file name: duckeye escapes it for SQL, and the file still gets 'source'.
   cp "$TMP/src.py" "$TMP/src'q.py"
   has "source view of a file with ' in its name" $'\n# f(x)\n' $DUCKEYE -t md "$TMP/src'q.py"
-  # No probe: a whole-file view is one duckdb process, as at 958cc410. A wrapper on PATH
-  # counts the duckdb processes duckeye starts.
-  mkdir -p "$TMP/srccnt"
-  printf '#!/bin/sh\necho x >>"$SRCCNT_LOG"\nexec "$SRCCNT_REAL" "$@"\n' >"$TMP/srccnt/duckdb"
-  chmod +x "$TMP/srccnt/duckdb"
-  : >"$TMP/srccnt.log"
-  env PATH="$TMP/srccnt:$PATH" SRCCNT_REAL="$(command -v duckdb)" SRCCNT_LOG="$TMP/srccnt.log" \
-    $DUCKEYE -t text "$TMP/src.py" >/dev/null 2>&1
-  _n=$(wc -l <"$TMP/srccnt.log")
-  if (( _n == 1 )); then pass=$((pass+1)); printf '  ok   %s\n' 'source view runs one duckdb process'
-  else fail=$((fail+1)); printf '  FAIL %s (%s processes)\n' 'source view runs one duckdb process' "$_n"; fi
+  # No probe: a whole-file view is one duckdb process, as at 958cc410.
+  srccnt -t text "$TMP/src.py"
+  cnt_is 1 'source view runs one duckdb process'
+  # One parse: style 'source' reads the file itself, so no read_ast table beside it.
+  _n=$(grep -c 'read_ast(' "$TMP/srccnt.args")
+  if (( _n == 0 )); then pass=$((pass+1)); printf '  ok   %s\n' 'source view parses the file once (no read_ast)'
+  else fail=$((fail+1)); printf '  FAIL %s (%s read_ast lines)\n' 'source view parses the file once (no read_ast)' "$_n"; fi
 else
   for _f in src.py src.rs src_script; do skipping "source view of $_f: every byte, with headings" 'no style source'; done
   skipping 'source view keeps file line numbers for -n' 'no style source'
@@ -1620,6 +1634,34 @@ else
   # The fallback: today's single code block, every byte, and no style error leaks out.
   has     'no style source: the view falls back, every byte' 'bytes=same' srctrip "$TMP/src.py"
   ok      'no style source: the text view exits 0' $DUCKEYE -t text "$TMP/src.py"
+  # A release that reports a version before v1.20.0 is not asked for 'source': no
+  # failed run first, so the view is one duckdb process.
+  srccnt -t text "$TMP/src.py"
+  cnt_is 1 'no style source: a whole-file view runs one duckdb process'
+fi
+# Both builds: a real error in a whole-file view is not retried (one duckdb process,
+# a non-zero exit), as at 958cc410.
+srccnt -f ast:nosuchlang -t text "$TMP/src.py"; _rc=$?
+cnt_is 1 '-f ast:nosuchlang runs one duckdb process'
+if (( _rc != 0 )); then pass=$((pass+1)); printf '  ok   %s\n' '-f ast:nosuchlang exits non-zero'
+else fail=$((fail+1)); printf '  FAIL %s (rc 0)\n' '-f ast:nosuchlang exits non-zero'; fi
+# Both builds: Ctrl-C during the first run stops duckeye. duckdb exits 1, with no
+# message, on SIGINT (measured), so the stand-in below does the same; it blocks the
+# first run until the SIGINT comes, then exits 1. No rerun, a non-zero exit, no output.
+mkdir -p "$TMP/srcint"
+printf '#!/bin/sh\necho x >>"$SRCCNT_LOG"\nif [ ! -e "$SRCINT_READY" ]; then\n  trap "exit 1" INT\n  : >"$SRCINT_READY"\n  while :; do sleep 0.05; done\nfi\nexec "$SRCCNT_REAL" "$@"\n' >"$TMP/srcint/duckdb"
+chmod +x "$TMP/srcint/duckdb"
+: >"$TMP/srccnt.log"; rm -f "$TMP/srcint.ready"
+env PATH="$TMP/srcint:$PATH" SRCCNT_REAL="$(command -v duckdb)" SRCCNT_LOG="$TMP/srccnt.log" \
+  SRCINT_READY="$TMP/srcint.ready" setsid $DUCKEYE -t text "$TMP/src.py" >"$TMP/srcint.out" 2>/dev/null &
+_p=$!
+for _i in $(seq 1 250); do [[ -e $TMP/srcint.ready ]] && break; sleep 0.02; done
+kill -INT -- -"$_p" 2>/dev/null; wait "$_p"; _rc=$?
+_n=$(wc -l <"$TMP/srccnt.log")
+if [[ -e $TMP/srcint.ready ]] && (( _rc != 0 && _n == 1 )) && [[ ! -s $TMP/srcint.out ]]; then
+  pass=$((pass+1)); printf '  ok   %s\n' 'Ctrl-C on a whole-file view stops: no rerun, non-zero exit'
+else
+  fail=$((fail+1)); printf '  FAIL %s (rc %s, %s processes, %s B out)\n' 'Ctrl-C on a whole-file view stops: no rerun, non-zero exit' "$_rc" "$_n" "$(wc -c <"$TMP/srcint.out")"
 fi
 # Both builds: an empty code file renders with no error, as at 958cc410.
 has 'empty code file renders with no error' 'bytes=same headings=no' srctrip "$TMP/src_empty.py"

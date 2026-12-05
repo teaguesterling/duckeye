@@ -34,11 +34,23 @@ Executive summary ...
 ```
 
 Pages are a **separate axis from the heading outline**. A page break is a marker —
-an `hr` that knows its number — not a section, so `-t` shows only headings the
+an `hr` that knows its number — not a section, so `-T` shows only headings the
 document actually contains. Markers appear whether or not `-P` is given.
 
 `-P` pushes the range down into the reader, so pages outside it are never parsed;
 asking for two pages of four hundred reads two.
+
+### Whole-file code views
+
+The view of a whole source file depends on the `sitting_duck` version.
+
+* **sitting_duck v1.19.0 and older:** the file is one code block. `-t text` prints the
+  file as it is, and `-t blocks` holds one `code` block.
+* **sitting_duck v1.20.0 and newer:** the file is cut at each definition, with a heading
+  for each one. `-t blocks` keeps every byte of the file. `-t text` and `-t md` show the
+  file split at each definition.
+
+`duckeye --update` gets the newest `sitting_duck` that the community registry serves.
 
 ---
 
@@ -52,12 +64,64 @@ Data files automatically default to data table mode without requiring `-d` (or c
 | **CSV / TSV** | `.csv`, `.tsv` | Core DuckDB | `read_csv()` |
 | **JSON / NDJSON** | `.json`, `.jsonl`, `.ndjson` | Core DuckDB | `read_json()` |
 | **YAML** | `.yaml`, `.yml` | `yaml` extension | `read_yaml()` |
-| **TOML** | `.toml` | `toml` extension | `parse_toml()` |
+| **TOML** | `.toml` | `toml` extension (no build for DuckDB v2.0.1, so `.toml` does not read there) | `parse_toml()` |
 | **Excel Spreadsheets** | `.xlsx`, `.xls` | `excel` extension | `read_xlsx()` |
 | **ZIP Archives** | `.zip` | `zipfs` extension | `zip_contents()` |
 | **Git Repositories**| `.git`, `*.git` | `duck_tails` extension | `git_log()` |
 | **Line-Indexed Text**| `-f lines <file>` | `read_lines` extension | `read_lines()` |
-| **Source Code AST**| `.py`, `.rs`, `.go`, `-f ast` | `sitting_duck` extension | `read_ast(..., peek := 'full')` |
+| **Source Code AST**| `.py`, `.rs`, `.go`, `-f ast:LANG` | `sitting_duck` extension | `read_ast(..., peek := 'full')` |
+
+---
+
+## Format families
+
+`-f` also takes a reader family, as `FAMILY:SUB`. duckeye splits at the first `:`.
+It changes only the family to lower case, so a sub such as `log:regexp:^ERR` keeps its case.
+
+| Family | You type | What you get |
+|---|---|---|
+| `ast:LANG` | `duckeye -f ast:py script` | The file as code in language `LANG`. A bare `-f ast` finds the language from the content |
+| `log[:FORMAT]` | `duckeye -f log:pytest_text ci.log` | A log as blocks. A bare `-f log` finds the log format. Under `-d`, the event table, which `-w` filters |
+| `transcript[:RUNTIME]` | `duckeye -f transcript:claude-code s.jsonl` | A session transcript as blocks. Under `-d`, the event table |
+| `doc:FMT` | `duckeye -f doc:html page.txt` | The same as `-f FMT`: the document reader for `FMT` |
+| `data:FMT` | `duckeye -f data:json events.json` | The data reader for `FMT`. Implies `-d` |
+
+`-Q` works on `ast` only. `log` and `transcript` need extra parts:
+
+* `log` and `transcript` need a panduck with format families, a release after v0.15.0.
+  `duckeye --update` installs the newest one the registry serves.
+* `log` also needs `duck_hunt`, which `duckeye --init` installs.
+* `transcript` also needs `quackie_stack`. It is not on the community registry, so build it
+  from its repository.
+
+```console
+$ duckeye -f ast:py service.py
+┃ py
+┃ import asyncio
+…
+$ duckeye -f doc:html page.txt
+▍ Page
+
+▍ Part
+
+Body text.
+$ duckeye -f data:json events.json | cat
+{"level":"ERROR","msg":"disk full"}
+{"level":"INFO","msg":"ok"}
+```
+
+### Exit codes for `-f`
+
+| Code | When | Example message |
+|---|---|---|
+| `64` | An unknown family | `duckeye: unknown format family 'bogus' in -f bogus:x; the families are ast, log, transcript, doc, data` |
+| `64` | A data format named as a document | `duckeye: -f doc:csv: duckeye reads csv only as data; use -f data:csv` |
+| `64` | A document format named as data | `duckeye: -f data:docx: duckeye reads docx only as a document; use -f doc:docx` |
+| `64` | `-Q` with `log` or `transcript` | `duckeye: -Q is for ast: -f log reads events, not a syntax tree. Drop -Q, or filter rows with -w` |
+| `64` | `data:FMT` with `-T`, `-S` or `-s` | `duckeye: -f data:json reads rows; it does not combine with -T, -S or -s` |
+| `64` | `data:FMT` with `-D` | `duckeye: -D reads FILE as a document; -f data:json reads rows. Use -f doc:json` |
+| `64` | `doc:FMT` with `-z` or `-Z` | `duckeye: -f doc:html reads a document; -z and -Z summarise data. Use -f data:html` |
+| `2` | The panduck has no format families | ``duckeye: -f log needs a panduck with format families (panduck_reader_families); run `duckeye --update` `` |
 
 ---
 

@@ -783,7 +783,12 @@ has     'c3: a local .zip still asks panduck' "panduck_sniff_format('$TMP/c3.zip
 # A kept suffix wins over the bytes, as it did before C3: panduck reads an HTML page
 # saved as .ts as html (measured), but duckeye reads a .ts as code.
 cp "$TMP/doc.html" "$TMP/c3page.ts"
-has     'c3: kept: a code suffix wins over its bytes' "read_ast('$TMP/c3page.ts'" sent_any "$TMP/c3page.ts"
+# The code route names the file to sitting_duck: read_ast, or ast_to_blocks_list when
+# the whole-file view tries style 'source' (sitting_duck v1.20.0).
+_s=$(sent_any "$TMP/c3page.ts")
+if [[ $_s == *"read_ast('$TMP/c3page.ts'"* || $_s == *"ast_to_blocks_list('$TMP/c3page.ts'"* ]]; then
+  pass=$((pass+1)); printf '  ok   %s\n' 'c3: kept: a code suffix wins over its bytes'
+else fail=$((fail+1)); printf '  FAIL %s\n' 'c3: kept: a code suffix wins over its bytes'; fi
 # Schemes and data modes name their own route; they were not asked at b3ad001 either.
 no_leak 'c3: kept: zim:// does not ask panduck' 'panduck_sniff_format' sent_any 'zim://c3.zim/A'
 no_leak 'c3: kept: git:// does not ask panduck' 'panduck_sniff_format' sent_any "git://$TMP/c3repo/x.md"

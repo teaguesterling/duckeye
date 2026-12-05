@@ -133,10 +133,11 @@ $ duckeye -f doc:html page.txt              # the same as -f html
 $ duckeye -f data:json events.json          # the same as -d -f json
 ```
 
-`ast:LANG` is duckeye's own sitting_duck route and needs no panduck. `log` and
-`transcript` read through panduck's format families (a panduck release after v0.15.0)
-and need duck_hunt or quackie_stack. `duckeye --init` installs duck_hunt; quackie_stack
-is not on the community registry yet, so `-f transcript` needs it installed by hand.
+`ast:LANG` is duckeye's own sitting_duck route and needs no panduck. `log` reads
+through panduck's format families (a panduck release after v0.15.0) and needs
+duck_hunt, which `duckeye --init` installs. `transcript` needs no panduck: duckeye
+calls quackie_stack directly. quackie_stack is not on the community registry, so build
+it from its repository and install it by hand.
 `-Q` works on `ast` only. An unknown family exits 64 and lists the five.
 
 Under `-d` the input is data rather than prose, and the candidates are too easily

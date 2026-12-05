@@ -275,6 +275,45 @@ CREATE OR REPLACE MACRO duckeye_drop_note_bodies(blocks) AS (
                                     lambda b: b.attributes['id']) AS ids)));
 EOF
 
+# Group "family": DuckDB core only. -f log and -f transcript, the renderers only.
+#   panduck puts a log event's facts and a transcript turn's speaker in ATTRIBUTES, and
+#   duck_blocks_render_ansi and duck_blocks_to_text print content alone, so the terminal
+#   showed "cannot find value `x`" with no severity, no place, no code, and turns with no
+#   speaker. duckeye_family_marks(blocks) writes them into the text a renderer prints:
+#     a block with severity   "error[E0425] src/main.rs:3: <message>"
+#     a turn with an actor    a "[user]" / "[agent · thinking]" paragraph before it
+#     a tool call's heading   "tool: Bash · ls"
+#   -t md, -t html and -t blocks do NOT get it: they are formats, and html already keeps
+#   the facts as attributes. The right home is the renderers (duck_block_utils); this
+#   group goes when render_ansi and to_text print them. The previous block's role comes
+#   from a zipped list, not blocks[i - 1]: a lambda that names `blocks` copies it per call.
+#   Lambda names fb/fp: a caller's FROM alias is often b, and DuckDB binds a macro's
+#   lambda b.attributes to that column (measured: a GROUP BY Binder Error).
+IFS= read -r -d '' DUCKEYE_SQL_FAMILY <<'EOF' || :
+CREATE OR REPLACE MACRO duckeye_family_marks(blocks) AS
+  flatten(list_transform(
+    list_zip(blocks, list_prepend(NULL::VARCHAR,
+               list_transform(blocks, lambda fb: fb.attributes['role'])[1:-2])),
+    lambda fp:
+      CASE
+        WHEN fp[1].kind = 'block' AND fp[1].attributes['severity'] IS NOT NULL THEN
+          [struct_update(fp[1], content := fp[1].attributes['severity']
+             || coalesce('[' || fp[1].attributes['error_code'] || ']', '')
+             || coalesce(' ' || fp[1].attributes['ref_file']
+                         || coalesce(':' || fp[1].attributes['ref_line'], ''), '')
+             || ': ' || coalesce(fp[1].content, ''))]
+        WHEN fp[1].kind = 'block' AND fp[1].element_type = 'heading'
+             AND fp[2] IN ('tool_call', 'tool_result_late') THEN
+          [struct_update(fp[1], content := 'tool: ' || fp[1].content)]
+        WHEN fp[1].kind = 'block' AND fp[1].attributes['actor'] IS NOT NULL
+             AND fp[1].element_type NOT IN ('code', 'section') THEN
+          [struct_update(fp[1], element_type := 'paragraph',
+             content := '[' || fp[1].attributes['actor']
+                        || coalesce(' · ' || fp[1].attributes['role'], '') || ']',
+             attributes := map_from_entries([('derived', 'true')])), fp[1]]
+        ELSE [fp[1]] END));
+EOF
+
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
 # planned duckdb-wasm app) ships THIS text rather than a copy of it. Each group says what
 # it needs, because DuckDB binds a macro when it is created: a host loads those extensions
@@ -290,7 +329,8 @@ emit_sql() {
   printf -- '-- group: pure\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_PURE"
   printf -- '-- group: blocks\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_BLOCKS"
   printf -- '-- group: toc\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_TOC"
-  printf -- '-- group: notes\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_NOTES"
+  printf -- '-- group: notes\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_NOTES"
+  printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_FAMILY"
 }
 
 usage() {
@@ -373,8 +413,9 @@ Options:
                            transcript[:RT]  a session via quackie_stack     -f transcript:claude-code s.jsonl
                            doc:FMT          FMT's document reader           -f doc:html page.txt
                            data:FMT         FMT's data reader; implies -d   -f data:json events.json
-                         log and transcript need a panduck with format families; under -d
-                         they give the event table, which -w filters
+                         log needs a panduck with format families; transcript needs
+                         quackie_stack (built from its repo; not on the community registry).
+                         Under -d they give the event table, which -w filters
   -w, --where EXPR      SQL WHERE clause for data modes (-d, -z, -Z); implies -d
   -c, --columns A,B      keep only these columns, in this order, after -w and -l. Names
                          are quoted for you: -c 'Name,Model ID'. Implies -d
@@ -1494,7 +1535,33 @@ fi
 # doc_tables lists a family read through the same checks doc_reader and doc_table make,
 # without reading the events (panduck test/sql/format_families.test), so its refusal is
 # panduck's own "needs <ext>: INSTALL <ext> FROM community; LOAD <ext>" line.
-if [[ -n $fam_fmt ]]; then
+#
+# transcript is NOT read through panduck (decision b5194cf9: the families leave panduck,
+# duckeye calls each extension). duckeye calls quackie_stack's read_session itself, after
+# loading markdown and duck_block_utils, which read_session's turns need: through panduck
+# with only panduck loaded, every transcript read was a Catalog Error (exit 1, measured at
+# 8bd4bf4 on panduck 0b76514). log stays on panduck's route for now; it moves next.
+# quackie_stack is not on the community repository, so the refusal says so.
+fam_runtime=
+if [[ $fam_fmt == transcript* ]]; then
+  fam_runtime=${fam_fmt#transcript}; fam_runtime=${fam_runtime#:}; fam_runtime=${fam_runtime:-auto}
+  duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql quackie_stack)" >/dev/null 2>&1 ||
+    die "-f $fam_fmt needs quackie_stack, which is not installed (the community repository does not serve it): build it from teaguesterling/duckdb_quackie_stack and INSTALL it from the file" 2
+  # A file with no session in it (empty, or no line a session event) rendered as one blank
+  # line and exit 0 (#65 review F2). quackie_stack b16472a reads such a file as zero rows;
+  # f8a2607 raises for a file of only non-JSON lines. Both are exit 1 and one line that
+  # names the file; a raise keeps its own first line, so an unknown runtime still says so.
+  fam_name=$f; [[ -n ${from_stdin:-} ]] && fam_name='standard input'
+  fam_rc=0
+  fam_n=$(duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql markdown duck_block_utils quackie_stack)
+    SELECT count(*) FROM (SELECT 1 FROM read_session('$(q "$f")', runtime := '$(q "$fam_runtime")', filename := false) LIMIT 1);" \
+    2>"$tmp/family.err") || fam_rc=$?
+  if (( fam_rc != 0 )); then
+    fam_why=$(grep -m1 -v '^[[:space:]]*$' "$tmp/family.err")
+    die "$fam_name: no session events (${fam_why:-quackie_stack could not read it})"
+  fi
+  [[ $fam_n == 0 ]] && die "$fam_name: no session events (empty, or no line is a $fam_runtime session event)"
+elif [[ -n $fam_fmt ]]; then
   fam_rc=0
   fam_out=$(duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql panduck)
     SELECT count(*) FROM duckdb_functions() WHERE function_name = 'panduck_reader_families';
@@ -1503,6 +1570,10 @@ if [[ -n $fam_fmt ]]; then
   [[ $fam_has == 0 ]] &&
     die "-f $fam_fmt needs a panduck with format families (panduck_reader_families); run \`duckeye --update\`" 2
   if (( fam_rc != 0 )); then
+    # No panduck installed at all: DuckDB's LOAD says 'Extension ".../panduck.duckdb_extension"
+    # not found' (#61 F1, measured). The same missing piece as an old panduck, so exit 2.
+    grep -q 'panduck\.duckdb_extension" not found' "$tmp/family.err" &&
+      die "-f $fam_fmt needs panduck, which is not installed; run \`duckeye --update\`" 2
     fam_err=$(grep -m1 -o 'panduck: .*' "$tmp/family.err")
     [[ $fam_err == *' needs '*': INSTALL '* ]] && die "${fam_err%\"*}" 2
     die "${fam_err:-$(cat "$tmp/family.err")}" 1
@@ -2100,7 +2171,10 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
                        exts="sitting_duck" ;;
     # The family's event table, all of its columns: logs are tabular already, and -w
     # filters them (design decision 9).
-    log|transcript)    from="doc_table('$src', 1, format := '$(q "$fam_fmt")')"; exts="panduck" ;;
+    log)               from="doc_table('$src', 1, format := '$(q "$fam_fmt")')"; exts="panduck" ;;
+    # quackie_stack's own rows, called directly (decision b5194cf9; see the probe).
+    transcript)        from="read_session('$src', runtime := '$(q "$fam_runtime")', filename := false)"
+                       exts="markdown duck_block_utils quackie_stack" ;;
     *)                 die "unknown format for -d: $fmt" ;;
   esac
 
@@ -2800,11 +2874,28 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
       doc="SELECT flatten(list(blocks)) AS blocks FROM ast_to_blocks_list('$src'${ast_lang:+, language := '$(q "$ast_lang")'})"
     fi ;;
   .family)
-    # log and transcript: panduck reads the family (doc_reader format := 'log:X'), and
-    # reaches duck_hunt or quackie_stack itself. The probe above already refused a
-    # panduck without family rows and a missing extension.
-    exts="panduck"
-    doc="SELECT list(b) AS blocks FROM doc_reader('$src', format := '$(q "$fam_fmt")') b" ;;
+    # log: panduck reads the family (doc_reader format := 'log:X') and reaches duck_hunt
+    # itself; the probe above refused a panduck without family rows. transcript: duckeye
+    # calls quackie_stack's read_session (see the probe). Each LOAD is its own statement,
+    # before the SELECT, so read_session and the markdown parser it calls are bound.
+    # read_session returns its rows in no fixed order (3 transcript cases failed on
+    # panduck main), so the transcript list is put in element_order before rendering.
+    fam_order=''
+    if [[ -n $fam_runtime ]]; then
+      exts="markdown duck_block_utils quackie_stack"
+      fam_rows="SELECT kind, element_type, content, level, encoding, attributes, element_order
+        FROM read_session('$src', runtime := '$(q "$fam_runtime")', filename := false)"
+      fam_order=' ORDER BY b.element_order'
+    else
+      exts="panduck"
+      fam_rows="SELECT * FROM doc_reader('$src', format := '$(q "$fam_fmt")')"
+    fi
+    doc="SELECT list(b$fam_order) AS blocks FROM ($fam_rows) b"
+    # The renderers print content only; the facts go into it (group "family").
+    if [[ $out_fmt == ansi || $out_fmt == text ]]; then
+      premacro+=$DUCKEYE_SQL_FAMILY
+      doc="SELECT duckeye_family_marks(list(b$fam_order)) AS blocks FROM ($fam_rows) b"
+    fi ;;
   *.docx|*.odt|*.epub|*.org|*.tex|*.rtf|*.textile|*.mediawiki|*.ipynb)
     # panduck reads these natively: no pandoc(1) process, no AST round-trip through
     # a pipe, and no dependency on duck_block_utils' deprecated pandoc_ast_to_blocks.

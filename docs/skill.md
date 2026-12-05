@@ -15,7 +15,7 @@ AI models typically consume excessive context tokens when dumping full files int
 7. **Semantic Re-Ranking (`-R`, experimental)**: Evaluates candidate AST nodes or sections over one HTTP endpoint: a cross-encoder (`Qwen3-Reranker-0.6B`) or an embeddings server (`Qwen3-Embedding-0.6B`).
 8. **Machine-Readable JSON (`--json`)**: Emits structured JSON arrays with scores and line numbers for downstream agent tool pipelines.
 
-For the comprehensive progressive extraction guide, see [`AGENTS.md`](../AGENTS.md).
+For the comprehensive progressive extraction guide, see [`AGENTS.md`](https://github.com/teaguesterling/duckeye/blob/main/AGENTS.md).
 
 ---
 

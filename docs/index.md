@@ -37,6 +37,6 @@ duckeye -S "Chlorophyll" wikipedia.zim
 
 * **No Heavy Dependencies**: A single, clean, standalone Bash script. No Electron, no heavyweight Python runtime dependencies, and no compile step.
 * **DuckDB Foundation**: Leans on DuckDB's fast columnar engine, native block extensions (`duck_block_utils`, `markdown`, `webbed`, `zim`, `pdf`), and official/community data readers.
-* **Progressive Disclosure**: Quickly outline documents (`-t`), jump directly to target sections (`-S`), or search for keywords (`-s`) without manual scrolling.
+* **Progressive Disclosure**: Quickly outline documents (`-T`), jump directly to target sections (`-S`), or search for keywords (`-s`) without manual scrolling.
 * **Universal Data Inspection**: Tabular data, configs, and archives viewable with one tool (`-d`), with built-in summarization (`-z`) and sparkline profiling (`-Z`).
 * **AI Agent Ready**: Comes with first-class AI agent integration (`skills/duckeye/SKILL.md`) for Antigravity, Claude Code, and OpenCode.

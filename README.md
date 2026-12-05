@@ -149,7 +149,7 @@ and sniffing has to look at the first bytes without consuming them.
 
 ## Navigating instead of scrolling
 
-`-t` prints the outline, one heading per line, indented by depth. It's plain text with no
+`-T` prints the outline, one heading per line, indented by depth. It's plain text with no
 escape sequences, so it pipes straight back into `-S`:
 
 ```console
@@ -567,6 +567,8 @@ no `list_item` for `-Q li` to find. That is a property of the file, not the quer
 
 ## Code & Document Intelligence (Natural Language & Semantic Re-ranking)
 
+> **Experimental.** `-F` and `-R`: their flags, settings and requests can change.
+
 `duckeye` provides local, decoupled machine learning capabilities for semantic code and document discovery:
 1. **Natural language AST and selector compilation (`--find`)** via lightweight local compiler models (`qwen3.5-0.8b-astcss`).
 2. **Local cross-encoder semantic re-ranking (`-R, --rank`)** via `Qwen3-Reranker-0.6B`, scoring matching candidates and filtering noise with score thresholds (`--threshold`) and top-k limits (`--top-k`).
@@ -833,7 +835,7 @@ man page support was removed.
 | `.zim`, `zim://…` | [`zim`](https://github.com/teaguesterling/duckdb_zim) (handles HTML, markdown, and embedded PDFs) |
 | `.py` `.rs` `.go` `.c` `.cpp` `.js` `.ts` `.java` `.kt` `.cs` `.swift` `.rb` `.php` `.lua` `.r` `.sh` `.zig` `.dart` `.sql` `.gql` `.tf` `.css` (27 languages) | [`sitting_duck`](https://github.com/teaguesterling/duckdb_sitting_duck) (Tree-sitter AST to duck_blocks); from sitting_duck v1.20.0 a file is cut at each definition, with a heading for each: `-t blocks` holds every byte of the file, and `-t text` and `-t md` show the file split at each definition |
 | `.docx` `.odt` `.epub` `.org` `.tex` `.rtf` `.textile` `.mediawiki` `.ipynb` | `panduck` extension — read natively, no `pandoc(1)`; `.ipynb` expands its markdown cells through `markdown`, and marks cells with `source_type` rather than pandoc's `cell markdown` class names |
-| `.rst` | `pandoc(1)` — panduck reads it, but leaves footnote markers literal with unlinked bodies (panduck#85 part 1) |
+| `.rst` | `panduck` extension (`read_rst_blocks`), no `pandoc(1)`; some RST constructs are lost (see [No `pandoc` dependency](#no-pandoc-dependency)) |
 | anything DuckDB reads, under `-d` | parquet, csv, json, yaml, toml, xlsx, pdf, zip, git, lines, ast, … |
 | standard input | sniffed (magic bytes, doctypes, shebangs), or named with `-f` |
 
@@ -858,8 +860,8 @@ it to `DUCKEYE_EXTS`.
                        list > list_item -- HTML type names are accepted as aliases
                        YAML and JSON: #key picks a key, e.g. #strength (a bare word matches nothing) --
                          each match prints its own key and value
--F, --find QUERY       natural language query compiled to ASTCSS or document selector
--R, --rank EXPR        re-rank matching sections or code blocks with a cross-encoder
+-F, --find QUERY       (experimental) natural language query compiled to ASTCSS or document selector
+-R, --rank EXPR        (experimental) re-rank matching sections or code blocks with a cross-encoder
     --threshold SCORE  minimum acceptable rank score cutoff (default: 0.0 with --top-k, else 0.70)
     --top-k N          limit output to top N highest-scoring results
     --dialect LANG     dialect hint for ASTCSS compilation (auto, python, rust, cpp, etc.)

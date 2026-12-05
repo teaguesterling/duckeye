@@ -23,13 +23,14 @@ usage: duckeye [OPTION]... [FILE]
 | `-T` | `--toc` | Print table of contents / outline, indented by level |
 | `-S` | `--section NAME`| Print only the section whose heading matches NAME |
 | `-s` | `--search TEXT` | Search and print only innermost sections matching TEXT |
-| `-Q` | `--select SEL` | Query by CSS selector — code (`.func`, `.class#Name`) or documents (`heading`, `h2`, `li`, `code[language=sh]`) |
-| `-F` | `--find QUERY` | Natural language query compiled to ASTCSS or document selector |
-| `-R` | `--rank EXPR` | Re-rank matching sections or code blocks with a cross-encoder |
+| `-Q` | `--select SEL` | Query by CSS selector — code (`.func`, `.class#Name`) or documents (`heading`, `h2`, `li`, `code[language=sh]`). In YAML and JSON, `#key` picks a key (`#strength`) |
+| `-F` | `--find QUERY` | **Experimental.** Natural language query compiled to ASTCSS or document selector. Its flags, settings and requests can change |
+| `-R` | `--rank EXPR` | **Experimental.** Re-rank matching sections or code blocks with a cross-encoder. Its flags, settings and requests can change |
 | | `--threshold SCORE` | Minimum acceptable rank score cutoff (default: `0.0` with `--top-k`, else `0.70`) |
 | | `--top-k N` | Limit output to top N highest-scoring results |
 | | `--dialect LANG` | Dialect hint for ASTCSS compilation (`auto`, `python`, `rust`, `cpp`, `bash`, etc.) |
 | | `--json` | Emit machine-readable JSON array |
+| | `--reader` | Reading mode: drop page chrome (header, nav, aside, footer, and all outside `<main>` or the `<article>`s). Keep only the title, author and description from the page metadata |
 | | `--sheet FILE` | Apply a DCS style sheet (dmb) to the document's blocks, after `--reader` and before `-T`, `-S`, `-s`, `-Q` and `-t`. Exit 64: missing, not a regular file, or unreadable by permission. Exit 1: not UTF-8 or DuckDB cannot read it. Refused (64) with a second `--sheet`, `-d`, `-r`, `-z`, `-Z`, `-x`, `-E`, `-w`, `-c`, a data file, an archive listing, `-R` on code. See the README |
 | `-d` | `--data` | Read file as a data table (auto for parquet, csv, json, yaml, toml, xlsx, ...). Piped, emits JSONL |
 | `-D` | `--document` | Undo an earlier `-d`. Data files still route to data — use `-f` to name a document reader |
@@ -38,8 +39,8 @@ usage: duckeye [OPTION]... [FILE]
 | `-Z` | `--profile` | Smart column profile with sparklines & category frequencies |
 | `-i` | `--input FILE` | Input file; same as giving FILE positionally. Both is an error |
 | `-o` | `--output FILE` | Write to FILE instead of stdout. **Names a FILE, not a format** — use `-t` |
-| `-t` | `--to FMT` | Output format: `ansi` (default), `text`, `md`, `html`, `pandoc`, `blocks` |
-| `-f` | `--from FMT` | Override format detection, or name the DuckDB reader under `-d` |
+| `-t` | `--to FMT` | Output format for a document: `ansi` (default), `text`, `md`, `html`, `pandoc`, `blocks`. Under `-d`, `-z` or `-Z`, a DuckDB writer: `box`, `csv`, `tsv`, `json`, `jsonl`, `md`, `html`, `latex`, `line`, `list`, `ascii`, `column`, `table`, `insert`, `quote`. Not for `-T` |
+| `-f` | `--from FMT` | Override format detection, or name the DuckDB reader under `-d`. `FAMILY:SUB` names a reader family: `ast:LANG`, `log[:FORMAT]`, `transcript[:RUNTIME]`, `doc:FMT`, `data:FMT`. See [Format families](formats.md#format-families) |
 | `-w` | `--where EXPR` | SQL `WHERE` expression for filtering; implies data mode |
 | `-c` | `--columns A,B` | Keep only these columns, in order, after `-w` and `-l`. Each name is quoted for you (`-c 'Name,Model ID'`); implies data mode |
 | `-x` | `--as-data` | Read a selection (`-Q`, `-E`) as data: a lone table block, or a `csv`/`tsv`/`json`/`jsonl` code block, becomes its rows. With no selection, reads the document's only table, or else its only embedded data block |
@@ -49,6 +50,8 @@ usage: duckeye [OPTION]... [FILE]
 | | `--color WHEN` | Color handling: `auto` (default), `always`, `never` |
 | | `--init` | Install DuckDB extensions and exit |
 | | `--update` | Update DuckDB extensions and duckeye script, then exit |
+| | `--emit-sql` | Print duckeye's SQL macros, grouped by the extensions each group needs, then exit |
+| `-V` | `--version` | Print duckeye's version, then exit |
 | `-h` | `--help` | Show help message |
 
 ---
@@ -61,13 +64,17 @@ usage: duckeye [OPTION]... [FILE]
 | `DUCKEYE_EXTS` | `""` | Extra DuckDB extensions to `LOAD` on startup |
 | `DUCKEYE_PAGER`| `less -R` | Pager binary executed when `-p` is active |
 | `DUCKEYE_OFFICIAL` | `http aws excel` | Official extensions installed by `--init` |
-| `DUCKEYE_COMMUNITY` | `duck_block_utils markdown webbed zim pdf yaml toml read_lines duck_tails zipfs textplot sitting_duck panduck dmb` | Community extensions installed by `--init` |
+| `DUCKEYE_COMMUNITY` | `duck_block_utils markdown webbed zim pdf yaml toml read_lines duck_tails zipfs sitting_duck panduck dmb duck_hunt` | Community extensions installed by `--init` |
+| `DUCKEYE_QUERYFARM` | `textplot http_client` | Extensions `--init` installs from Query.Farm's repository, a third-party source. Set it empty to decline: `-Z` then has no sparklines, and `-F` and `-R` do not work |
+| `DUCKEYE_QUERYFARM_URL` | `https://duckdb-extensions.query.farm` | Prefix of Query.Farm's repository |
+| `DUCKEYE_AGENT` | off | Pass DuckDB's agent mode through instead of clearing it. Off by default, so the output is the same for a human and an agent. `0`, `no`, `false` and `off` read as off |
 | `DUCKEYE_THEME` | `auto` (`dark` / `light`) | Overrides terminal color scheme (default: probes OSC 11 with 50ms timeout) |
 | `DUCKEYE_LLM_ENDPOINT` | `http://localhost:11434` | HTTP server for `-F`. A URL with `/v1` is OpenAI-shaped (`/chat/completions`); anything else is Ollama-shaped (`/api/generate`) |
 | `DUCKEYE_LLM_MODEL` | `qwen3.5-0.8b-astcss` / `default` | Model identifier for natural language discovery compilation (`-F`) |
 | `DUCKEYE_LLM_KEY` / `DUCKEYE_API_KEY` | `""` | Bearer token for `-F` and `-R`. Goes only to an endpoint you set: a default gets no key |
 | `DUCKEYE_RERANK_ENDPOINT` | `http://localhost:8001` | HTTP endpoint for cross-encoder (`/v1/rerank`) or embedding similarity (`/v1/embeddings`) |
 | `DUCKEYE_RERANK_MODEL` | `Qwen3-Reranker-0.6B` / `Qwen/Qwen3-Embedding-0.6B` | Model identifier for cross-encoder scoring or dense vector embeddings |
+| `DUCKEYE_LOCAL_HOSTS` | `""` | Host patterns that count as local, so a key sent over `http://` to them gets no warning. Globs, split by spaces or commas, case-insensitive: `'*.home.arpa box.invalid'` |
 | `COLUMNS` | `auto` (from `tput cols`) | Overrides terminal column width for table rendering and profiling |
 | `NO_COLOR` | `""` | Standard convention: when set, disables ANSI color output |
 
@@ -81,5 +88,5 @@ The old socket, `DUCKEYE_LLM_API` and `DUCKEYE_TIINY_HOST` settings are gone. Wi
 |---|---|
 | `0` | Success |
 | `1` | General error (no section match, unreadable file, SQL error) |
-| `2` | Unsupported format, or a needed extension does not load |
+| `2` | Unsupported format, or a needed extension does not load or is too old (for example `-f log` with panduck v0.15.0) |
 | `64` | Command line usage error (invalid flag or argument) |

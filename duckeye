@@ -704,10 +704,34 @@ q() { printf '%s' "${1//\'/\'\'}"; }
 # them; stdout can be large, so `cat` takes it in blocks. Measured: a 2 MB stdout takes
 # 0.33 s, where `read -d ''` alone took 2.6 s. Trailing newlines are kept; NUL bytes
 # are not (bash cannot hold them).
+#
+# Ctrl-C or SIGTERM during cap: this shell is in `read`, not in `wait`, so without a
+# trap it dies and leaves duckdb and the subshells running. cap_stop stops them first.
 cap() {
   local _o _r
+  trap cap_stop INT TERM
   { IFS= read -rd '' cap_err; IFS= read -rd '' cap_rc; cap_out=$(cat; printf .); cap_out=${cap_out%.}; } < <(
     { _o=$("$@"; _r=$?; printf .; exit $_r); _r=$?; printf '\0%s\0%s' "$_r" "${_o%.}"; } 2>&1)
+  trap - INT TERM
+}
+
+# cap_stop: TERM every process this shell started (duckdb, the subshells), KILL any
+# still there after 1 s, wait for them, and exit 130 with no output.
+cap_stop() {
+  trap '' INT TERM
+  local _p _i _all=()
+  _cap_tree() { local c; for c in $(pgrep -P "$1"); do _all+=("$c"); _cap_tree "$c"; done; }
+  _cap_tree $$
+  ((${#_all[@]})) || exit 130
+  kill -TERM "${_all[@]}" 2>/dev/null
+  for _i in 1 2 3 4 5 6 7 8 9 10; do
+    for _p in "${_all[@]}"; do kill -0 "$_p" 2>/dev/null && break; _p=; done
+    [[ -z $_p ]] && break
+    sleep 0.1
+  done
+  kill -KILL "${_all[@]}" 2>/dev/null
+  wait 2>/dev/null
+  exit 130
 }
 
 # True when every sitting_duck in duckdb's default extension folder reports a release

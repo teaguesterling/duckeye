@@ -144,7 +144,8 @@ Which code views carry positions (2026-11-10; the two sitting_duck rows updated 
 
 | View | Built by | `start_line` on blocks | `-n` |
 |---|---|---|---|
-| plain code view | duckeye (`duckeye_code_at`) | yes | numbers |
+| plain code view, one file | sitting_duck `ast_to_blocks_list` style `'source'` from v1.20.0; before, duckeye `duckeye_code_at` (one block) | yes (measured on v1.20.0 at 4661c044, and on v1.19.0) | numbers |
+| plain code view, a glob or an empty file | duckeye (`duckeye_code_at`) | yes | numbers |
 | `-Q` statement match | duckeye (`duckeye_code_at` + `duckeye_source_lines`) | yes | numbers |
 | `-Q '.func'` / `'.class'` | sitting_duck `ast_to_blocks_from` | from v1.19.0; no before | numbers from v1.19.0; refuses before |
 | `-S`/`-s` on code | sitting_duck `ast_to_blocks_list` | from v1.19.0; no before | numbers from v1.19.0; refuses before |
@@ -152,6 +153,11 @@ Which code views carry positions (2026-11-10; the two sitting_duck rows updated 
 | `-R --json` candidates | duckeye `rerank_candidates` | as `start_line`/`end_line` fields | n/a. Its `content` still has the dedent bug |
 
 The sitting_duck ask is in `docs/briefs/2026-11-10-sitting-duck-block-positions.md`.
+
+Style `'source'` (v1.20.0) is found by a probe, `sd_has_source`: one extra duckdb
+process (about 0.45 s), run once, and only for a whole code file view. `-T`, `-S`, `-s`
+and `-Q` keep style `'outline'`: their units are definitions, and `'source'` puts the
+comment lines above a definition into the tile before it.
 
 ### `duckeye_toc_text(blocks)` and `duckeye_toc_json(blocks)`: table macros
 

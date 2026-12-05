@@ -537,6 +537,21 @@ duckeye_load_sql() {
   printf '%s' "$out"
 }
 
+# sd_has_source -- the loaded sitting_duck has ast_to_blocks style 'source' (v1.20.0).
+# Before v1.20.0 that style is "unknown style 'source'", so this asks for it on a tiny
+# file: the feature, not the version (a local build reports its commit). SQL cannot
+# catch the error, so the probe is its own duckdb process, about 0.45 s measured, and
+# only a whole code file view pays it, once per run.
+sd_has_source() {
+  if [[ -z ${_sd_source-} ]]; then
+    printf 'x = 1\n' >"$tmp/sd_probe.py"
+    _sd_source=no
+    duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql sitting_duck)
+SELECT count(*) FROM ast_to_blocks_list('$tmp/sd_probe.py', style := 'source');" >/dev/null 2>&1 && _sd_source=yes
+  fi
+  [[ $_sd_source == yes ]]
+}
+
 # pdf and textplot are extensions a DuckDB version can be without, and dmb is one only
 # --sheet needs. They are checked before the query, so the user gets a line that names the extension, then one
 # line of DuckDB's own reason: "no build" and "not installed" both end up here.
@@ -2729,6 +2744,17 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
       doc="SELECT flatten(list(CASE WHEN n > 1 THEN list_concat([duck_block_heading(file_path, 1)], duckeye_code_at(language, peek, start_line))
                               ELSE duckeye_code_at(language, peek, start_line) END ORDER BY file_path)) AS blocks
 FROM (SELECT *, count(*) OVER () AS n FROM __ast WHERE depth = 0)"
+      # One file, when sitting_duck has style 'source' (v1.20.0): the same bytes, cut into
+      # whole-line code blocks with a heading for each definition, so the reader can
+      # navigate the file. Each block carries start_line, so -n still numbers file lines.
+      # An empty file gives no blocks; coalesce keeps today's one empty block for it.
+      # A file 'source' cannot read (not UTF-8) fails with DuckDB's own error, as
+      # read_ast does on this route without it. A glob keeps one block per file.
+      if [[ $src != *[*?]* ]] && sd_has_source; then
+        doc="SELECT coalesce(
+  (SELECT blocks FROM ast_to_blocks_list('$src'${ast_lang:+, language := '$(q "$ast_lang")'}, style := 'source', include_metadata := false)),
+  (SELECT duckeye_code_at(language, peek, start_line) FROM __ast WHERE depth = 0)) AS blocks"
+      fi
     else
       premacro+="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src'$ast_lang_arg, peek := 'full');
 CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "

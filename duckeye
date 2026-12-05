@@ -320,6 +320,9 @@ EOF
 #   Attributes keep the facts for html and -t blocks. Not carried: event_id (order),
 #   structured_data, fingerprint, similarity_score, pattern_id, event_type.
 #   group/scope/unit are attributes of the event, not headings (record 22a8cca3).
+#   Not in --emit-sql: CREATE binds read_duck_hunt_log, so the script would fail in a
+#   bare duckdb (measured: the three --emit-sql cases failed), and the macro is a
+#   stopgap until duck_hunt ships read_duck_hunt_blocks.
 IFS= read -r -d '' DUCKEYE_SQL_LOG <<'EOF' || :
 CREATE OR REPLACE MACRO duckeye_log_blocks(src, fmt) AS TABLE
 WITH ev AS (
@@ -383,8 +386,7 @@ emit_sql() {
   printf -- '-- group: blocks\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_BLOCKS"
   printf -- '-- group: toc\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_TOC"
   printf -- '-- group: notes\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_NOTES"
-  printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_FAMILY"
-  printf -- '-- group: log\n-- needs: duck_hunt\n%s' "$DUCKEYE_SQL_LOG"
+  printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_FAMILY"
 }
 
 usage() {

@@ -6,7 +6,7 @@
 
 ## 1. Data Table Mode (`-d`)
 
-`-r, --raw` bypasses prose block rendering and displays data files using DuckDB's box renderer:
+`-d, --data` bypasses prose block rendering and displays data files using DuckDB's box renderer. `-r, --raw` is a deprecated alias for `-d` and prints a warning:
 
 ```console
 $ duckeye -d data.parquet
@@ -27,9 +27,26 @@ $ duckeye -w "author_name = 'Teague Sterling'" .git
 $ duckeye -w "category IN ('tools', 'hardware')" catalog.csv
 ```
 
-### Limiting Output (`-n`)
+### Choosing columns (`-c`) and limiting output (`-l`)
+
+`-c` keeps only the named columns, in that order. `-l` caps the row count.
+`-l` was `-n` before 0.26. `-n` now numbers code lines, and `-n 5` on a data file exits 64.
+
 ```console
-$ duckeye -d -l 10 huge_dataset.parquet
+$ duckeye -w "category = 'tools' AND price > 1000" -c id,price -l 3 products.parquet
+┌────┬─────────┐
+│ id │  price  │
+├────┼─────────┤
+│ 30 │ 1073.99 │
+│ 33 │ 1184.99 │
+│ 36 │ 1295.99 │
+└────┴─────────┘
+```
+
+The examples on this page use `products.parquet`, which you can make with DuckDB:
+
+```bash
+duckdb -c "COPY (SELECT range+1 AS id, ['electronics','groceries','tools'][range%3+1] AS category, round((range*37%1300)+0.99,2) AS price, DATE '2026-01-01' + (range%365)::INT AS created_date, range%7<>0 AS in_stock FROM range(1000)) TO 'products.parquet'"
 ```
 
 ---
@@ -40,13 +57,15 @@ $ duckeye -d -l 10 huge_dataset.parquet
 
 ```console
 $ duckeye -z products.parquet
-┌─────────────┬─────────────┬─────────┬─────────┬───────────────┬───────────┬───────────┬─────────┬───────┬─────────────────┐
-│ column_name │ column_type │   min   │   max   │ approx_unique │    avg    │    std    │   q50   │ count │ null_percentage │
-├─────────────┼─────────────┼─────────┼─────────┼───────────────┼───────────┼───────────┼─────────┼───────┼─────────────────┤
-│ id          │ BIGINT      │ 1       │ 1000    │ 1000          │ 500.5     │ 288.8     │ 500     │ 1000  │ 0.00            │
-│ category    │ VARCHAR     │ electro │ tools   │ 3             │ NULL      │ NULL      │ NULL    │ 1000  │ 0.00            │
-│ price       │ DOUBLE      │ 0.99    │ 1299.99 │ 850           │ 45.20     │ 112.4     │ 24.50   │ 980   │ 2.00            │
-└─────────────┴─────────────┴─────────┴─────────┴───────────────┴───────────┴───────────┴─────────┴───────┴─────────────────┘
+┌──────────────┬───────────────┬─────────────┬────────────┬───────────────┬─────────────────────┬────────────────────┬────────────┬────────────┬────────────┬───────┬─────────────────┐
+│ column_name  │  column_type  │     min     │    max     │ approx_unique │         avg         │        std         │    q25     │    q50     │    q75     │ count │ null_percentage │
+├──────────────┼───────────────┼─────────────┼────────────┼───────────────┼─────────────────────┼────────────────────┼────────────┼────────────┼────────────┼───────┼─────────────────┤
+│ id           │ BIGINT        │ 1           │ 1000       │ 977           │ 500.5               │ 288.8194360957494  │ 250        │ 500        │ 750        │ 1000  │ 0.00            │
+│ category     │ VARCHAR       │ electronics │ tools      │ 3             │ NULL                │ NULL               │ NULL       │ NULL       │ NULL       │ 1000  │ 0.00            │
+│ price        │ DECIMAL(22,2) │ 0.99        │ 1299.99    │ 975           │ 645.19              │ 375.94493558843766 │ 319.57     │ 640.29     │ 971.12     │ 1000  │ 0.00            │
+│ created_date │ DATE          │ 2026-01-01  │ 2026-12-31 │ 375           │ 2026-06-19 04:12:00 │ NULL               │ 2026-03-25 │ 2026-06-16 │ 2026-09-07 │ 1000  │ 0.00            │
+│ in_stock     │ BOOLEAN       │ false       │ true       │ 2             │ NULL                │ NULL               │ NULL       │ NULL       │ NULL       │ 1000  │ 0.00            │
+└──────────────┴───────────────┴─────────────┴────────────┴───────────────┴─────────────────────┴────────────────────┴────────────┴────────────┴────────────┴───────┴─────────────────┘
 ```
 
 ---
@@ -78,25 +97,23 @@ $ duckeye -z products.parquet
 * **All Columns**: Calculates exact `non_null` and `null_pct`.
 
 ```console
-$ duckeye -Z products.parquet
-┌──────────────┬──────────────────────┬──────────┬──────────┬───────────────┬──────────────────────┬────────────────────────────────────────────────────────┐
-│    column    │         type         │ non_null │ null_pct │ approx_unique │     distribution     │                        summary                         │
-├──────────────┼──────────────────────┼──────────┼──────────┼───────────────┼──────────────────────┼────────────────────────────────────────────────────────┤
-│ id           │ BIGINT               │ 1000     │ 0.0%     │ 1000          │ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ │ min: 1, avg: 500.5, max: 1000                          │
-│ category     │ VARCHAR              │ 1000     │ 0.0%     │ 3             │                      │ electronics (40.0%), groceries (40.0%), tools (20.0%)  │
-│ price        │ DOUBLE               │ 980      │ 2.0%     │ 850           │ ██                ▄▄ │ min: 0.99, avg: 45.20, max: 1299.99                    │
-│ created_date │ DATE                 │ 1000     │ 0.0%     │ 365           │ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ │ min: 2026-01-01, max: 2026-12-31 (364 days)            │
-│ in_stock     │ BOOLEAN              │ 1000     │ 0.0%     │ 2             │                      │ true (85.0%), false (15.0%)                            │
-│ tags         │ VARCHAR[]            │ 1000     │ 0.0%     │ 45            │ ██                   │ len min: 1, avg: 2.3, max: 5, e.g. ['sale', 'new']     │
-│ attrs        │ MAP(VARCHAR, BIGINT) │ 1000     │ 0.0%     │ 12            │ ██                   │ entries min: 1, max: 3, e.g. {rating=5}                │
-└──────────────┴──────────────────────┴──────────┴──────────┴───────────────┴──────────────────────┴────────────────────────────────────────────────────────┘
+$ COLUMNS=120 duckeye -Z products.parquet
+┌──────────────┬───────────────┬──────────┬──────────┬───────────────┬──────────────────────┬──────────────────────────────────────────────────────┐
+│    column    │     type      │ non_null │ null_pct │ approx_unique │     distribution     │                       summary                        │
+├──────────────┼───────────────┼──────────┼──────────┼───────────────┼──────────────────────┼──────────────────────────────────────────────────────┤
+│ id           │ BIGINT        │ 1000     │ 0.0%     │ 1000          │ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ │ min: 1, avg: 500.5, max: 1000                        │
+│ category     │ VARCHAR       │ 1000     │ 0.0%     │ 3             │                      │ electro... (33.4%), groceries (33.3%), tools (33.3%) │
+│ price        │ DECIMAL(22,2) │ 1000     │ 0.0%     │ 1000          │ ████████▃▃▅▅  ▃▃▂▂▃▃ │ min: 0.99, avg: 645.19, max: 1299.99                 │
+│ created_date │ DATE          │ 1000     │ 0.0%     │ 365           │ ██▇▇██▇▇▇▇██▇▇▃▃     │ min: 2026-01-01, max: 2026-12-31 (364 days)          │
+│ in_stock     │ BOOLEAN       │ 1000     │ 0.0%     │ 2             │                      │ true (85.7%), false (14.3%)                          │
+└──────────────┴───────────────┴──────────┴──────────┴───────────────┴──────────────────────┴──────────────────────────────────────────────────────┘
 ```
 
 ### Profiling Filtered Subsets
 Combine `-Z` with `-w` to profile specific partitions:
 
 ```console
-$ duckeye -Z -w "category = 'electronics'" products.parquet
+$ duckeye -Z -w "category = 'tools'" products.parquet
 ```
 
 ---

@@ -1546,6 +1546,20 @@ if [[ $fam_fmt == transcript* ]]; then
   fam_runtime=${fam_fmt#transcript}; fam_runtime=${fam_runtime#:}; fam_runtime=${fam_runtime:-auto}
   duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql quackie_stack)" >/dev/null 2>&1 ||
     die "-f $fam_fmt needs quackie_stack, which is not installed (the community repository does not serve it): build it from teaguesterling/duckdb_quackie_stack and INSTALL it from the file" 2
+  # A file with no session in it (empty, or no line a session event) rendered as one blank
+  # line and exit 0 (#65 review F2). quackie_stack b16472a reads such a file as zero rows;
+  # f8a2607 raises for a file of only non-JSON lines. Both are exit 1 and one line that
+  # names the file; a raise keeps its own first line, so an unknown runtime still says so.
+  fam_name=$f; [[ -n ${from_stdin:-} ]] && fam_name='standard input'
+  fam_rc=0
+  fam_n=$(duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql markdown duck_block_utils quackie_stack)
+    SELECT count(*) FROM (SELECT 1 FROM read_session('$(q "$f")', runtime := '$(q "$fam_runtime")', filename := false) LIMIT 1);" \
+    2>"$tmp/family.err") || fam_rc=$?
+  if (( fam_rc != 0 )); then
+    fam_why=$(grep -m1 -v '^[[:space:]]*$' "$tmp/family.err")
+    die "$fam_name: no session events (${fam_why:-quackie_stack could not read it})"
+  fi
+  [[ $fam_n == 0 ]] && die "$fam_name: no session events (empty, or no line is a $fam_runtime session event)"
 elif [[ -n $fam_fmt ]]; then
   fam_rc=0
   fam_out=$(duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql panduck)

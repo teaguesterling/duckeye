@@ -1502,7 +1502,19 @@ fi
 # doc_tables lists a family read through the same checks doc_reader and doc_table make,
 # without reading the events (panduck test/sql/format_families.test), so its refusal is
 # panduck's own "needs <ext>: INSTALL <ext> FROM community; LOAD <ext>" line.
-if [[ -n $fam_fmt ]]; then
+#
+# transcript is NOT read through panduck (decision b5194cf9: the families leave panduck,
+# duckeye calls each extension). duckeye calls quackie_stack's read_session itself, after
+# loading markdown and duck_block_utils, which read_session's turns need: through panduck
+# with only panduck loaded, every transcript read was a Catalog Error (exit 1, measured at
+# 8bd4bf4 on panduck 0b76514). log stays on panduck's route for now; it moves next.
+# quackie_stack is not on the community repository, so the refusal says so.
+fam_runtime=
+if [[ $fam_fmt == transcript* ]]; then
+  fam_runtime=${fam_fmt#transcript}; fam_runtime=${fam_runtime#:}; fam_runtime=${fam_runtime:-auto}
+  duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql quackie_stack)" >/dev/null 2>&1 ||
+    die "-f $fam_fmt needs quackie_stack, which is not installed (the community repository does not serve it): build it from teaguesterling/duckdb_quackie_stack and INSTALL it from the file" 2
+elif [[ -n $fam_fmt ]]; then
   fam_rc=0
   fam_out=$(duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql panduck)
     SELECT count(*) FROM duckdb_functions() WHERE function_name = 'panduck_reader_families';
@@ -2109,7 +2121,10 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
                        exts="sitting_duck" ;;
     # The family's event table, all of its columns: logs are tabular already, and -w
     # filters them (design decision 9).
-    log|transcript)    from="doc_table('$src', 1, format := '$(q "$fam_fmt")')"; exts="panduck" ;;
+    log)               from="doc_table('$src', 1, format := '$(q "$fam_fmt")')"; exts="panduck" ;;
+    # quackie_stack's own rows, called directly (decision b5194cf9; see the probe).
+    transcript)        from="read_session('$src', runtime := '$(q "$fam_runtime")', filename := false)"
+                       exts="markdown duck_block_utils quackie_stack" ;;
     *)                 die "unknown format for -d: $fmt" ;;
   esac
 
@@ -2808,19 +2823,23 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
       doc="SELECT flatten(list(blocks)) AS blocks FROM ast_to_blocks_list('$src'${ast_lang:+, language := '$(q "$ast_lang")'})"
     fi ;;
   .family)
-    # log and transcript: panduck reads the family (doc_reader format := 'log:X'), and
-    # reaches duck_hunt or quackie_stack itself. The probe above already refused a
-    # panduck without family rows and a missing extension.
-    exts="panduck"
-    # A transcript's turns are markdown, which panduck parses through the MARKDOWN
-    # extension (parse_markdown_to_duck_blocks). Autoload is off, so without this every
-    # transcript read was exit 1, a Catalog Error (measured at 8bd4bf4 on panduck 0b76514).
-    [[ $fam_fmt == transcript* ]] && exts+=" markdown"
-    doc="SELECT list(b) AS blocks FROM doc_reader('$src', format := '$(q "$fam_fmt")') b"
+    # log: panduck reads the family (doc_reader format := 'log:X') and reaches duck_hunt
+    # itself; the probe above refused a panduck without family rows. transcript: duckeye
+    # calls quackie_stack's read_session (see the probe). Each LOAD is its own statement,
+    # before the SELECT, so read_session and the markdown parser it calls are bound.
+    if [[ -n $fam_runtime ]]; then
+      exts="markdown duck_block_utils quackie_stack"
+      fam_rows="SELECT kind, element_type, content, level, encoding, attributes, element_order
+        FROM read_session('$src', runtime := '$(q "$fam_runtime")', filename := false)"
+    else
+      exts="panduck"
+      fam_rows="SELECT * FROM doc_reader('$src', format := '$(q "$fam_fmt")')"
+    fi
+    doc="SELECT list(b) AS blocks FROM ($fam_rows) b"
     # The renderers print content only; the facts go into it (group "family").
     if [[ $out_fmt == ansi || $out_fmt == text ]]; then
       premacro+=$DUCKEYE_SQL_FAMILY
-      doc="SELECT duckeye_family_marks(list(b)) AS blocks FROM doc_reader('$src', format := '$(q "$fam_fmt")') b"
+      doc="SELECT duckeye_family_marks(list(b)) AS blocks FROM ($fam_rows) b"
     fi ;;
   *.docx|*.odt|*.epub|*.org|*.tex|*.rtf|*.textile|*.mediawiki|*.ipynb)
     # panduck reads these natively: no pandoc(1) process, no AST round-trip through

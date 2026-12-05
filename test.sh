@@ -1640,6 +1640,40 @@ else
   srccnt -t text "$TMP/src.py"
   cnt_is 1 'no style source: a whole-file view runs one duckdb process'
 fi
+# Both builds: sd_before_source, which reads sitting_duck's version from the extension
+# file's metadata footer, says "before v1.20.0" only for a readable footer whose version
+# is v1.N.x with N < 20 (or v0.x), in every file found. A missing, short or unreadable
+# file, a local build's commit, v1.20.0 or a future v2.x all read as "may have
+# 'source'": the view tries it, with the narrowed rerun, and never fails for it.
+eval "$(sed -n '/^sd_before_source() {/,/^}/p' "${DUCKEYE%% *}")"
+sdfoot() { # sdfoot DIR VERSION: a fake sitting_duck file whose footer holds VERSION
+  mkdir -p "$1/.duckdb/extensions/v2.0.1/linux_amd64"
+  python3 -c 'import sys
+f = [b""] * 8; f[3] = b"CPP"; f[4] = sys.argv[2].encode(); f[5] = b"v2.0.1"; f[6] = b"linux_amd64"; f[7] = b"4"
+open(sys.argv[1], "wb").write(b"\x7fELF" + b"\0" * 64 + b"".join(x.ljust(32, b"\0") for x in f) + b"\0" * 256)' \
+    "$1/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension" "$2"
+}
+_sdf() { # _sdf NAME WANT(yes|no) DIR
+  local got=no; HOME=$3 sd_before_source && got=yes
+  if [[ $got == "$2" ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$1"
+  else fail=$((fail+1)); printf '  FAIL %s (said %s)\n' "$1" "$got"; fi
+}
+sdfoot "$TMP/sdf/old" v1.19.0;      _sdf 'footer v1.19.0 reads as before source' yes "$TMP/sdf/old"
+sdfoot "$TMP/sdf/new" v1.20.0;      _sdf 'footer v1.20.0 tries source'          no  "$TMP/sdf/new"
+sdfoot "$TMP/sdf/commit" 4661c044f8; _sdf 'footer with a commit tries source'   no  "$TMP/sdf/commit"
+sdfoot "$TMP/sdf/v2" v2.1.0;        _sdf 'footer v2.x tries source'             no  "$TMP/sdf/v2"
+mkdir -p "$TMP/sdf/none";           _sdf 'no extension file tries source'       no  "$TMP/sdf/none"
+mkdir -p "$TMP/sdf/short/.duckdb/extensions/v2.0.1/linux_amd64"
+printf 'short' >"$TMP/sdf/short/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension"
+_sdf 'a file too short for a footer tries source' no "$TMP/sdf/short"
+sdfoot "$TMP/sdf/mixed" v1.19.0; mkdir -p "$TMP/sdf/mixed/.duckdb/extensions/v2.1.0/linux_amd64"
+cp "$TMP/sdf/commit/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension" "$TMP/sdf/mixed/.duckdb/extensions/v2.1.0/linux_amd64/"
+_sdf 'v1.19.0 beside a commit build tries source' no "$TMP/sdf/mixed"
+if (( $(id -u) != 0 )); then
+  sdfoot "$TMP/sdf/unread" v1.19.0; chmod 000 "$TMP/sdf/unread/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension"
+  _sdf 'an unreadable file tries source' no "$TMP/sdf/unread"
+  chmod 644 "$TMP/sdf/unread/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension"
+else skipping 'an unreadable file tries source' 'root reads any file'; fi
 # Both builds: a real error in a whole-file view is not retried (one duckdb process,
 # a non-zero exit), as at 958cc410.
 srccnt -f ast:nosuchlang -t text "$TMP/src.py"; _rc=$?

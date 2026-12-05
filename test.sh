@@ -1717,6 +1717,32 @@ has 'non-UTF-8 code file renders with no error' 'def g():' $DUCKEYE -t text "$TM
 printf 'x = "\xf4\x90\x80\x80"\ndef c():\n    pass\n' > "$TMP/src_above.py"
 has 'code point above U+10FFFF renders its text' 'def c():' $DUCKEYE -t text "$TMP/src_above.py"
 ok  'code point above U+10FFFF exits 0'          $DUCKEYE -t text "$TMP/src_above.py"
+# No temp directory for a run that needs no temp file (Teague, 2026-12-04: "nothing
+# should require a temporary directory"). TMPDIR names a folder that does not exist,
+# or one that cannot be written: a run on a file must work all the same, because it
+# must not try to create anything there. Each case covers one former $tmp use: the
+# output buffer, the 'source' error capture and its rerun, the sniff head and its
+# error capture, and the empty-result report.
+_nt_missing=$TMP/no-such-tmpdir
+mkdir -p "$TMP/ro-tmpdir"; chmod 555 "$TMP/ro-tmpdir"
+printf '# Sniffed Head\n\nbody text\n' > "$TMP/noext_doc"
+has 'no temp dir: code file view, TMPDIR missing'        'def c():'        env TMPDIR="$_nt_missing" $DUCKEYE -t text "$TMP/src_above.py"
+has 'no temp dir: code file view, TMPDIR read-only'      'def g():'        env TMPDIR="$TMP/ro-tmpdir" $DUCKEYE -t text "$TMP/src_latin1.py"
+has 'no temp dir: markdown view, TMPDIR missing'         'Alpha'           env TMPDIR="$_nt_missing" $DUCKEYE "$TMP/doc.md"
+has 'no temp dir: sniffed file, TMPDIR missing'          'Sniffed Head'    env TMPDIR="$_nt_missing" $DUCKEYE "$TMP/noext_doc"
+dies_with 'no temp dir: empty result still reported'     'no section matching' env TMPDIR="$_nt_missing" $DUCKEYE -S zzz_no_such_section "$TMP/doc.md"
+# Stdin CODE still spools to a temp file: sitting_duck's style 'source' re-reads the
+# file from disk (measured on v1.20.0: "style 'source' re-reads the file"), and zip
+# documents need a seekable file. Until sitting_duck reads 'source' from the rows,
+# the stdin view keeps its temp folder and must leave nothing behind.
+mkdir -p "$TMP/count-tmpdir"
+_nt_out=$(printf 'def k():\n    return 1\n' | env TMPDIR="$TMP/count-tmpdir" $DUCKEYE -f py -t text - 2>&1)
+if [[ $_nt_out == *'def k():'* && -z $(ls -A "$TMP/count-tmpdir") ]]; then
+  pass=$((pass+1)); printf '  ok   %s\n' 'stdin code view works and leaves no temp files'
+else
+  fail=$((fail+1)); printf '  FAIL %s (out %q, left %q)\n' 'stdin code view works and leaves no temp files' "${_nt_out:0:120}" "$(ls -A "$TMP/count-tmpdir")"
+fi
+chmod 755 "$TMP/ro-tmpdir"
 # -n USED to be the row limit. Reading `-n 5` as "number lines, file 5" would fail far
 # from the cause, so a bare number after -n refuses and names the new flag.
 dies_with 'old -n N names -l'  'use -l' $DUCKEYE -r -n 2 "$TMP/test_code.py"

@@ -3515,6 +3515,20 @@ transcripts() { if [[ -n $fam_on && -n $qs_on ]]; then "$@"; else skipping "$2" 
 transcripts has 'transcript: the user turn is labelled'  '[user]'$'\n\n''list the files' $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: the agent turn is labelled' '[agent]'$'\n\n''Looking now.'  $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: a tool call is set apart'   'tool: Bash'                    $DUCKEYE -f transcript:claude-code "$TMP/tool.jsonl"
+# 12. A file with no session in it is an error the user must see, not exit 0 and one
+#     blank line: an empty file, and a file of only non-JSON lines. Exit 1 and one stderr
+#     line that names the file, as for a file duckeye cannot read. quackie_stack b16472a
+#     reads both as zero rows; f8a2607 raises on the non-JSON one. Red at bdce4bd.
+: >"$TMP/empty.jsonl"
+printf 'not json at all\nnor this\n' >"$TMP/notjson.jsonl"
+transcripts exits_with 'transcript: an empty file is an error'    1 "$TMP/empty.jsonl: no session events" \
+  $DUCKEYE -f transcript:claude-code "$TMP/empty.jsonl"
+transcripts exits_with 'transcript: a non-JSON file is an error'  1 "$TMP/notjson.jsonl: no session events" \
+  $DUCKEYE -f transcript:claude-code "$TMP/notjson.jsonl"
+transcripts exits_with 'transcript: -t text on an empty file too' 1 "$TMP/empty.jsonl: no session events" \
+  $DUCKEYE -t text -f transcript:claude-code "$TMP/empty.jsonl"
+transcripts ok 'transcript: an empty file gives no stdout and one stderr line' bash -c \
+  "out=\$($DUCKEYE -f transcript:claude-code '$TMP/empty.jsonl' 2>'$TMP/empty.err'); [[ -z \$out && \$(wc -l <'$TMP/empty.err') == 1 ]]"
 # 11. No panduck installed at all is the same missing piece as an old one: exit 2 and one
 #     line that names panduck and the fix, not DuckDB's raw "Extension ... not found"
 #     (exit 1, #61 F1). A HOME with no extensions is that machine. Red at 8bd4bf4.

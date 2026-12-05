@@ -3412,7 +3412,14 @@ else
       $DUCKEYE -t unparse -f ast:duckdb "$TMP/q.sql"
   no_leak 'unparse: duckdb language prints no unparse junk' 'unknown_table_ref' \
       bash -c "$DUCKEYE -t unparse -f ast:duckdb '$TMP/q.sql' 2>&1"
+  # -t unparse:PRESET passes PRESET to ast_unparse_from. sitting_duck gives the default
+  # output for a name it does not know, with no error (measured, v1.19.0 and v1.20.0),
+  # so duckeye refuses an unknown name itself.
+  has 'unparse:tabs indents with a tab'              $'\n\tif a:'      $DUCKEYE -t unparse:tabs "$TMP/min.py"
+  has 'unparse:default is a known preset'            'return a + b'    $DUCKEYE -t unparse:default "$TMP/min.py"
+  refuses64 'unparse: an unknown preset is refused'  'preset'          $DUCKEYE -t unparse:bogus "$TMP/min.py"
 fi
+refuses64 'unparse: an empty preset is refused'      'preset'          $DUCKEYE -t unparse: "$TMP/min.py"
 # Usage errors need no sitting_duck: each is refused before any query runs.
 refuses64 'unparse: -S is refused'                   '-t unparse' $DUCKEYE -t unparse -S f "$TMP/min.py"
 refuses64 'unparse: -s is refused'                   '-t unparse' $DUCKEYE -t unparse -s add "$TMP/min.py"

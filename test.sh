@@ -3511,7 +3511,9 @@ cat >"$TMP/tool.jsonl" <<'EOF'
 {"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"kumquat.txt"}]},"sessionId":"s1","uuid":"u3","parentUuid":"u2","timestamp":"2026-12-04T00:00:02Z"}
 {"type":"assistant","message":{"role":"assistant","model":"m","content":[{"type":"text","text":"One file."}]},"sessionId":"s1","uuid":"u4","parentUuid":"u3","timestamp":"2026-12-04T00:00:03Z"}
 EOF
-transcripts() { if [[ -n $fam_on && -n $qs_on ]]; then "$@"; else skipping "$2" "needs panduck families and quackie_stack (quackie_stack is not on the community repository)"; fi; }
+# transcript reads quackie_stack directly, not through panduck (case 7), so only
+# quackie_stack gates these.
+transcripts() { if [[ -n $qs_on ]]; then "$@"; else skipping "$2" "needs quackie_stack (it is not on the community repository)"; fi; }
 transcripts has 'transcript: the user turn is labelled'  '[user]'$'\n\n''list the files' $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: the agent turn is labelled' '[agent]'$'\n\n''Looking now.'  $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: a tool call is set apart'   'tool: Bash'                    $DUCKEYE -f transcript:claude-code "$TMP/tool.jsonl"

@@ -1801,6 +1801,30 @@ _same_md 'no-suffix -f md: -d -Q equals the .md file' -d -Q table -t csv
 # read_csv takes a file by any name, so -f csv on a no-suffix file needs no symlink.
 printf 'ka,kb\nv1,v2\n' > "$TMP/noext_csv"
 has 'no temp dir: no-extension file named with -f csv, TMPDIR missing' 'v1' env TMPDIR="$_nt_missing" $DUCKEYE -f csv "$TMP/noext_csv"
+# The same for every reader that takes a file by any name (read_html_blocks, and DuckDB's
+# own read_csv, read_json, read_parquet): -f FMT on a no-suffix file makes no symlink (#65 review, 5y).
+printf '<html><body><h1>Hhead</h1><p>htmlval1</p></body></html>' > "$TMP/noext_html"
+printf 'ta\tb\ntsvval1\t2\n' > "$TMP/noext_tsv"
+printf '[{"a":"jsonval1"}]' > "$TMP/noext_json"
+printf '{"a":"jsonlval1"}\n{"a":"jsonlval2"}\n' > "$TMP/noext_jsonl"
+duckdb -c "COPY (SELECT 'pqval1' AS a) TO '$TMP/noext_pq' (FORMAT parquet)" >/dev/null 2>&1
+has 'no temp dir: no-extension file named with -f html, TMPDIR missing'    'htmlval1' env TMPDIR="$_nt_missing" $DUCKEYE -t text -f html "$TMP/noext_html"
+has 'no temp dir: no-extension file named with -f tsv, TMPDIR missing'     'tsvval1'  env TMPDIR="$_nt_missing" $DUCKEYE -f tsv "$TMP/noext_tsv"
+has 'no temp dir: no-extension file named with -f json, TMPDIR missing'    'jsonval1' env TMPDIR="$_nt_missing" $DUCKEYE -f json "$TMP/noext_json"
+has 'no temp dir: no-extension file named with -f jsonl, TMPDIR missing'   'jsonlval2' env TMPDIR="$_nt_missing" $DUCKEYE -f jsonl "$TMP/noext_jsonl"
+has 'no temp dir: no-extension file named with -f parquet, TMPDIR missing' 'pqval1'   env TMPDIR="$_nt_missing" $DUCKEYE -f parquet "$TMP/noext_pq"
+# panduck's doc_reader takes the registry name as `format`, so a no-suffix file named with
+# -f needs no symlink for these (panduck 0.15.0; item 11). pandoc and dblocks are not here.
+if command -v pandoc >/dev/null 2>&1; then
+  printf '# Alphaword\n\nbody text\n' > "$TMP/nt_src.md"
+  for _nt_f in docx odt epub org tex rtf textile mediawiki rst ipynb; do
+    _nt_w=$_nt_f; [[ $_nt_f == tex ]] && _nt_w=latex
+    pandoc "$TMP/nt_src.md" -t "$_nt_w" -o "$TMP/noext_$_nt_f" 2>/dev/null || { skipping "no temp dir: -f $_nt_f" "pandoc cannot write $_nt_w"; continue; }
+    has "no temp dir: no-extension file named with -f $_nt_f, TMPDIR missing" 'Alphaword' env TMPDIR="$_nt_missing" $DUCKEYE -t text -f "$_nt_f" "$TMP/noext_$_nt_f"
+  done
+else
+  skipping 'no temp dir: -f docx, odt, epub, ... on a no-suffix file' 'pandoc is not installed (it makes the fixtures)'
+fi
 dies_with 'no temp dir: empty result still reported'     'no section matching' env TMPDIR="$_nt_missing" $DUCKEYE -S zzz_no_such_section "$TMP/doc.md"
 # Stdin CODE still spools to a temp file: sitting_duck's style 'source' re-reads the
 # file from disk (measured on v1.20.0: "style 'source' re-reads the file"), and zip
@@ -3486,7 +3510,11 @@ dies_with '-F -x applies the selection first'      '2 blocks matched' env DUCKEY
 # read_duck_hunt_log through duckeye's own macro, transcript reads quackie_stack's
 # read_session, so no case here depends on panduck_reader_families() and none skips
 # for it: the same cases run on panduck main and on the released panduck.
-families() { "$@"; }
+# The -f log cases need duck_hunt. Without it they skip with a reason, as the transcript
+# cases do without quackie_stack, rather than fail (#68 review).
+dh_on=
+duckdb -c 'LOAD duck_hunt;' >/dev/null 2>&1 && dh_on=1
+families() { if [[ -n $dh_on ]]; then "$@"; else skipping "$2" "needs duck_hunt (community repository)"; fi; }
 # quackie_stack is not on the community repository; a run that installs a local build
 # reads transcripts (case 9) and cannot check the refusal for its absence (case 7).
 qs_on=
@@ -3589,6 +3617,9 @@ EOF
 # The message is inline text now, so -t md escapes its backticks (\`x\`): correct markdown.
 _fact='**error** `src/main.rs:3:13` E0425 — cannot find value \`x\` in this scope'
 families has     '-t md: the fact line'                      "$_fact" $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+# A bare .log (no -f) takes the same route as -f log: duckeye's own duck_hunt macro, so its
+# fact line shows. Panduck's auto guess (removed in panduck #228) would not print it.
+families has     'a bare .log with no -f uses duckeye'"'"'s log route' "$_fact" $DUCKEYE -t md "$TMP/build.log"
 families has     '-t md: a warning keeps its severity'       '**warning** `src/lib.rs:7:9` — unused variable' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     '-t md: the raw line under the fact'        '```text'$'\n''error[E0425]: cannot find value' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     '-t md: an event with no file stays under the tool' '# cargo'$'\n' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
@@ -3610,6 +3641,12 @@ families has     '-s finds an error code'                    'cannot find value'
 families has     '-S picks the events of one file'           'cannot find value' $DUCKEYE -S src/main.rs -f log:cargo_build "$TMP/build.log"
 families no_leak '-S leaves the other files out'             'unused variable' $DUCKEYE -S src/main.rs -f log:cargo_build "$TMP/build.log"
 families has     '-T lists the tools and files'              'src/lib.rs' $DUCKEYE -T -f log:cargo_build "$TMP/build.log"
+# A bad FMT is a usage error: rc 64 and one line that names it, not DuckDB's Binder Error (#68).
+families refuses64 '-f log:BAD is a usage error naming the format' 'bogusfmt' $DUCKEYE -f log:bogusfmt "$TMP/build.log"
+families ok '-f log:BAD gives one stderr line' bash -c \
+  "$DUCKEYE -f log:bogusfmt '$TMP/build.log' 2>'$TMP/badfmt.err'; [[ \$(wc -l <'$TMP/badfmt.err') == 1 ]]"
+families ok '-f log:regexp:... still reaches duck_hunt' bash -c \
+  "$DUCKEYE -f 'log:regexp:^(error)' '$TMP/build.log' >/dev/null 2>&1; [[ \$? != 64 ]]"
 # 9. A transcript turn says WHO speaks, and a tool call reads as a tool call, not as one
 #    more heading among the agent's own. Needs quackie_stack, which the community
 #    repository does not serve (case 7), so these skip, by name, without it. Red at
@@ -3626,6 +3663,8 @@ transcripts() { if [[ -n $qs_on ]]; then "$@"; else skipping "$2" "needs quackie
 transcripts has 'transcript: the user turn is labelled'  '[user]'$'\n\n''list the files' $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: the agent turn is labelled' '[agent]'$'\n\n''Looking now.'  $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: a tool call is set apart'   'tool: Bash'                    $DUCKEYE -f transcript:claude-code "$TMP/tool.jsonl"
+# A tool result names its tool (quackie_stack f8a2607 sets attributes['tool']; #65 F6). Red at 607f2a0.
+transcripts has 'transcript: a tool result names its tool' '[tool result · Bash]'$'\n\n''kumquat.txt' $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 # 12. A file with no session in it is an error the user must see, not exit 0 and one
 #     blank line: an empty file, and a file of only non-JSON lines. Exit 1 and one stderr
 #     line that names the file, as for a file duckeye cannot read. quackie_stack b16472a
@@ -3640,6 +3679,10 @@ transcripts exits_with 'transcript: -t text on an empty file too' 1 "$TMP/empty.
   $DUCKEYE -t text -f transcript:claude-code "$TMP/empty.jsonl"
 transcripts ok 'transcript: an empty file gives no stdout and one stderr line' bash -c \
   "out=\$($DUCKEYE -f transcript:claude-code '$TMP/empty.jsonl' 2>'$TMP/empty.err'); [[ -z \$out && \$(wc -l <'$TMP/empty.err') == 1 ]]"
+# A bad runtime label is a usage error (rc 64, one line), not "no session events" (#65 N1).
+transcripts refuses64 'transcript: a bad runtime label is a usage error' 'runtime' $DUCKEYE -f transcript:bogus "$TMP/tool.jsonl"
+transcripts ok 'transcript: a bad runtime label gives one stderr line, naming the label' bash -c \
+  "$DUCKEYE -f transcript:bogus '$TMP/tool.jsonl' 2>'$TMP/rt.err'; [[ \$(wc -l <'$TMP/rt.err') == 1 && \$(cat '$TMP/rt.err') == *bogus* && \$(cat '$TMP/rt.err') != *'no session events'* ]]"
 # 11. No duck_hunt installed: exit 2 and one line that names duck_hunt and the fix, not
 #     DuckDB's raw "Extension ... not found" (exit 1, #61 F1). A HOME with no extensions
 #     is that machine. Red at bdce4bd: the line named panduck.
@@ -3663,21 +3706,32 @@ if [[ " $unavailable " == *" sitting_duck "* ]] ||
 else
   has 'unparse: python spaces an operator'           'return a + b'    $DUCKEYE -t unparse "$TMP/min.py"
   has 'unparse: python indents 4 spaces per level'   $'\n        return a + b' $DUCKEYE -t unparse "$TMP/min.py"
-  no_leak 'unparse: python keeps no 2-space indent'  $'\n  if a:'      $DUCKEYE -t unparse "$TMP/min.py"
+  # The next four also need real output: absence alone passes on empty output (#64 review).
+  ok 'unparse: python keeps no 2-space indent' bash -c \
+    "out=\$($DUCKEYE -t unparse '$TMP/min.py'); [[ \$out == *'return a + b'* && \$out != *\$'\n  if a:'* ]]"
   ok 'unparse: python output is plain code that parses' bash -c \
-    "$DUCKEYE -t unparse '$TMP/min.py' | python3 -c 'import ast,sys; ast.parse(sys.stdin.read())'"
+    "$DUCKEYE -t unparse '$TMP/min.py' | python3 -c 'import ast,sys; t=sys.stdin.read(); assert t.strip(); ast.parse(t)'"
   has 'unparse: go spaces a parameter list'          'func add(a int, b int) int' $DUCKEYE -t unparse "$TMP/min.go"
   has 'unparse: -Q prints the selected function'     'return a + b'    $DUCKEYE -t unparse -Q '.func' "$TMP/min.py"
-  no_leak 'unparse: -Q leaves out what it did not select' 'z' \
-      $DUCKEYE -t unparse -Q '.func' "$TMP/min.py"
+  ok 'unparse: -Q leaves out what it did not select' bash -c \
+    "out=\$($DUCKEYE -t unparse -Q '.func' '$TMP/min.py'); [[ \$out == *'return a + b'* && \$out != *z* ]]"
+  # Several files or several -Q matches must not run together (#64 review nit).
+  mkdir -p "$TMP/unp2"
+  printf 'def f(a,b):\n  return a+b\n' > "$TMP/unp2/a.py"
+  printf 'def g(c):\n  return c\n' > "$TMP/unp2/b.py"
+  printf 'class A:\n  def m1(self):\n    return 1\n  def m2(self):\n    return 2\n' > "$TMP/unp2/nest.py"
+  has 'unparse: a glob names each file'              'unp2/b.py' $DUCKEYE -t unparse "$TMP/unp2/?.py"
+  has 'unparse: a glob separates files by a blank line' $'return a + b\n\n'"$TMP/unp2/b.py" $DUCKEYE -t unparse "$TMP/unp2/?.py"
+  has 'unparse: -Q matches are separated by a blank line' $'return 1\n\ndef m2' \
+      $DUCKEYE -t unparse -Q '.func' "$TMP/unp2/nest.py"
   has 'unparse: stdin with -f py'                    'return a + b' \
       bash -c "$DUCKEYE -t unparse -f py < '$TMP/min.py'"
   # sitting_duck#197: the duckdb language does not unparse. It gives no error, only a
   # wrong text ("1 unknown_table_ref"), so duckeye has to refuse it by name.
   exits_with 'unparse: duckdb language exits 2 naming it' 2 'duckdb' \
       $DUCKEYE -t unparse -f ast:duckdb "$TMP/q.sql"
-  no_leak 'unparse: duckdb language prints no unparse junk' 'unknown_table_ref' \
-      bash -c "$DUCKEYE -t unparse -f ast:duckdb '$TMP/q.sql' 2>&1"
+  ok 'unparse: duckdb language prints no unparse junk' bash -c \
+    "out=\$($DUCKEYE -t unparse -f ast:duckdb '$TMP/q.sql' 2>&1); [[ \$out == *duckdb* && \$out != *unknown_table_ref* ]]"
   # -t unparse:PRESET passes PRESET to ast_unparse_from. sitting_duck gives the default
   # output for a name it does not know, with no error (measured, v1.19.0 and v1.20.0),
   # so duckeye refuses an unknown name itself.

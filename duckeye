@@ -283,6 +283,7 @@ EOF
 #     (a log event's facts: group "log" writes them as text, so no mark is needed)
 #     a turn with an actor    a "[user]" / "[agent · thinking]" paragraph before it
 #     a tool call's heading   "tool: Bash · ls"
+#     a tool result           a "[tool result · Bash]" paragraph before it
 #   -t md, -t html and -t blocks do NOT get it: they are formats, and html already keeps
 #   the facts as attributes. The right home is the renderers (duck_block_utils); this
 #   group goes when render_ansi and to_text print them. The previous block's role comes
@@ -299,6 +300,11 @@ CREATE OR REPLACE MACRO duckeye_family_marks(blocks) AS
         WHEN fp[1].kind = 'block' AND fp[1].element_type = 'heading'
              AND fp[2] IN ('tool_call', 'tool_result_late') THEN
           [struct_update(fp[1], content := 'tool: ' || fp[1].content)]
+        WHEN fp[1].kind = 'block' AND fp[1].element_type = 'code'
+             AND fp[1].attributes['role'] = 'tool_result' AND fp[1].attributes['tool'] IS NOT NULL THEN
+          [struct_update(fp[1], element_type := 'paragraph',
+             content := '[tool result · ' || fp[1].attributes['tool'] || ']',
+             attributes := map_from_entries([('derived', 'true')])), fp[1]]
         WHEN fp[1].kind = 'block' AND fp[1].attributes['actor'] IS NOT NULL
              AND fp[1].element_type NOT IN ('code', 'section') THEN
           [struct_update(fp[1], element_type := 'paragraph',
@@ -813,8 +819,11 @@ q() { printf '%s' "${1//\'/\'\'}"; }
 # output can reach: the substitution exits with it, and `wait` reads it. stderr is
 # short, so `read` takes it; stdout can be large, so `cat` takes it in blocks.
 # Measured: a 2 MB stdout takes 0.33 s, where `read -d ''` alone took 2.6 s. Trailing
-# newlines are kept; NUL bytes are not (bash cannot hold them), and a NUL in the
-# child's stderr ends cap_err there.
+# newlines are kept; NUL bytes are not (bash cannot hold them). A NUL in the child's
+# stderr ends cap_err there, and the rest of that stderr lands at the head of cap_out
+# (measured, #66 F10). Not fixed: NUL is the one byte stdout and stderr cannot hold, so
+# it is the separator, and stripping NUL from stderr needs a second process whose output
+# can arrive after the separator. duckdb writes no NUL to stderr (none seen).
 #
 # Ctrl-C or SIGTERM during cap: this shell is in `read`, not in `wait`, so without a
 # trap it dies and leaves duckdb and the subshells running. cap_stop stops them first.
@@ -1608,7 +1617,7 @@ case $norm in
   ruby)           norm=rb ;;
   c++)            norm=cpp ;;
   pandoc|pandoc_ast) norm=pandoc_ast ;;
-  log|transcript) norm=family ;;   # the .family arm: panduck's family rows
+  log|transcript) norm=family ;;   # the .family arm: duckeye's own log and transcript readers (no panduck)
   ast|code)
     if [[ -n $ast_lang ]]; then
       norm=auto              # ast:X names the language; nothing to sniff
@@ -1646,6 +1655,9 @@ if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
     *.sql|*.gql|*.graphql|*.tf|*.tfvars|*.hcl|*.css|\
     *.tab|*.xls|*.git|*/.git|.git|\
     *.csv|*.tsv|*.parquet|*.pq|*.ndjson|*.jsonl|*.yaml|*.yml|*.toml|*.xlsx|*.json) ;;
+    # A bare .log is -f log, by duckeye's own route: panduck's sniff answers no family, and
+    # doc_reader's own 'auto' guess of a log inside panduck is going away (panduck #228).
+    *.log) norm=family fam_fmt=log ;;
     *.zip) [[ -f $f ]] && { sniff "$f" "$f"; norm=$sniffed; } ;;
     *)     sniff "$f" "$f"; norm=$sniffed ;;
   esac
@@ -1676,6 +1688,10 @@ if [[ $fam_fmt == transcript* ]]; then
   IFS= read -r fam_n <<<"$cap_out"
   if (( cap_rc != 0 )); then
     fam_why=$(grep -m1 -v '^[[:space:]]*$' <<<"$cap_err")
+    # A runtime label quackie_stack does not know is a usage error, one line (#65 N1); its
+    # own text lists the runtimes it has.
+    [[ $fam_why == *'unsupported runtime'* ]] &&
+      die "-f $fam_fmt: unsupported runtime '$fam_runtime' (${fam_why#*(}" 64
     die "$fam_name: no session events (${fam_why:-quackie_stack could not read it})"
   fi
   [[ $fam_n == 0 ]] && die "$fam_name: no session events (empty, or no line is a $fam_runtime session event)"
@@ -1686,6 +1702,14 @@ elif [[ -n $fam_fmt ]]; then
   fam_log=${fam_fmt#log}; fam_log=${fam_log#:}; fam_log=${fam_log:-auto}
   duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt)" >/dev/null 2>&1 ||
     die "-f $fam_fmt needs duck_hunt, which is not installed; run \`duckeye --update\`" 2
+  # A format name duck_hunt does not list is a usage error, one line, not DuckDB's Binder Error
+  # with an excerpt of the generated SQL (#68). 'regexp:...' is duck_hunt's own pattern form,
+  # and a duck_hunt without duck_hunt_formats() is left to its own error.
+  if [[ $fam_log != auto && $fam_log != regexp:* ]]; then
+    [[ $(duckdb -list -noheader -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt)
+      SELECT count(*) FROM duck_hunt_formats() WHERE format = '$(q "$fam_log")';" 2>/dev/null) == 0 ]] &&
+      die "-f $fam_fmt: duck_hunt has no log format '$fam_log' (see duck_hunt_formats())" 64
+  fi
 fi
 
 f_no_ref="${f%@*}"
@@ -1750,20 +1774,32 @@ if [[ -n $sheet ]]; then
   html_args=", capture_attributes := 'classes'"
 fi
 
+# blk_reader NAME -- the reader of a document format by its panduck registry name (docx,
+# odt, epub, org, latex, rtf, textile, mediawiki, rst, ipynb), as SQL on $src. On a file with no
+# matching suffix (nosfx) it is doc_reader(..., format := NAME), which needs no symlink and so
+# no temp folder (measured: panduck 0.15.0 reads a no-suffix file for all of them); else the
+# named reader, as before. Differs on a docx only in one dcterms:created row (measured).
+blk_reader() {
+  local x=; [[ $1 == ipynb ]] && x=', expand_embedded := true'
+  if [[ -n $nosfx ]]; then printf "doc_reader('%s', format := '%s'%s)" "$src" "$1" "$x"
+  elif [[ $1 == ipynb ]]; then printf "read_panduck_doc('%s'%s)" "$src" "$x"
+  else printf "read_%s_blocks('%s')" "$1" "$src"; fi; }
+
 # Some producers check the filename, not just the bytes — read_markdown_blocks and
 # sitting_duck reject anything without the expected extension. Rename spooled stdin
 # or create a temporary symlink so DuckDB's scanners accept the file.
 # Markdown needs no symlink: its text goes to parse_markdown_to_duck_blocks, which gives
 # the same blocks (md_reader below). So does csv: read_csv takes the file by any name.
-# Every other -f format on a file with no matching suffix keeps the symlink, and so a
-# temp folder: tsv, json, jsonl, ndjson, parquet, pdf, html, htm, docx, odt, epub, org,
-# tex (latex), rtf, textile, mediawiki, rst, pandoc, and code (py, sh, js, ...), in the
-# default view and under -d (measured with TMPDIR missing, duckeye 23f39aa+; only md,
-# txt and csv ran). Their readers take a file name only (read_ast and ast_to_blocks_list
-# for code, read_pdf, the pandoc readers), and none takes a format argument (measured on
-# sitting_duck 1.19.0 and 4661c044f8, panduck 0.15.0). A no-suffix html file with no -f
-# (sniffed) keeps it too (measured); a no-suffix csv or md with no -f is refused.
-md_text=
+# So do csv, tsv, json, jsonl, ndjson, parquet and html: read_csv, read_json, read_parquet
+# and read_html_blocks take the file by any name (measured, TMPDIR missing). docx, odt, epub,
+# org, tex (latex), rtf, textile, mediawiki, rst and ipynb go through panduck's doc_reader
+# with the registry name as `format` (nosfx; blk_reader; measured on panduck 0.15.0). Every
+# other -f format on a file with no matching suffix keeps the symlink, and so a temp folder:
+# pdf, pandoc, and code (py, sh, js, ...). Their readers take a file name only (read_ast and
+# ast_to_blocks_list for code, read_pdf, read_pandoc_ast), and none takes a format argument
+# (measured on sitting_duck 1.19.0 and 4661c044f8, panduck 0.15.0). A no-suffix csv or md
+# with no -f is refused.
+md_text= nosfx=
 if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f != zim://* && ( -f $f || -n ${from_stdin:-} ) ]]; then
   base=$(basename "$f")
   if [[ $base != *.$norm ]]; then
@@ -1771,8 +1807,12 @@ if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f 
       mv "$f" "$f.$norm" && f=$f.$norm
     elif [[ $norm == md ]]; then
       md_text=1
-    elif [[ $norm == csv ]]; then
-      : # read_csv takes the file by any name: no symlink
+    elif [[ $norm == docx || $norm == odt || $norm == epub || $norm == org || $norm == tex || \
+            $norm == rtf || $norm == textile || $norm == mediawiki || $norm == rst || $norm == ipynb ]]; then
+      nosfx=1   # panduck's doc_reader takes the registry name as `format`: no symlink (blk_reader)
+    elif [[ $norm == csv || $norm == tsv || $norm == json || $norm == jsonl || $norm == ndjson || \
+            $norm == parquet || $norm == pq || $norm == html || $norm == htm ]]; then
+      : # read_csv, read_json, read_parquet and read_html_blocks take the file by any name: no symlink
     else
       target_path=$(realpath "$f" 2>/dev/null || readlink -f "$f" 2>/dev/null || echo "$PWD/$f")
       need_tmp
@@ -2225,17 +2265,17 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
               $key == *.mediawiki || $key == *.ipynb ]]; then
         exts="panduck"
         case $key in
-          *.docx)      from="read_docx_blocks('$src')" ;;
-          *.odt)       from="read_odt_blocks('$src')" ;;
-          *.epub)      from="read_epub_blocks('$src')" ;;
-          *.org)       from="read_org_blocks('$src')" ;;
-          *.tex)       from="read_latex_blocks('$src')" ;;
-          *.rtf)       from="read_rtf_blocks('$src')" ;;
-          *.textile)   from="read_textile_blocks('$src')" ;;
-          *.mediawiki) from="read_mediawiki_blocks('$src')" ;;
+          *.docx)      from="$(blk_reader docx)" ;;
+          *.odt)       from="$(blk_reader odt)" ;;
+          *.epub)      from="$(blk_reader epub)" ;;
+          *.org)       from="$(blk_reader org)" ;;
+          *.tex)       from="$(blk_reader latex)" ;;
+          *.rtf)       from="$(blk_reader rtf)" ;;
+          *.textile)   from="$(blk_reader textile)" ;;
+          *.mediawiki) from="$(blk_reader mediawiki)" ;;
           # A notebook's markdown cells are parsed by the markdown extension through
           # panduck's expand_embedded, so markdown joins the load list for this one.
-          *.ipynb)     from="read_panduck_doc('$src', expand_embedded := true)"
+          *.ipynb)     from="$(blk_reader ipynb)"
                        exts="panduck markdown" ;;
         esac
       elif [[ $key == *.git || $key == */.git || $key == .git ]]; then
@@ -2317,7 +2357,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     if [[ $key == *.json ]] && is_pandoc_json "$f"; then
       from="read_pandoc_blocks('$src')"; exts+=" panduck"
     elif [[ $key == *.rst ]]; then
-      from="read_rst_blocks('$src')"; exts+=" panduck"
+      from="$(blk_reader rst)"; exts+=" panduck"
     fi
   fi
   # -F is -Q in words, so it selects wherever -Q does. It compiled its selector only on
@@ -2329,7 +2369,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       read_ast\(*)
         selector=$(compile_astcss "$find_query" "$(code_lang_hint)") || exit $?
         from="ast_select('$src', '$(q "$selector")'${ast_lang:+, language := '$(q "$ast_lang")'})" ;;
-      read_*_blocks\(*|read_panduck_doc\(*|"(SELECT unnest(parse_markdown_to_duck_blocks"*)
+      read_*_blocks\(*|read_panduck_doc\(*|doc_reader\(*|"(SELECT unnest(parse_markdown_to_duck_blocks"*)
         selector=$(compile_astcss "$find_query" document) || exit $? ;;
       *) die "-F finds document blocks or code, and $f is read as data; drop -F or use -w" 64 ;;
     esac
@@ -2376,7 +2416,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     else
       die "-x: $f has $n_real tables; pick one with -E table:N" 1
     fi
-  elif [[ ( $from == read_*_blocks\(* || $from == read_panduck_doc\(* || $from == "$md_reader" ) &&
+  elif [[ ( $from == read_*_blocks\(* || $from == read_panduck_doc\(* || $from == doc_reader\(* || $from == "$md_reader" ) &&
         ( -n ${selector:-} || -n $extract_kind || -n $as_data ) ]]; then
     if [[ -n ${selector:-} ]]; then
       doc="SELECT list(b) AS blocks FROM $from b"
@@ -3032,14 +3072,14 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
     # pipeline every other format uses.
     exts="panduck"
     case "$key" in
-      *.docx)      doc="SELECT list(b) AS blocks FROM read_docx_blocks('$src') b" ;;
-      *.odt)       doc="SELECT list(b) AS blocks FROM read_odt_blocks('$src') b" ;;
-      *.epub)      doc="SELECT list(b) AS blocks FROM read_epub_blocks('$src') b" ;;
-      *.org)       doc="SELECT list(b) AS blocks FROM read_org_blocks('$src') b" ;;
-      *.tex)       doc="SELECT list(b) AS blocks FROM read_latex_blocks('$src') b" ;;
-      *.rtf)       doc="SELECT list(b) AS blocks FROM read_rtf_blocks('$src') b" ;;
-      *.textile)   doc="SELECT list(b) AS blocks FROM read_textile_blocks('$src') b" ;;
-      *.mediawiki) doc="SELECT list(b) AS blocks FROM read_mediawiki_blocks('$src') b" ;;
+      *.docx)      doc="SELECT list(b) AS blocks FROM $(blk_reader docx) b" ;;
+      *.odt)       doc="SELECT list(b) AS blocks FROM $(blk_reader odt) b" ;;
+      *.epub)      doc="SELECT list(b) AS blocks FROM $(blk_reader epub) b" ;;
+      *.org)       doc="SELECT list(b) AS blocks FROM $(blk_reader org) b" ;;
+      *.tex)       doc="SELECT list(b) AS blocks FROM $(blk_reader latex) b" ;;
+      *.rtf)       doc="SELECT list(b) AS blocks FROM $(blk_reader rtf) b" ;;
+      *.textile)   doc="SELECT list(b) AS blocks FROM $(blk_reader textile) b" ;;
+      *.mediawiki) doc="SELECT list(b) AS blocks FROM $(blk_reader mediawiki) b" ;;
       # A notebook's markdown cells are parsed by the MARKDOWN extension, through
       # panduck's expand_embedded, so markdown joins the load list for this format
       # alone. With markdown absent panduck raises a named error naming the install
@@ -3063,7 +3103,7 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
       #             table has no pandoc_ast attribute
       # Prose, headings, lists, quotes, code and outputs are all present either way.
       *.ipynb)     exts="panduck markdown"
-                   doc="SELECT list(b) AS blocks FROM read_panduck_doc('$src', expand_embedded := true) b" ;;
+                   doc="SELECT list(b) AS blocks FROM $(blk_reader ipynb) b" ;;
     esac ;;
   *.rst)
     # The last format that used pandoc(1). Teague moved it to panduck on 2026-11-16,
@@ -3081,7 +3121,7 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
     # do, duckeye_drop_note_bodies() does it here, with the same rule.
     exts="panduck"
     premacro+=$DUCKEYE_SQL_NOTES
-    doc="SELECT duckeye_drop_note_bodies(list(b)) AS blocks FROM read_rst_blocks('$src') b" ;;
+    doc="SELECT duckeye_drop_note_bodies(list(b)) AS blocks FROM $(blk_reader rst) b" ;;
   http*://*)
     # Assume http(s):// with no extension is HTML
     exts="webbed"
@@ -3103,7 +3143,14 @@ esac
 if [[ $out_fmt == unparse ]]; then
   [[ -n ${code_src:-} ]] || die "-t unparse is for source code only; '$f' is not source code" 64
   if [[ -n ${selector:-} ]]; then
-    premacro+="CREATE OR REPLACE TEMP TABLE __unp AS SELECT DISTINCT a.* FROM __ast a JOIN __sel s
+    # Each outermost match is its own pseudo-file (path, chr(1), node_id): ast_unparse_from
+    # gives one source per file_path, so this is what lets the matches be told apart. A
+    # match inside another match is left out, because the outer one already prints it.
+    premacro+="CREATE OR REPLACE TEMP TABLE __unp AS
+  SELECT a.* REPLACE (a.file_path || chr(1) || lpad(s.node_id::VARCHAR, 12, '0') AS file_path)
+  FROM __ast a JOIN (SELECT DISTINCT file_path, node_id, descendant_count FROM __sel s
+        WHERE NOT EXISTS (SELECT 1 FROM __sel o WHERE o.file_path = s.file_path
+          AND o.node_id < s.node_id AND s.node_id <= o.node_id + o.descendant_count)) s
   ON a.file_path = s.file_path AND a.node_id BETWEEN s.node_id AND s.node_id + s.descendant_count; "
   else
     premacro+="CREATE OR REPLACE TEMP VIEW __unp AS SELECT * FROM __ast; "
@@ -3123,8 +3170,12 @@ if [[ $out_fmt == unparse ]]; then
   fi
   doc="SELECT CASE ${preset_check}WHEN (SELECT bool_or(language = 'duckdb') FROM __unp)
   THEN error('duckeye: the duckdb language does not unparse')
-  ELSE (SELECT flatten(list(duck_block_code(l.language, rtrim(u.source, chr(10))) ORDER BY u.file_path))
-        FROM ast_unparse_from('__unp'$preset_arg) u
+  ELSE (SELECT flatten(list(duck_block_code(l.language,
+          CASE WHEN n_files > 1 THEN split_part(u.file_path, chr(1), 1) || chr(10) ELSE '' END
+          || rtrim(u.source, chr(10)) || CASE WHEN rn < n THEN chr(10) ELSE '' END) ORDER BY u.file_path))
+        FROM (SELECT *, row_number() OVER (ORDER BY file_path) AS rn, count(*) OVER () AS n,
+                     count(DISTINCT split_part(file_path, chr(1), 1)) OVER () AS n_files
+              FROM ast_unparse_from('__unp'$preset_arg)) u
         JOIN (SELECT file_path, any_value(language) AS language FROM __unp GROUP BY file_path) l
           ON l.file_path = u.file_path)
 END AS blocks"

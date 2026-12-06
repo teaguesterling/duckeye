@@ -3465,6 +3465,11 @@ duckdb -c 'LOAD panduck; SELECT count(*) FROM panduck_reader_families();' >/dev/
 [[ -n $fam_on ]] || printf 'note: panduck has no panduck_reader_families(); the log and transcript cases skip\n'
 families() { if [[ -n $fam_on ]]; then "$@"; else skipping "$2" "panduck has no panduck_reader_families() (needs a release with panduck #225)"; fi; }
 old_panduck() { if [[ -z $fam_on ]]; then "$@"; else skipping "$2" "panduck has family rows; this case checks the refusal on an older one"; fi; }
+# quackie_stack is not on the community repository; a run that installs a local build
+# reads transcripts (case 9) and cannot check the refusal for its absence (case 7).
+qs_on=
+duckdb -c 'LOAD quackie_stack;' >/dev/null 2>&1 && qs_on=1
+no_quackie() { if [[ -z $qs_on ]]; then "$@"; else skipping "$2" "quackie_stack is installed; this case checks the refusal without it"; fi; }
 # exits_with NAME CODE PATTERN ARGS... -- exit status EXACTLY CODE and PATTERN in stderr.
 exits_with() { local n=$1 code=$2 pat=$3; shift 3
   _run "$@"
@@ -3533,9 +3538,76 @@ refuses64 '-Q with transcript is refused'            '-Q is for ast' $DUCKEYE -Q
 old_panduck exits_with 'a .log with no -f gets no duckeye guess' 2 'unsupported extension' $DUCKEYE -t md "$TMP/ci.log"
 # 7. Missing pieces. Red at 1c25885: -f log is an unknown suffix there.
 old_panduck exits_with '-f log on a panduck without families' 2 'duckeye --update' $DUCKEYE -f log "$TMP/ci.log"
-families    exits_with 'transcript without quackie_stack gives panduck'"'"'s line' 2 \
-  'needs quackie_stack: INSTALL quackie_stack FROM community; LOAD quackie_stack' \
+#    transcript reads quackie_stack directly (decision b5194cf9), so the refusal is
+#    duckeye's own, needs no panduck families, and does not send the user to the
+#    community repository, which does not serve quackie_stack.
+no_quackie exits_with 'transcript without quackie_stack says what is missing' 2 \
+  'needs quackie_stack, which is not installed (the community repository does not serve it)' \
   $DUCKEYE -f transcript:claude-code "$TMP/session.jsonl"
+
+# 8. The family VIEWS. panduck puts a log event's facts in attributes (severity,
+#    ref_file, ref_line, error_code), and duck_block_utils' renderers print only content,
+#    so a reader saw the message with no severity and no place. The terminal view and
+#    -t text must show them: they are what a reader of a build log needs, WHICH error
+#    and WHERE. Red at 8bd4bf4.
+cat >"$TMP/build.log" <<'EOF'
+   Compiling demo v0.1.0 (/work/demo)
+error[E0425]: cannot find value `x` in this scope
+ --> src/main.rs:3:13
+  |
+3 |     println!("{}", x);
+  |                    ^ not found in this scope
+
+warning: unused variable: `y`
+ --> src/lib.rs:7:9
+  |
+7 |     let y = 2;
+  |         ^ help: if this is intentional, prefix it with an underscore: `_y`
+
+error: could not compile `demo` (bin "demo") due to 1 previous error
+EOF
+families has     'log view: severity, code and file:line'    'error[E0425] src/main.rs:3: cannot find value' $DUCKEYE -f log:cargo_build "$TMP/build.log"
+families has     'log -t text: severity, code and file:line' 'error[E0425] src/main.rs:3: cannot find value' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
+families has     'log -t text: a warning keeps its severity' 'warning src/lib.rs:7: unused variable' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
+#    The writers keep panduck's output: -t md is a format other tools read, and HTML
+#    already carries the facts as attributes. The marks are for the renderers only.
+families no_leak '-t md is panduck'"'"'s markdown, unmarked' 'error[E0425] src/main.rs' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+families has     '-t html keeps the facts as attributes'     'ref_file="src/main.rs"' $DUCKEYE -t html -f log:cargo_build "$TMP/build.log"
+# 9. A transcript turn says WHO speaks, and a tool call reads as a tool call, not as one
+#    more heading among the agent's own. Needs quackie_stack, which the community
+#    repository does not serve (case 7), so these skip, by name, without it. Red at
+#    8bd4bf4 with quackie_stack installed.
+cat >"$TMP/tool.jsonl" <<'EOF'
+{"type":"user","message":{"role":"user","content":"list the files"},"sessionId":"s1","uuid":"u1","timestamp":"2026-12-04T00:00:00Z"}
+{"type":"assistant","message":{"role":"assistant","model":"m","content":[{"type":"text","text":"Looking now."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"sessionId":"s1","uuid":"u2","parentUuid":"u1","timestamp":"2026-12-04T00:00:01Z"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"kumquat.txt"}]},"sessionId":"s1","uuid":"u3","parentUuid":"u2","timestamp":"2026-12-04T00:00:02Z"}
+{"type":"assistant","message":{"role":"assistant","model":"m","content":[{"type":"text","text":"One file."}]},"sessionId":"s1","uuid":"u4","parentUuid":"u3","timestamp":"2026-12-04T00:00:03Z"}
+EOF
+# transcript reads quackie_stack directly, not through panduck (case 7), so only
+# quackie_stack gates these.
+transcripts() { if [[ -n $qs_on ]]; then "$@"; else skipping "$2" "needs quackie_stack (it is not on the community repository)"; fi; }
+transcripts has 'transcript: the user turn is labelled'  '[user]'$'\n\n''list the files' $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
+transcripts has 'transcript: the agent turn is labelled' '[agent]'$'\n\n''Looking now.'  $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
+transcripts has 'transcript: a tool call is set apart'   'tool: Bash'                    $DUCKEYE -f transcript:claude-code "$TMP/tool.jsonl"
+# 12. A file with no session in it is an error the user must see, not exit 0 and one
+#     blank line: an empty file, and a file of only non-JSON lines. Exit 1 and one stderr
+#     line that names the file, as for a file duckeye cannot read. quackie_stack b16472a
+#     reads both as zero rows; f8a2607 raises on the non-JSON one. Red at bdce4bd.
+: >"$TMP/empty.jsonl"
+printf 'not json at all\nnor this\n' >"$TMP/notjson.jsonl"
+transcripts exits_with 'transcript: an empty file is an error'    1 "$TMP/empty.jsonl: no session events" \
+  $DUCKEYE -f transcript:claude-code "$TMP/empty.jsonl"
+transcripts exits_with 'transcript: a non-JSON file is an error'  1 "$TMP/notjson.jsonl: no session events" \
+  $DUCKEYE -f transcript:claude-code "$TMP/notjson.jsonl"
+transcripts exits_with 'transcript: -t text on an empty file too' 1 "$TMP/empty.jsonl: no session events" \
+  $DUCKEYE -t text -f transcript:claude-code "$TMP/empty.jsonl"
+transcripts ok 'transcript: an empty file gives no stdout and one stderr line' bash -c \
+  "out=\$($DUCKEYE -f transcript:claude-code '$TMP/empty.jsonl' 2>'$TMP/empty.err'); [[ -z \$out && \$(wc -l <'$TMP/empty.err') == 1 ]]"
+# 11. No panduck installed at all is the same missing piece as an old one: exit 2 and one
+#     line that names panduck and the fix, not DuckDB's raw "Extension ... not found"
+#     (exit 1, #61 F1). A HOME with no extensions is that machine. Red at 8bd4bf4.
+mkdir -p "$TMP/home-bare"
+exits_with '-f log with no panduck installed' 2 'needs panduck' env HOME="$TMP/home-bare" $DUCKEYE -f log "$TMP/ci.log"
 
 echo '-t unparse (sitting_duck ast_unparse_from)'
 # -t unparse prints a code file rebuilt from its syntax tree by sitting_duck, with the

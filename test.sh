@@ -3640,6 +3640,10 @@ transcripts exits_with 'transcript: -t text on an empty file too' 1 "$TMP/empty.
   $DUCKEYE -t text -f transcript:claude-code "$TMP/empty.jsonl"
 transcripts ok 'transcript: an empty file gives no stdout and one stderr line' bash -c \
   "out=\$($DUCKEYE -f transcript:claude-code '$TMP/empty.jsonl' 2>'$TMP/empty.err'); [[ -z \$out && \$(wc -l <'$TMP/empty.err') == 1 ]]"
+# A bad runtime label is a usage error (rc 64, one line), not "no session events" (#65 N1).
+transcripts refuses64 'transcript: a bad runtime label is a usage error' 'runtime' $DUCKEYE -f transcript:bogus "$TMP/tool.jsonl"
+transcripts ok 'transcript: a bad runtime label gives one stderr line, naming the label' bash -c \
+  "$DUCKEYE -f transcript:bogus '$TMP/tool.jsonl' 2>'$TMP/rt.err'; [[ \$(wc -l <'$TMP/rt.err') == 1 && \$(cat '$TMP/rt.err') == *bogus* && \$(cat '$TMP/rt.err') != *'no session events'* ]]"
 # 11. No duck_hunt installed: exit 2 and one line that names duck_hunt and the fix, not
 #     DuckDB's raw "Extension ... not found" (exit 1, #61 F1). A HOME with no extensions
 #     is that machine. Red at bdce4bd: the line named panduck.

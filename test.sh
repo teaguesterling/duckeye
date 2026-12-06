@@ -3610,6 +3610,12 @@ families has     '-s finds an error code'                    'cannot find value'
 families has     '-S picks the events of one file'           'cannot find value' $DUCKEYE -S src/main.rs -f log:cargo_build "$TMP/build.log"
 families no_leak '-S leaves the other files out'             'unused variable' $DUCKEYE -S src/main.rs -f log:cargo_build "$TMP/build.log"
 families has     '-T lists the tools and files'              'src/lib.rs' $DUCKEYE -T -f log:cargo_build "$TMP/build.log"
+# A bad FMT is a usage error: rc 64 and one line that names it, not DuckDB's Binder Error (#68).
+families refuses64 '-f log:BAD is a usage error naming the format' 'bogusfmt' $DUCKEYE -f log:bogusfmt "$TMP/build.log"
+families ok '-f log:BAD gives one stderr line' bash -c \
+  "$DUCKEYE -f log:bogusfmt '$TMP/build.log' 2>'$TMP/badfmt.err'; [[ \$(wc -l <'$TMP/badfmt.err') == 1 ]]"
+families ok '-f log:regexp:... still reaches duck_hunt' bash -c \
+  "$DUCKEYE -f 'log:regexp:^(error)' '$TMP/build.log' >/dev/null 2>&1; [[ \$? != 64 ]]"
 # 9. A transcript turn says WHO speaks, and a tool call reads as a tool call, not as one
 #    more heading among the agent's own. Needs quackie_stack, which the community
 #    repository does not serve (case 7), so these skip, by name, without it. Red at

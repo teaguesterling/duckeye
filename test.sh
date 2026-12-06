@@ -1778,6 +1778,21 @@ has 'no temp dir: markdown view, TMPDIR missing'         'Alpha'           env T
 # panduck 0.15.0 sniffs no plain markdown by its bytes (panduck_sniff_format gives NULL
 # with no MIME type), so -f md is the way to put a file with no .md suffix on that route.
 has 'no temp dir: no-extension file named with -f md, TMPDIR missing' 'Sniffed Head' env TMPDIR="$_nt_missing" $DUCKEYE -f md "$TMP/noext_doc"
+# -f md on a file with no .md suffix reads the text, not the path. It must give the
+# same output as the same file named .md for the data modes too (review F7: -x, -E and
+# -d -Q exited 64 because the content reader was not seen as a document reader).
+printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' > "$TMP/onetbl_noext"
+cp "$TMP/onetbl_noext" "$TMP/onetbl.md"
+_same_md() { # NAME ARGS...: same output and status on onetbl_noext (-f md) and onetbl.md
+  local n=$1 a b ra rb; shift
+  a=$($DUCKEYE "$@" -f md "$TMP/onetbl_noext" 2>&1); ra=$?
+  b=$($DUCKEYE "$@" "$TMP/onetbl.md" 2>&1); rb=$?
+  if (( ra == 0 && rb == 0 )) && [[ -n $a && $a == "$b" ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (rc %s vs %s; %q)\n' "$n" "$ra" "$rb" "${a:0:80}"; fi
+}
+_same_md 'no-suffix -f md: -x equals the .md file' -x -t csv
+_same_md 'no-suffix -f md: -E table:1 equals the .md file' -E table:1 -t csv
+_same_md 'no-suffix -f md: -d -Q equals the .md file' -d -Q table -t csv
 dies_with 'no temp dir: empty result still reported'     'no section matching' env TMPDIR="$_nt_missing" $DUCKEYE -S zzz_no_such_section "$TMP/doc.md"
 # Stdin CODE still spools to a temp file: sitting_duck's style 'source' re-reads the
 # file from disk (measured on v1.20.0: "style 'source' re-reads the file"), and zip

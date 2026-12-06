@@ -1696,6 +1696,14 @@ elif [[ -n $fam_fmt ]]; then
   fam_log=${fam_fmt#log}; fam_log=${fam_log#:}; fam_log=${fam_log:-auto}
   duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt)" >/dev/null 2>&1 ||
     die "-f $fam_fmt needs duck_hunt, which is not installed; run \`duckeye --update\`" 2
+  # A format name duck_hunt does not list is a usage error, one line, not DuckDB's Binder Error
+  # with an excerpt of the generated SQL (#68). 'regexp:...' is duck_hunt's own pattern form,
+  # and a duck_hunt without duck_hunt_formats() is left to its own error.
+  if [[ $fam_log != auto && $fam_log != regexp:* ]]; then
+    [[ $(duckdb -list -noheader -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt)
+      SELECT count(*) FROM duck_hunt_formats() WHERE format = '$(q "$fam_log")';" 2>/dev/null) == 0 ]] &&
+      die "-f $fam_fmt: duck_hunt has no log format '$fam_log' (see duck_hunt_formats())" 64
+  fi
 fi
 
 f_no_ref="${f%@*}"

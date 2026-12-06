@@ -3486,7 +3486,11 @@ dies_with '-F -x applies the selection first'      '2 blocks matched' env DUCKEY
 # read_duck_hunt_log through duckeye's own macro, transcript reads quackie_stack's
 # read_session, so no case here depends on panduck_reader_families() and none skips
 # for it: the same cases run on panduck main and on the released panduck.
-families() { "$@"; }
+# The -f log cases need duck_hunt. Without it they skip with a reason, as the transcript
+# cases do without quackie_stack, rather than fail (#68 review).
+dh_on=
+duckdb -c 'LOAD duck_hunt;' >/dev/null 2>&1 && dh_on=1
+families() { if [[ -n $dh_on ]]; then "$@"; else skipping "$2" "needs duck_hunt (community repository)"; fi; }
 # quackie_stack is not on the community repository; a run that installs a local build
 # reads transcripts (case 9) and cannot check the refusal for its absence (case 7).
 qs_on=

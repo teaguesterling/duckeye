@@ -1801,6 +1801,18 @@ _same_md 'no-suffix -f md: -d -Q equals the .md file' -d -Q table -t csv
 # read_csv takes a file by any name, so -f csv on a no-suffix file needs no symlink.
 printf 'ka,kb\nv1,v2\n' > "$TMP/noext_csv"
 has 'no temp dir: no-extension file named with -f csv, TMPDIR missing' 'v1' env TMPDIR="$_nt_missing" $DUCKEYE -f csv "$TMP/noext_csv"
+# The same for every reader that takes a file by any name (read_html_blocks, and DuckDB's
+# own read_csv, read_json, read_parquet): -f FMT on a no-suffix file makes no symlink (#65 review, 5y).
+printf '<html><body><h1>Hhead</h1><p>htmlval1</p></body></html>' > "$TMP/noext_html"
+printf 'ta\tb\ntsvval1\t2\n' > "$TMP/noext_tsv"
+printf '[{"a":"jsonval1"}]' > "$TMP/noext_json"
+printf '{"a":"jsonlval1"}\n{"a":"jsonlval2"}\n' > "$TMP/noext_jsonl"
+duckdb -c "COPY (SELECT 'pqval1' AS a) TO '$TMP/noext_pq' (FORMAT parquet)" >/dev/null 2>&1
+has 'no temp dir: no-extension file named with -f html, TMPDIR missing'    'htmlval1' env TMPDIR="$_nt_missing" $DUCKEYE -t text -f html "$TMP/noext_html"
+has 'no temp dir: no-extension file named with -f tsv, TMPDIR missing'     'tsvval1'  env TMPDIR="$_nt_missing" $DUCKEYE -f tsv "$TMP/noext_tsv"
+has 'no temp dir: no-extension file named with -f json, TMPDIR missing'    'jsonval1' env TMPDIR="$_nt_missing" $DUCKEYE -f json "$TMP/noext_json"
+has 'no temp dir: no-extension file named with -f jsonl, TMPDIR missing'   'jsonlval2' env TMPDIR="$_nt_missing" $DUCKEYE -f jsonl "$TMP/noext_jsonl"
+has 'no temp dir: no-extension file named with -f parquet, TMPDIR missing' 'pqval1'   env TMPDIR="$_nt_missing" $DUCKEYE -f parquet "$TMP/noext_pq"
 dies_with 'no temp dir: empty result still reported'     'no section matching' env TMPDIR="$_nt_missing" $DUCKEYE -S zzz_no_such_section "$TMP/doc.md"
 # Stdin CODE still spools to a temp file: sitting_duck's style 'source' re-reads the
 # file from disk (measured on v1.20.0: "style 'source' re-reads the file"), and zip

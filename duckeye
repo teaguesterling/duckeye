@@ -1614,7 +1614,7 @@ case $norm in
   ruby)           norm=rb ;;
   c++)            norm=cpp ;;
   pandoc|pandoc_ast) norm=pandoc_ast ;;
-  log|transcript) norm=family ;;   # the .family arm: panduck's family rows
+  log|transcript) norm=family ;;   # the .family arm: duckeye's own log and transcript readers (no panduck)
   ast|code)
     if [[ -n $ast_lang ]]; then
       norm=auto              # ast:X names the language; nothing to sniff

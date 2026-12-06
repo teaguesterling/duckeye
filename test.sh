@@ -3626,6 +3626,8 @@ transcripts() { if [[ -n $qs_on ]]; then "$@"; else skipping "$2" "needs quackie
 transcripts has 'transcript: the user turn is labelled'  '[user]'$'\n\n''list the files' $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: the agent turn is labelled' '[agent]'$'\n\n''Looking now.'  $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: a tool call is set apart'   'tool: Bash'                    $DUCKEYE -f transcript:claude-code "$TMP/tool.jsonl"
+# A tool result names its tool (quackie_stack f8a2607 sets attributes['tool']; #65 F6). Red at 607f2a0.
+transcripts has 'transcript: a tool result names its tool' '[tool result · Bash]'$'\n\n''kumquat.txt' $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 # 12. A file with no session in it is an error the user must see, not exit 0 and one
 #     blank line: an empty file, and a file of only non-JSON lines. Exit 1 and one stderr
 #     line that names the file, as for a file duckeye cannot read. quackie_stack b16472a

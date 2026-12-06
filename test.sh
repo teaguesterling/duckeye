@@ -3482,14 +3482,11 @@ dies_with '-F -x applies the selection first'      '2 blocks matched' env DUCKEY
 
 # --- -f families: ast:X, log[:X], transcript[:X], doc:X, data:X ---------------------
 # The design is chief-of-staff's panduck multiformat-readers-design.md, Layer 2 (round-2
-# names). log and transcript read through panduck's family rows (panduck #225), which no
-# released panduck carries yet. Those cases SKIP, by name, when panduck_reader_families()
-# is absent, so a run on the released panduck reports them instead of passing them.
-fam_on=
-duckdb -c 'LOAD panduck; SELECT count(*) FROM panduck_reader_families();' >/dev/null 2>&1 && fam_on=1
-[[ -n $fam_on ]] || printf 'note: panduck has no panduck_reader_families(); the log and transcript cases skip\n'
-families() { if [[ -n $fam_on ]]; then "$@"; else skipping "$2" "panduck has no panduck_reader_families() (needs a release with panduck #225)"; fi; }
-old_panduck() { if [[ -z $fam_on ]]; then "$@"; else skipping "$2" "panduck has family rows; this case checks the refusal on an older one"; fi; }
+# names). Decision b5194cf9: the families leave panduck. log reads duck_hunt's
+# read_duck_hunt_log through duckeye's own macro, transcript reads quackie_stack's
+# read_session, so no case here depends on panduck_reader_families() and none skips
+# for it: the same cases run on panduck main and on the released panduck.
+families() { "$@"; }
 # quackie_stack is not on the community repository; a run that installs a local build
 # reads transcripts (case 9) and cannot check the refusal for its absence (case 7).
 qs_on=
@@ -3534,12 +3531,14 @@ gated sitting_duck has     'ast:py reads a suffixless file as Python'  'def hell
 gated sitting_duck has     'AST:py lower-cases the family'             'def hello'     $DUCKEYE -t md -f AST:py "$TMP/script"
 gated sitting_duck has     'ast:html is the syntax tree, not the HTML reader' '<p>kumquat</p>' $DUCKEYE -t md -f ast:html "$TMP/frag.html"
 gated sitting_duck has     '-d -f ast:py gives read_ast rows'          'function_definition' $DUCKEYE -d -t csv -f ast:py "$TMP/script"
-# 3. log[:X] reads through panduck: blocks in document mode (one paragraph per event,
-#    its message, under a heading per group or the format), the event table under -d.
-#    Red at 1c25885: no log family.
-families has     'log:pytest_text reads events as blocks'    '# pytest_text' $DUCKEYE -t md -f log:pytest_text "$TMP/ci.log"
-families has     '-f log finds the format from content'      '# pytest_text' $DUCKEYE -t md -f log "$TMP/ci.log"
-families has     'standard input reads with -f log:X'        '# pytest_text' bash -c "$DUCKEYE -t md -f log:pytest_text - <'$TMP/ci.log'"
+# 3. log[:X] reads duck_hunt's events (duckeye's macro over read_duck_hunt_log): blocks
+#    in document mode under a heading per TOOL, then one level-2 heading per file; the
+#    event table under -d. Red at bdce4bd: panduck's blocks head the log with the
+#    format name and have no file headings.
+families has     'log:pytest_text: a heading per tool'       '# pytest'$'\n' $DUCKEYE -t md -f log:pytest_text "$TMP/ci.log"
+families has     'log:pytest_text: a heading per file'       '## tests/test_parse.py' $DUCKEYE -t md -f log:pytest_text "$TMP/ci.log"
+families has     '-f log finds the format from content'      '## tests/test_parse.py' $DUCKEYE -t md -f log "$TMP/ci.log"
+families has     'standard input reads with -f log:X'        '## tests/test_parse.py' bash -c "$DUCKEYE -t md -f log:pytest_text - <'$TMP/ci.log'"
 families has     '-d -f log:X is the event table'            'severity'     $DUCKEYE -d -t csv -f log:pytest_text "$TMP/ci.log"
 families has     '-w filters log events'                     'test_kumquat' $DUCKEYE -t csv -f log:pytest_text -w "status = 'FAIL'" "$TMP/ci.log"
 families no_leak '-w drops the other events'                 'test_ok'      $DUCKEYE -t csv -f log:pytest_text -w "status = 'FAIL'" "$TMP/ci.log"
@@ -3556,13 +3555,8 @@ refuses64 'data:docx names the doc family'           'doc:docx'   $DUCKEYE -f da
 # 5. -Q is for ast. Red at 1c25885: no log or transcript family to refuse.
 refuses64 '-Q with log is refused'                   '-Q is for ast' $DUCKEYE -Q function -f log "$TMP/ci.log"
 refuses64 '-Q with transcript is refused'            '-Q is for ast' $DUCKEYE -Q function -f transcript:claude-code "$TMP/session.jsonl"
-# 6. With no -f the C3 order holds, and duckeye adds no guess of its own: a .log is not a
-#    code or data suffix, so panduck_sniff_format is asked. Released panduck answers NULL
-#    for it, and duckeye refuses the suffix (measured at 1c25885, exit 2). Green at the
-#    base too: it pins that duckeye did not add a log guess of its own.
-old_panduck exits_with 'a .log with no -f gets no duckeye guess' 2 'unsupported extension' $DUCKEYE -t md "$TMP/ci.log"
-# 7. Missing pieces. Red at 1c25885: -f log is an unknown suffix there.
-old_panduck exits_with '-f log on a panduck without families' 2 'duckeye --update' $DUCKEYE -f log "$TMP/ci.log"
+# 6 and 7 (a .log with no -f; -f log on a panduck without families) are gone with the
+#    probe: -f log no longer asks panduck, and case 11 checks the missing piece.
 #    transcript reads quackie_stack directly (decision b5194cf9), so the refusal is
 #    duckeye's own, needs no panduck families, and does not send the user to the
 #    community repository, which does not serve quackie_stack.
@@ -3570,11 +3564,12 @@ no_quackie exits_with 'transcript without quackie_stack says what is missing' 2 
   'needs quackie_stack, which is not installed (the community repository does not serve it)' \
   $DUCKEYE -f transcript:claude-code "$TMP/session.jsonl"
 
-# 8. The family VIEWS. panduck puts a log event's facts in attributes (severity,
-#    ref_file, ref_line, error_code), and duck_block_utils' renderers print only content,
-#    so a reader saw the message with no severity and no place. The terminal view and
-#    -t text must show them: they are what a reader of a build log needs, WHICH error
-#    and WHERE. Red at 8bd4bf4.
+# 8. The log VIEWS. A reader of a build log needs WHICH error and WHERE in every format,
+#    markdown included (Teague 2026-12-05, record 22a8cca3: the conversion lost them).
+#    Each event is a visible fact line, `**severity** `file:line:col` code — message`,
+#    then duck_hunt's log_content as a text code block when it says more than the
+#    message. Attributes keep the facts for html and -t blocks. Red at bdce4bd: -t md
+#    printed the message alone.
 cat >"$TMP/build.log" <<'EOF'
    Compiling demo v0.1.0 (/work/demo)
 error[E0425]: cannot find value `x` in this scope
@@ -3591,13 +3586,30 @@ warning: unused variable: `y`
 
 error: could not compile `demo` (bin "demo") due to 1 previous error
 EOF
-families has     'log view: severity, code and file:line'    'error[E0425] src/main.rs:3: cannot find value' $DUCKEYE -f log:cargo_build "$TMP/build.log"
-families has     'log -t text: severity, code and file:line' 'error[E0425] src/main.rs:3: cannot find value' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
-families has     'log -t text: a warning keeps its severity' 'warning src/lib.rs:7: unused variable' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
-#    The writers keep panduck's output: -t md is a format other tools read, and HTML
-#    already carries the facts as attributes. The marks are for the renderers only.
-families no_leak '-t md is panduck'"'"'s markdown, unmarked' 'error[E0425] src/main.rs' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+# The message is inline text now, so -t md escapes its backticks (\`x\`): correct markdown.
+_fact='**error** `src/main.rs:3:13` E0425 — cannot find value \`x\` in this scope'
+families has     '-t md: the fact line'                      "$_fact" $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+families has     '-t md: a warning keeps its severity'       '**warning** `src/lib.rs:7:9` — unused variable' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+families has     '-t md: the raw line under the fact'        '```text'$'\n''error[E0425]: cannot find value' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+families has     '-t md: an event with no file stays under the tool' '# cargo'$'\n' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+families has     'log view: severity, code and place'        'src/main.rs:3:13' $DUCKEYE -f log:cargo_build "$TMP/build.log"
+families has     'log -t text: severity, code and place'     'E0425' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
+#    The severity is a real bold element and the place a real code element, not `**`
+#    typed into text (a text-encoded paragraph shows them literally: the terminal view,
+#    -t text, and duckdb_markdown #127). Red at 7f7d3d5 + merge.
+families no_leak 'log view: no literal ** in the terminal view' '**error**' $DUCKEYE -f log:cargo_build "$TMP/build.log"
+families no_leak 'log -t text: no literal **'                   '**error**' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
+families no_leak 'log -t text: no literal backticks around the place' '`src/main.rs' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
+families has     '-t html: the severity is <strong>'            '<strong>error</strong>' $DUCKEYE -t html -f log:cargo_build "$TMP/build.log"
+#    The view shows the fact line once: the old marks (error[E0425] src/main.rs:3: ...)
+#    would print the facts twice.
+families no_leak 'log -t text: the facts are not doubled'    'error[E0425] src/main.rs:3:' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
 families has     '-t html keeps the facts as attributes'     'ref_file="src/main.rs"' $DUCKEYE -t html -f log:cargo_build "$TMP/build.log"
+#    Selection: the facts are text, so -s finds a code, and a file is a section.
+families has     '-s finds an error code'                    'cannot find value' $DUCKEYE -s E0425 -f log:cargo_build "$TMP/build.log"
+families has     '-S picks the events of one file'           'cannot find value' $DUCKEYE -S src/main.rs -f log:cargo_build "$TMP/build.log"
+families no_leak '-S leaves the other files out'             'unused variable' $DUCKEYE -S src/main.rs -f log:cargo_build "$TMP/build.log"
+families has     '-T lists the tools and files'              'src/lib.rs' $DUCKEYE -T -f log:cargo_build "$TMP/build.log"
 # 9. A transcript turn says WHO speaks, and a tool call reads as a tool call, not as one
 #    more heading among the agent's own. Needs quackie_stack, which the community
 #    repository does not serve (case 7), so these skip, by name, without it. Red at
@@ -3628,11 +3640,11 @@ transcripts exits_with 'transcript: -t text on an empty file too' 1 "$TMP/empty.
   $DUCKEYE -t text -f transcript:claude-code "$TMP/empty.jsonl"
 transcripts ok 'transcript: an empty file gives no stdout and one stderr line' bash -c \
   "out=\$($DUCKEYE -f transcript:claude-code '$TMP/empty.jsonl' 2>'$TMP/empty.err'); [[ -z \$out && \$(wc -l <'$TMP/empty.err') == 1 ]]"
-# 11. No panduck installed at all is the same missing piece as an old one: exit 2 and one
-#     line that names panduck and the fix, not DuckDB's raw "Extension ... not found"
-#     (exit 1, #61 F1). A HOME with no extensions is that machine. Red at 8bd4bf4.
+# 11. No duck_hunt installed: exit 2 and one line that names duck_hunt and the fix, not
+#     DuckDB's raw "Extension ... not found" (exit 1, #61 F1). A HOME with no extensions
+#     is that machine. Red at bdce4bd: the line named panduck.
 mkdir -p "$TMP/home-bare"
-exits_with '-f log with no panduck installed' 2 'needs panduck' env HOME="$TMP/home-bare" $DUCKEYE -f log "$TMP/ci.log"
+exits_with '-f log with no duck_hunt installed' 2 'needs duck_hunt' env HOME="$TMP/home-bare" $DUCKEYE -f log "$TMP/ci.log"
 
 echo '-t unparse (sitting_duck ast_unparse_from)'
 # -t unparse prints a code file rebuilt from its syntax tree by sitting_duck, with the

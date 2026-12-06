@@ -722,7 +722,8 @@ cap() {
 # still there after 1 s, wait for them, and exit 130 with no output.
 cap_stop() {
   trap '' INT TERM
-  local _p _i _all=()
+  # duckeye's IFS has no newline; pgrep prints one pid per line (_cap_tree sees this IFS).
+  local IFS=$' \t\n' _p _i _all=()
   _cap_tree() { local c; for c in $(pgrep -P "$1"); do _all+=("$c"); _cap_tree "$c"; done; }
   _cap_tree $$
   ((${#_all[@]})) || exit 130

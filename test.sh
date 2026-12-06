@@ -3489,13 +3489,21 @@ warning: unused variable: `y`
 
 error: could not compile `demo` (bin "demo") due to 1 previous error
 EOF
-_fact='**error** `src/main.rs:3:13` E0425 — cannot find value `x` in this scope'
+# The message is inline text now, so -t md escapes its backticks (\`x\`): correct markdown.
+_fact='**error** `src/main.rs:3:13` E0425 — cannot find value \`x\` in this scope'
 families has     '-t md: the fact line'                      "$_fact" $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     '-t md: a warning keeps its severity'       '**warning** `src/lib.rs:7:9` — unused variable' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     '-t md: the raw line under the fact'        '```text'$'\n''error[E0425]: cannot find value' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     '-t md: an event with no file stays under the tool' '# cargo'$'\n' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     'log view: severity, code and place'        'src/main.rs:3:13' $DUCKEYE -f log:cargo_build "$TMP/build.log"
 families has     'log -t text: severity, code and place'     'E0425' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
+#    The severity is a real bold element and the place a real code element, not `**`
+#    typed into text (a text-encoded paragraph shows them literally: the terminal view,
+#    -t text, and duckdb_markdown #127). Red at 7f7d3d5 + merge.
+families no_leak 'log view: no literal ** in the terminal view' '**error**' $DUCKEYE -f log:cargo_build "$TMP/build.log"
+families no_leak 'log -t text: no literal **'                   '**error**' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
+families no_leak 'log -t text: no literal backticks around the place' '`src/main.rs' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
+families has     '-t html: the severity is <strong>'            '<strong>error</strong>' $DUCKEYE -t html -f log:cargo_build "$TMP/build.log"
 #    The view shows the fact line once: the old marks (error[E0425] src/main.rs:3: ...)
 #    would print the facts twice.
 families no_leak 'log -t text: the facts are not doubled'    'error[E0425] src/main.rs:3:' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"

@@ -315,7 +315,8 @@ EOF
 #     # <tool_name>                      one per tool, in first-seen order
 #     events with no ref_file            fact line (+ code block), under the tool
 #     ## <ref_file>                      one per file, in first-seen order
-#       **sev** `file:line:col` code `test` — message
+#       sev (bold) file:line:col (code) code test (code) — message, built as inline
+#       elements (bold, code, text): `**` typed into text would print literally
 #       ```text log_content ```          only when it says more than the message
 #   Attributes keep the facts for html and -t blocks. Not carried: event_id (order),
 #   structured_data, fingerprint, similarity_score, pattern_id, event_type.
@@ -332,13 +333,7 @@ k AS (
   SELECT *, min(event_id) OVER (PARTITION BY t_) AS t_first,
          CASE WHEN f_ IS NULL THEN 0 ELSE min(event_id) OVER (PARTITION BY t_, f_) END AS f_first
   FROM ev),
-fact AS (
-  SELECT *, '**' || coalesce(nullif(severity, ''), 'info') || '**'
-    || coalesce(' `' || f_ || coalesce(':' || ref_line, '') || coalesce(':' || ref_column, '') || '`', '')
-    || coalesce(' ' || nullif(error_code, ''), '')
-    || coalesce(' `' || nullif(test_name, '') || '`', '')
-    || ' — ' || coalesce(nullif(message, ''), log_content, '') AS fl
-  FROM k),
+fact AS (SELECT *, coalesce(nullif(severity, ''), 'info') AS sev_ FROM k),
 b AS (
   SELECT t_first, -1 AS f_first, 0 AS e, 0 AS part, 'heading' AS element_type, 1 AS level, t_ AS content,
          MAP {'heading_level': '1', 'tool_name': t_} AS attributes
@@ -347,7 +342,7 @@ b AS (
   SELECT t_first, f_first, 0, 0, 'heading', 2, f_, MAP {'heading_level': '2', 'ref_file': f_}
   FROM fact WHERE f_ IS NOT NULL GROUP BY t_first, f_first, f_
   UNION ALL
-  SELECT t_first, f_first, event_id, 1, 'paragraph', 1, fl,
+  SELECT t_first, f_first, event_id, 1, 'paragraph', 1, NULL,
     map_from_entries(list_filter([
       {'key': 'severity', 'value': severity}, {'key': 'status', 'value': status}, {'key': 'ref_file', 'value': f_}, {'key': 'ref_line', 'value': ref_line::VARCHAR},
       {'key': 'ref_column', 'value': ref_column::VARCHAR}, {'key': 'error_code', 'value': error_code}, {'key': 'test_name', 'value': test_name},
@@ -360,12 +355,29 @@ b AS (
       lambda kv: kv.value IS NOT NULL AND kv.value <> ''))
   FROM fact
   UNION ALL
-  SELECT t_first, f_first, event_id, 2, 'code', 1, log_content,
+  SELECT t_first, f_first, event_id, 2, 'bold', 2, sev_, MAP {} FROM fact
+  UNION ALL
+  SELECT t_first, f_first, event_id, 3, 'text', 2, ' ', MAP {} FROM fact WHERE f_ IS NOT NULL
+  UNION ALL
+  SELECT t_first, f_first, event_id, 4, 'code', 2,
+         f_ || coalesce(':' || ref_line, '') || coalesce(':' || ref_column, ''), MAP {}
+  FROM fact WHERE f_ IS NOT NULL
+  UNION ALL
+  SELECT t_first, f_first, event_id, 5, 'text', 2, ' ' || error_code, MAP {} FROM fact WHERE nullif(error_code, '') IS NOT NULL
+  UNION ALL
+  SELECT t_first, f_first, event_id, 6, 'text', 2, ' ', MAP {} FROM fact WHERE nullif(test_name, '') IS NOT NULL
+  UNION ALL
+  SELECT t_first, f_first, event_id, 7, 'code', 2, test_name, MAP {} FROM fact WHERE nullif(test_name, '') IS NOT NULL
+  UNION ALL
+  SELECT t_first, f_first, event_id, 8, 'text', 2, ' — ' || coalesce(nullif(message, ''), log_content, ''), MAP {} FROM fact
+  UNION ALL
+  SELECT t_first, f_first, event_id, 9, 'code', 1, log_content,
     MAP {'language': 'text', 'log_line_start': log_line_start::VARCHAR,
          'log_line_end': log_line_end::VARCHAR}
   FROM fact
   WHERE coalesce(trim(log_content), '') <> '' AND trim(log_content) <> trim(coalesce(message, '')))
-SELECT 'block' AS kind, element_type, content, level, 'text' AS encoding, attributes,
+SELECT CASE WHEN element_type IN ('bold', 'text') OR (element_type = 'code' AND level = 2)
+            THEN 'inline' ELSE 'block' END AS kind, element_type, content, level, 'text' AS encoding, attributes,
        (row_number() OVER (ORDER BY t_first, f_first, e, part) - 1)::INTEGER AS element_order
 FROM b ORDER BY t_first, f_first, e, part;
 EOF
@@ -469,7 +481,7 @@ Options:
                            transcript[:RT]  a session via quackie_stack     -f transcript:claude-code s.jsonl
                            doc:FMT          FMT's document reader           -f doc:html page.txt
                            data:FMT         FMT's data reader; implies -d   -f data:json events.json
-                         log needs a panduck with format families; transcript needs
+                         log needs duck_hunt (community); transcript needs
                          quackie_stack (built from its repo; not on the community registry).
                          Under -d they give the event table, which -w filters
   -w, --where EXPR      SQL WHERE clause for data modes (-d, -z, -Z); implies -d
@@ -1323,7 +1335,7 @@ set -- "${positional[@]}"
 # config:<path> is case-sensitive, and panduck receives it unchanged. A value with no ':'
 # is lower-cased as it always was, except that bare log and transcript are families.
 #   ast:X          sitting_duck with language X, duckeye's own arm, no panduck call (C3)
-#   log[:X]        duck_hunt, through panduck's family rows (doc_reader / doc_table)
+#   log[:X]        duck_hunt, through duckeye_log_blocks (no panduck call)
 #   transcript[:X] quackie_stack, the same way
 #   doc:X, data:X  duckeye strips the prefix; data:X also sets -d
 fam_fmt= ast_lang= fmt_prefix=
@@ -1586,11 +1598,8 @@ if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
   esac
 fi
 
-# A family read needs panduck's family rows, and the family's extension. Both are asked
-# here, once, so a missing piece is exit 2 with one line rather than a raw Catalog Error.
-# doc_tables lists a family read through the same checks doc_reader and doc_table make,
-# without reading the events (panduck test/sql/format_families.test), so its refusal is
-# panduck's own "needs <ext>: INSTALL <ext> FROM community; LOAD <ext>" line.
+# A family read needs the family's extension, asked here, once, so a missing piece is exit 2
+# with one line rather than a raw Catalog Error.
 #
 # transcript is NOT read through panduck (decision b5194cf9: the families leave panduck,
 # duckeye calls each extension). duckeye calls quackie_stack's read_session itself, after

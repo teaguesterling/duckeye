@@ -1798,6 +1798,9 @@ _same_md() { # NAME ARGS...: same output and status on onetbl_noext (-f md) and 
 _same_md 'no-suffix -f md: -x equals the .md file' -x -t csv
 _same_md 'no-suffix -f md: -E table:1 equals the .md file' -E table:1 -t csv
 _same_md 'no-suffix -f md: -d -Q equals the .md file' -d -Q table -t csv
+# read_csv takes a file by any name, so -f csv on a no-suffix file needs no symlink.
+printf 'ka,kb\nv1,v2\n' > "$TMP/noext_csv"
+has 'no temp dir: no-extension file named with -f csv, TMPDIR missing' 'v1' env TMPDIR="$_nt_missing" $DUCKEYE -f csv "$TMP/noext_csv"
 dies_with 'no temp dir: empty result still reported'     'no section matching' env TMPDIR="$_nt_missing" $DUCKEYE -S zzz_no_such_section "$TMP/doc.md"
 # Stdin CODE still spools to a temp file: sitting_duck's style 'source' re-reads the
 # file from disk (measured on v1.20.0: "style 'source' re-reads the file"), and zip

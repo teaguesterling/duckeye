@@ -1655,6 +1655,9 @@ if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
     *.sql|*.gql|*.graphql|*.tf|*.tfvars|*.hcl|*.css|\
     *.tab|*.xls|*.git|*/.git|.git|\
     *.csv|*.tsv|*.parquet|*.pq|*.ndjson|*.jsonl|*.yaml|*.yml|*.toml|*.xlsx|*.json) ;;
+    # A bare .log is -f log, by duckeye's own route: panduck's sniff answers no family, and
+    # doc_reader's own 'auto' guess of a log inside panduck is going away (panduck #228).
+    *.log) norm=family fam_fmt=log ;;
     *.zip) [[ -f $f ]] && { sniff "$f" "$f"; norm=$sniffed; } ;;
     *)     sniff "$f" "$f"; norm=$sniffed ;;
   esac

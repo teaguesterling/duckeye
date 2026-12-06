@@ -3103,7 +3103,14 @@ esac
 if [[ $out_fmt == unparse ]]; then
   [[ -n ${code_src:-} ]] || die "-t unparse is for source code only; '$f' is not source code" 64
   if [[ -n ${selector:-} ]]; then
-    premacro+="CREATE OR REPLACE TEMP TABLE __unp AS SELECT DISTINCT a.* FROM __ast a JOIN __sel s
+    # Each outermost match is its own pseudo-file (path, chr(1), node_id): ast_unparse_from
+    # gives one source per file_path, so this is what lets the matches be told apart. A
+    # match inside another match is left out, because the outer one already prints it.
+    premacro+="CREATE OR REPLACE TEMP TABLE __unp AS
+  SELECT a.* REPLACE (a.file_path || chr(1) || lpad(s.node_id::VARCHAR, 12, '0') AS file_path)
+  FROM __ast a JOIN (SELECT DISTINCT file_path, node_id, descendant_count FROM __sel s
+        WHERE NOT EXISTS (SELECT 1 FROM __sel o WHERE o.file_path = s.file_path
+          AND o.node_id < s.node_id AND s.node_id <= o.node_id + o.descendant_count)) s
   ON a.file_path = s.file_path AND a.node_id BETWEEN s.node_id AND s.node_id + s.descendant_count; "
   else
     premacro+="CREATE OR REPLACE TEMP VIEW __unp AS SELECT * FROM __ast; "
@@ -3123,8 +3130,12 @@ if [[ $out_fmt == unparse ]]; then
   fi
   doc="SELECT CASE ${preset_check}WHEN (SELECT bool_or(language = 'duckdb') FROM __unp)
   THEN error('duckeye: the duckdb language does not unparse')
-  ELSE (SELECT flatten(list(duck_block_code(l.language, rtrim(u.source, chr(10))) ORDER BY u.file_path))
-        FROM ast_unparse_from('__unp'$preset_arg) u
+  ELSE (SELECT flatten(list(duck_block_code(l.language,
+          CASE WHEN n_files > 1 THEN split_part(u.file_path, chr(1), 1) || chr(10) ELSE '' END
+          || rtrim(u.source, chr(10)) || CASE WHEN rn < n THEN chr(10) ELSE '' END) ORDER BY u.file_path))
+        FROM (SELECT *, row_number() OVER (ORDER BY file_path) AS rn, count(*) OVER () AS n,
+                     count(DISTINCT split_part(file_path, chr(1), 1)) OVER () AS n_files
+              FROM ast_unparse_from('__unp'$preset_arg)) u
         JOIN (SELECT file_path, any_value(language) AS language FROM __unp GROUP BY file_path) l
           ON l.file_path = u.file_path)
 END AS blocks"

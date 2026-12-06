@@ -283,6 +283,7 @@ EOF
 #     (a log event's facts: group "log" writes them as text, so no mark is needed)
 #     a turn with an actor    a "[user]" / "[agent · thinking]" paragraph before it
 #     a tool call's heading   "tool: Bash · ls"
+#     a tool result           a "[tool result · Bash]" paragraph before it
 #   -t md, -t html and -t blocks do NOT get it: they are formats, and html already keeps
 #   the facts as attributes. The right home is the renderers (duck_block_utils); this
 #   group goes when render_ansi and to_text print them. The previous block's role comes
@@ -299,6 +300,11 @@ CREATE OR REPLACE MACRO duckeye_family_marks(blocks) AS
         WHEN fp[1].kind = 'block' AND fp[1].element_type = 'heading'
              AND fp[2] IN ('tool_call', 'tool_result_late') THEN
           [struct_update(fp[1], content := 'tool: ' || fp[1].content)]
+        WHEN fp[1].kind = 'block' AND fp[1].element_type = 'code'
+             AND fp[1].attributes['role'] = 'tool_result' AND fp[1].attributes['tool'] IS NOT NULL THEN
+          [struct_update(fp[1], element_type := 'paragraph',
+             content := '[tool result · ' || fp[1].attributes['tool'] || ']',
+             attributes := map_from_entries([('derived', 'true')])), fp[1]]
         WHEN fp[1].kind = 'block' AND fp[1].attributes['actor'] IS NOT NULL
              AND fp[1].element_type NOT IN ('code', 'section') THEN
           [struct_update(fp[1], element_type := 'paragraph',

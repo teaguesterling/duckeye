@@ -819,8 +819,11 @@ q() { printf '%s' "${1//\'/\'\'}"; }
 # output can reach: the substitution exits with it, and `wait` reads it. stderr is
 # short, so `read` takes it; stdout can be large, so `cat` takes it in blocks.
 # Measured: a 2 MB stdout takes 0.33 s, where `read -d ''` alone took 2.6 s. Trailing
-# newlines are kept; NUL bytes are not (bash cannot hold them), and a NUL in the
-# child's stderr ends cap_err there.
+# newlines are kept; NUL bytes are not (bash cannot hold them). A NUL in the child's
+# stderr ends cap_err there, and the rest of that stderr lands at the head of cap_out
+# (measured, #66 F10). Not fixed: NUL is the one byte stdout and stderr cannot hold, so
+# it is the separator, and stripping NUL from stderr needs a second process whose output
+# can arrive after the separator. duckdb writes no NUL to stderr (none seen).
 #
 # Ctrl-C or SIGTERM during cap: this shell is in `read`, not in `wait`, so without a
 # trap it dies and leaves duckdb and the subshells running. cap_stop stops them first.

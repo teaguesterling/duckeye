@@ -1775,7 +1775,9 @@ printf '# Sniffed Head\n\nbody text\n' > "$TMP/noext_doc"
 has 'no temp dir: code file view, TMPDIR missing'        'def c():'        env TMPDIR="$_nt_missing" $DUCKEYE -t text "$TMP/src_above.py"
 has 'no temp dir: code file view, TMPDIR read-only'      'def g():'        env TMPDIR="$TMP/ro-tmpdir" $DUCKEYE -t text "$TMP/src_latin1.py"
 has 'no temp dir: markdown view, TMPDIR missing'         'Alpha'           env TMPDIR="$_nt_missing" $DUCKEYE "$TMP/doc.md"
-has 'no temp dir: sniffed file, TMPDIR missing'          'Sniffed Head'    env TMPDIR="$_nt_missing" $DUCKEYE "$TMP/noext_doc"
+# panduck 0.15.0 sniffs no plain markdown by its bytes (panduck_sniff_format gives NULL
+# with no MIME type), so -f md is the way to put a file with no .md suffix on that route.
+has 'no temp dir: no-extension file named with -f md, TMPDIR missing' 'Sniffed Head' env TMPDIR="$_nt_missing" $DUCKEYE -f md "$TMP/noext_doc"
 dies_with 'no temp dir: empty result still reported'     'no section matching' env TMPDIR="$_nt_missing" $DUCKEYE -S zzz_no_such_section "$TMP/doc.md"
 # Stdin CODE still spools to a temp file: sitting_duck's style 'source' re-reads the
 # file from disk (measured on v1.20.0: "style 'source' re-reads the file"), and zip

@@ -1774,20 +1774,32 @@ if [[ -n $sheet ]]; then
   html_args=", capture_attributes := 'classes'"
 fi
 
+# blk_reader NAME -- the reader of a document format by its panduck registry name (docx,
+# odt, epub, org, latex, rtf, textile, mediawiki, rst, ipynb), as SQL on $src. On a file with no
+# matching suffix (nosfx) it is doc_reader(..., format := NAME), which needs no symlink and so
+# no temp folder (measured: panduck 0.15.0 reads a no-suffix file for all of them); else the
+# named reader, as before. Differs on a docx only in one dcterms:created row (measured).
+blk_reader() {
+  local x=; [[ $1 == ipynb ]] && x=', expand_embedded := true'
+  if [[ -n $nosfx ]]; then printf "doc_reader('%s', format := '%s'%s)" "$src" "$1" "$x"
+  elif [[ $1 == ipynb ]]; then printf "read_panduck_doc('%s'%s)" "$src" "$x"
+  else printf "read_%s_blocks('%s')" "$1" "$src"; fi; }
+
 # Some producers check the filename, not just the bytes — read_markdown_blocks and
 # sitting_duck reject anything without the expected extension. Rename spooled stdin
 # or create a temporary symlink so DuckDB's scanners accept the file.
 # Markdown needs no symlink: its text goes to parse_markdown_to_duck_blocks, which gives
 # the same blocks (md_reader below). So does csv: read_csv takes the file by any name.
 # So do csv, tsv, json, jsonl, ndjson, parquet and html: read_csv, read_json, read_parquet
-# and read_html_blocks take the file by any name (measured, TMPDIR missing). Every other
-# -f format on a file with no matching suffix keeps the symlink, and so a temp folder:
-# pdf, docx, odt, epub, org, tex (latex), rtf, textile, mediawiki, rst, pandoc, and code
-# (py, sh, js, ...). Their readers take a file name only (read_ast and ast_to_blocks_list
-# for code, read_pdf, the pandoc readers), and none takes a format argument (measured on
-# sitting_duck 1.19.0 and 4661c044f8, panduck 0.15.0). A no-suffix csv or md with no -f
-# is refused.
-md_text=
+# and read_html_blocks take the file by any name (measured, TMPDIR missing). docx, odt, epub,
+# org, tex (latex), rtf, textile, mediawiki, rst and ipynb go through panduck's doc_reader
+# with the registry name as `format` (nosfx; blk_reader; measured on panduck 0.15.0). Every
+# other -f format on a file with no matching suffix keeps the symlink, and so a temp folder:
+# pdf, pandoc, and code (py, sh, js, ...). Their readers take a file name only (read_ast and
+# ast_to_blocks_list for code, read_pdf, read_pandoc_ast), and none takes a format argument
+# (measured on sitting_duck 1.19.0 and 4661c044f8, panduck 0.15.0). A no-suffix csv or md
+# with no -f is refused.
+md_text= nosfx=
 if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f != zim://* && ( -f $f || -n ${from_stdin:-} ) ]]; then
   base=$(basename "$f")
   if [[ $base != *.$norm ]]; then
@@ -1795,6 +1807,9 @@ if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f 
       mv "$f" "$f.$norm" && f=$f.$norm
     elif [[ $norm == md ]]; then
       md_text=1
+    elif [[ $norm == docx || $norm == odt || $norm == epub || $norm == org || $norm == tex || \
+            $norm == rtf || $norm == textile || $norm == mediawiki || $norm == rst || $norm == ipynb ]]; then
+      nosfx=1   # panduck's doc_reader takes the registry name as `format`: no symlink (blk_reader)
     elif [[ $norm == csv || $norm == tsv || $norm == json || $norm == jsonl || $norm == ndjson || \
             $norm == parquet || $norm == pq || $norm == html || $norm == htm ]]; then
       : # read_csv, read_json, read_parquet and read_html_blocks take the file by any name: no symlink
@@ -2250,17 +2265,17 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
               $key == *.mediawiki || $key == *.ipynb ]]; then
         exts="panduck"
         case $key in
-          *.docx)      from="read_docx_blocks('$src')" ;;
-          *.odt)       from="read_odt_blocks('$src')" ;;
-          *.epub)      from="read_epub_blocks('$src')" ;;
-          *.org)       from="read_org_blocks('$src')" ;;
-          *.tex)       from="read_latex_blocks('$src')" ;;
-          *.rtf)       from="read_rtf_blocks('$src')" ;;
-          *.textile)   from="read_textile_blocks('$src')" ;;
-          *.mediawiki) from="read_mediawiki_blocks('$src')" ;;
+          *.docx)      from="$(blk_reader docx)" ;;
+          *.odt)       from="$(blk_reader odt)" ;;
+          *.epub)      from="$(blk_reader epub)" ;;
+          *.org)       from="$(blk_reader org)" ;;
+          *.tex)       from="$(blk_reader latex)" ;;
+          *.rtf)       from="$(blk_reader rtf)" ;;
+          *.textile)   from="$(blk_reader textile)" ;;
+          *.mediawiki) from="$(blk_reader mediawiki)" ;;
           # A notebook's markdown cells are parsed by the markdown extension through
           # panduck's expand_embedded, so markdown joins the load list for this one.
-          *.ipynb)     from="read_panduck_doc('$src', expand_embedded := true)"
+          *.ipynb)     from="$(blk_reader ipynb)"
                        exts="panduck markdown" ;;
         esac
       elif [[ $key == *.git || $key == */.git || $key == .git ]]; then
@@ -2342,7 +2357,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     if [[ $key == *.json ]] && is_pandoc_json "$f"; then
       from="read_pandoc_blocks('$src')"; exts+=" panduck"
     elif [[ $key == *.rst ]]; then
-      from="read_rst_blocks('$src')"; exts+=" panduck"
+      from="$(blk_reader rst)"; exts+=" panduck"
     fi
   fi
   # -F is -Q in words, so it selects wherever -Q does. It compiled its selector only on
@@ -2354,7 +2369,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       read_ast\(*)
         selector=$(compile_astcss "$find_query" "$(code_lang_hint)") || exit $?
         from="ast_select('$src', '$(q "$selector")'${ast_lang:+, language := '$(q "$ast_lang")'})" ;;
-      read_*_blocks\(*|read_panduck_doc\(*|"(SELECT unnest(parse_markdown_to_duck_blocks"*)
+      read_*_blocks\(*|read_panduck_doc\(*|doc_reader\(*|"(SELECT unnest(parse_markdown_to_duck_blocks"*)
         selector=$(compile_astcss "$find_query" document) || exit $? ;;
       *) die "-F finds document blocks or code, and $f is read as data; drop -F or use -w" 64 ;;
     esac
@@ -2401,7 +2416,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     else
       die "-x: $f has $n_real tables; pick one with -E table:N" 1
     fi
-  elif [[ ( $from == read_*_blocks\(* || $from == read_panduck_doc\(* || $from == "$md_reader" ) &&
+  elif [[ ( $from == read_*_blocks\(* || $from == read_panduck_doc\(* || $from == doc_reader\(* || $from == "$md_reader" ) &&
         ( -n ${selector:-} || -n $extract_kind || -n $as_data ) ]]; then
     if [[ -n ${selector:-} ]]; then
       doc="SELECT list(b) AS blocks FROM $from b"
@@ -3057,14 +3072,14 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
     # pipeline every other format uses.
     exts="panduck"
     case "$key" in
-      *.docx)      doc="SELECT list(b) AS blocks FROM read_docx_blocks('$src') b" ;;
-      *.odt)       doc="SELECT list(b) AS blocks FROM read_odt_blocks('$src') b" ;;
-      *.epub)      doc="SELECT list(b) AS blocks FROM read_epub_blocks('$src') b" ;;
-      *.org)       doc="SELECT list(b) AS blocks FROM read_org_blocks('$src') b" ;;
-      *.tex)       doc="SELECT list(b) AS blocks FROM read_latex_blocks('$src') b" ;;
-      *.rtf)       doc="SELECT list(b) AS blocks FROM read_rtf_blocks('$src') b" ;;
-      *.textile)   doc="SELECT list(b) AS blocks FROM read_textile_blocks('$src') b" ;;
-      *.mediawiki) doc="SELECT list(b) AS blocks FROM read_mediawiki_blocks('$src') b" ;;
+      *.docx)      doc="SELECT list(b) AS blocks FROM $(blk_reader docx) b" ;;
+      *.odt)       doc="SELECT list(b) AS blocks FROM $(blk_reader odt) b" ;;
+      *.epub)      doc="SELECT list(b) AS blocks FROM $(blk_reader epub) b" ;;
+      *.org)       doc="SELECT list(b) AS blocks FROM $(blk_reader org) b" ;;
+      *.tex)       doc="SELECT list(b) AS blocks FROM $(blk_reader latex) b" ;;
+      *.rtf)       doc="SELECT list(b) AS blocks FROM $(blk_reader rtf) b" ;;
+      *.textile)   doc="SELECT list(b) AS blocks FROM $(blk_reader textile) b" ;;
+      *.mediawiki) doc="SELECT list(b) AS blocks FROM $(blk_reader mediawiki) b" ;;
       # A notebook's markdown cells are parsed by the MARKDOWN extension, through
       # panduck's expand_embedded, so markdown joins the load list for this format
       # alone. With markdown absent panduck raises a named error naming the install
@@ -3088,7 +3103,7 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
       #             table has no pandoc_ast attribute
       # Prose, headings, lists, quotes, code and outputs are all present either way.
       *.ipynb)     exts="panduck markdown"
-                   doc="SELECT list(b) AS blocks FROM read_panduck_doc('$src', expand_embedded := true) b" ;;
+                   doc="SELECT list(b) AS blocks FROM $(blk_reader ipynb) b" ;;
     esac ;;
   *.rst)
     # The last format that used pandoc(1). Teague moved it to panduck on 2026-11-16,
@@ -3106,7 +3121,7 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
     # do, duckeye_drop_note_bodies() does it here, with the same rule.
     exts="panduck"
     premacro+=$DUCKEYE_SQL_NOTES
-    doc="SELECT duckeye_drop_note_bodies(list(b)) AS blocks FROM read_rst_blocks('$src') b" ;;
+    doc="SELECT duckeye_drop_note_bodies(list(b)) AS blocks FROM $(blk_reader rst) b" ;;
   http*://*)
     # Assume http(s):// with no extension is HTML
     exts="webbed"

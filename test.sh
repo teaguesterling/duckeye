@@ -1813,6 +1813,18 @@ has 'no temp dir: no-extension file named with -f tsv, TMPDIR missing'     'tsvv
 has 'no temp dir: no-extension file named with -f json, TMPDIR missing'    'jsonval1' env TMPDIR="$_nt_missing" $DUCKEYE -f json "$TMP/noext_json"
 has 'no temp dir: no-extension file named with -f jsonl, TMPDIR missing'   'jsonlval2' env TMPDIR="$_nt_missing" $DUCKEYE -f jsonl "$TMP/noext_jsonl"
 has 'no temp dir: no-extension file named with -f parquet, TMPDIR missing' 'pqval1'   env TMPDIR="$_nt_missing" $DUCKEYE -f parquet "$TMP/noext_pq"
+# panduck's doc_reader takes the registry name as `format`, so a no-suffix file named with
+# -f needs no symlink for these (panduck 0.15.0; item 11). pandoc and dblocks are not here.
+if command -v pandoc >/dev/null 2>&1; then
+  printf '# Alphaword\n\nbody text\n' > "$TMP/nt_src.md"
+  for _nt_f in docx odt epub org tex rtf textile mediawiki rst ipynb; do
+    _nt_w=$_nt_f; [[ $_nt_f == tex ]] && _nt_w=latex
+    pandoc "$TMP/nt_src.md" -t "$_nt_w" -o "$TMP/noext_$_nt_f" 2>/dev/null || { skipping "no temp dir: -f $_nt_f" "pandoc cannot write $_nt_w"; continue; }
+    has "no temp dir: no-extension file named with -f $_nt_f, TMPDIR missing" 'Alphaword' env TMPDIR="$_nt_missing" $DUCKEYE -t text -f "$_nt_f" "$TMP/noext_$_nt_f"
+  done
+else
+  skipping 'no temp dir: -f docx, odt, epub, ... on a no-suffix file' 'pandoc is not installed (it makes the fixtures)'
+fi
 dies_with 'no temp dir: empty result still reported'     'no section matching' env TMPDIR="$_nt_missing" $DUCKEYE -S zzz_no_such_section "$TMP/doc.md"
 # Stdin CODE still spools to a temp file: sitting_duck's style 'source' re-reads the
 # file from disk (measured on v1.20.0: "style 'source' re-reads the file"), and zip

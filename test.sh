@@ -1725,6 +1725,11 @@ else fail=$((fail+1)); printf '  FAIL %s (%s)\n' 'cap: NUL in stderr, a failed c
 _r=$(_capnul 0)
 if [[ $_r =~ ^rc=[0-9]+$ ]]; then pass=$((pass+1)); printf '  ok   %s\n' 'cap: NUL in stderr, the status is a number'
 else fail=$((fail+1)); printf '  FAIL %s (%s)\n' 'cap: NUL in stderr, the status is a number' "$_r"; fi
+# The status must not come from the stream the child writes to: NUL then digits in its
+# stderr read as the status (rc 3 read as 0; review F5, remainder).
+_r=$(eval "$(sed -n '/^cap() {/,/^}/p' "${DUCKEYE%% *}")"; cap sh -c 'printf "e\0000" >&2; exit 3' 2>/dev/null; printf 'rc=%s' "$cap_rc")
+if [[ $_r == rc=3 ]]; then pass=$((pass+1)); printf '  ok   %s\n' 'cap: NUL and digits in stderr do not change the status'
+else fail=$((fail+1)); printf '  FAIL %s (%s)\n' 'cap: NUL and digits in stderr do not change the status' "$_r"; fi
 # Both builds: a real error in a whole-file view is not retried (one duckdb process,
 # a non-zero exit), as at 958cc410.
 srccnt -f ast:nosuchlang -t text "$TMP/src.py"; _rc=$?

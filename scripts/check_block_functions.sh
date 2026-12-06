@@ -40,7 +40,7 @@ TARGET=${1:-./duckeye}
 # quackie_stack is here for -f transcript (read_session). It is not on the community
 # registry, so CI cannot install it: owner_of names it, and read_session is reported
 # UNVERIFIABLE there, not UNRESOLVED.
-: "${DUCKEYE_CHECK_EXTS:=$DUCKEYE_BASE webbed markdown panduck sitting_duck zim pdf excel yaml toml zipfs duck_tails read_lines textplot quackie_stack}"
+: "${DUCKEYE_CHECK_EXTS:=$DUCKEYE_BASE webbed markdown panduck sitting_duck zim pdf excel yaml toml zipfs duck_tails read_lines textplot quackie_stack duck_hunt}"
 
 command -v duckdb >/dev/null || { echo 'duckdb not on PATH' >&2; exit 2; }
 [[ -r $TARGET ]] || { echo "cannot read $TARGET" >&2; exit 2; }

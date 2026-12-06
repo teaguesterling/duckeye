@@ -714,7 +714,11 @@ fi
 sent_any() { : >"$TMP/spy/sql"; PATH="$TMP/spy:$PATH" $DUCKEYE "$@" >/dev/null 2>&1; cat "$TMP/spy/sql"; }
 # sent_in FILE ARGS... -- as sent, with FILE on standard input.
 sent_in() { local i=$1; shift; : >"$TMP/spy/sql"; PATH="$TMP/spy:$PATH" $DUCKEYE "$@" <"$i" >/dev/null && cat "$TMP/spy/sql"; }
-has 'c3: a .md file asks panduck by name and bytes' "panduck_sniff_format('$TMP/doc.md', NULL, (SELECT content FROM read_blob(" \
+# Name and bytes, not the SQL that carries the bytes: the name is the first argument,
+# the MIME is NULL, and the bytes argument is not NULL.
+has 'c3: a .md file asks panduck by name' "panduck_sniff_format('$TMP/doc.md', NULL," \
+    sent -T "$TMP/doc.md"
+no_leak 'c3: a .md file gives panduck its bytes' "panduck_sniff_format('$TMP/doc.md', NULL, NULL)" \
     sent -T "$TMP/doc.md"
 has 'c3: a .md file still reads as markdown' '  Alpha'  $DUCKEYE -T "$TMP/doc.md"
 has 'c3: a .ipynb file asks panduck' "panduck_sniff_format('$TMP/nb.ipynb', NULL," sent "$TMP/nb.ipynb"
@@ -739,7 +743,9 @@ has 'c3: a no-suffix html page reads by its first bytes' 'html body text' $DUCKE
 printf '#!/usr/bin/env python3\nclass Worker:\n    pass\n' >"$TMP/runme"
 has 'c3: a no-suffix python script reads by its shebang' 'Worker' $DUCKEYE -T "$TMP/runme"
 # Standard input has no name: panduck gets NULL for it, not the spool file's name.
-has 'c3: stdin asks panduck with no name and no MIME' 'panduck_sniff_format(NULL, NULL, (SELECT content' \
+has 'c3: stdin asks panduck with no name and no MIME' 'panduck_sniff_format(NULL, NULL,' \
+    sent_in "$TMP/doc.md" -T -
+no_leak 'c3: stdin gives panduck its bytes' 'panduck_sniff_format(NULL, NULL, NULL)' \
     sent_in "$TMP/doc.md" -T -
 has 'c3: stdin markdown still reads as markdown' '  Alpha' bash -c "$DUCKEYE -T - <'$TMP/doc.md'"
 # A URL: the name only, MIME NULL. The query string is not part of the suffix.
@@ -1630,7 +1636,34 @@ if [[ -n $sd_source ]]; then
   _n=$(grep -c 'read_ast(' "$TMP/srccnt.args")
   if (( _n == 0 )); then pass=$((pass+1)); printf '  ok   %s\n' 'source view parses the file once (no read_ast)'
   else fail=$((fail+1)); printf '  FAIL %s (%s read_ast lines)\n' 'source view parses the file once (no read_ast)' "$_n"; fi
+  # Ctrl-C during the 'source' view: duckeye stops duckdb and its own subshells, waits
+  # for them, and exits 130 with no output and no rerun. The stub duckdb ignores SIGINT
+  # in the 'source' run, as a long parse does, so only duckeye can stop it.
+  mkdir -p "$TMP/cint"
+  printf '#!/usr/bin/env bash\necho "$$" >>"$CINT_LOG"\ncase "$*" in *"style := '"'source'"'"*) trap "" INT; exec sleep 30 ;; esac\nexec "$CINT_REAL" "$@"\n' >"$TMP/cint/duckdb"
+  chmod +x "$TMP/cint/duckdb"
+  : >"$TMP/cint.log"
+  # A background job of a script starts with SIGINT ignored, and an ignored signal
+  # cannot be trapped: --default-signal gives duckeye the SIGINT a terminal gives it.
+  env --default-signal=INT PATH="$TMP/cint:$PATH" CINT_REAL="$(command -v duckdb)" CINT_LOG="$TMP/cint.log" \
+    setsid $DUCKEYE -t text "$TMP/src.py" >"$TMP/cint.out" 2>"$TMP/cint.err" &
+  _pid=$!
+  for _i in $(seq 100); do [[ -s $TMP/cint.log ]] && break; sleep 0.1; done
+  _pg=$(ps -o pgid= -p "$_pid" | tr -d ' ')
+  kill -INT -- "-$_pg"
+  sleep 2
+  _left=$(pgrep -g "$_pg" | wc -l)
+  if kill -0 "$_pid" 2>/dev/null; then _rc=running; else wait "$_pid"; _rc=$?; fi
+  _starts=$(wc -l <"$TMP/cint.log")
+  if [[ $_left == 0 && $_rc == 130 && ! -s $TMP/cint.out && $_starts == 1 ]]; then
+    pass=$((pass+1)); printf '  ok   %s\n' 'Ctrl-C on the source view stops duckdb, exits 130'
+  else fail=$((fail+1))
+    printf '  FAIL %s (left=%s rc=%s stdout=%s starts=%s)\n' 'Ctrl-C on the source view stops duckdb, exits 130' \
+      "$_left" "$_rc" "$(wc -c <"$TMP/cint.out")" "$_starts"
+  fi
+  kill -KILL -- "-$_pg" 2>/dev/null; wait "$_pid" 2>/dev/null
 else
+  skipping 'Ctrl-C on the source view stops duckdb, exits 130' 'no style source'
   for _f in src.py src.rs src_script; do skipping "source view of $_f: every byte, with headings" 'no style source'; done
   skipping 'source view keeps file line numbers for -n' 'no style source'
   skipping 'source view prints the definition heading'  'no style source'
@@ -1679,6 +1712,24 @@ if (( $(id -u) != 0 )); then
   _sdf 'an unreadable file tries source' no "$TMP/sdf/unread"
   chmod 644 "$TMP/sdf/unread/.duckdb/extensions/v2.0.1/linux_amd64/sitting_duck.duckdb_extension"
 else skipping 'an unreadable file tries source' 'root reads any file'; fi
+# cap with a NUL in the child's stderr: the status must still read as a number, and a
+# failed child must not read as success (review F5, probe nul-stderr).
+_capnul() {
+  eval "$(sed -n '/^cap() {/,/^}/p' "${DUCKEYE%% *}")"
+  cap sh -c "printf e1 >&2; printf 'x\\0y' >&2; printf out; exit $1" 2>/dev/null
+  printf 'rc=%s\n' "$cap_rc"
+}
+_r=$(_capnul 3)
+if [[ $_r =~ ^rc=[0-9]+$ && $_r != rc=0 ]]; then pass=$((pass+1)); printf '  ok   %s\n' 'cap: NUL in stderr, a failed child stays a failure'
+else fail=$((fail+1)); printf '  FAIL %s (%s)\n' 'cap: NUL in stderr, a failed child stays a failure' "$_r"; fi
+_r=$(_capnul 0)
+if [[ $_r =~ ^rc=[0-9]+$ ]]; then pass=$((pass+1)); printf '  ok   %s\n' 'cap: NUL in stderr, the status is a number'
+else fail=$((fail+1)); printf '  FAIL %s (%s)\n' 'cap: NUL in stderr, the status is a number' "$_r"; fi
+# The status must not come from the stream the child writes to: NUL then digits in its
+# stderr read as the status (rc 3 read as 0; review F5, remainder).
+_r=$(eval "$(sed -n '/^cap() {/,/^}/p' "${DUCKEYE%% *}")"; cap sh -c 'printf "e\0000" >&2; exit 3' 2>/dev/null; printf 'rc=%s' "$cap_rc")
+if [[ $_r == rc=3 ]]; then pass=$((pass+1)); printf '  ok   %s\n' 'cap: NUL and digits in stderr do not change the status'
+else fail=$((fail+1)); printf '  FAIL %s (%s)\n' 'cap: NUL and digits in stderr do not change the status' "$_r"; fi
 # Both builds: a real error in a whole-file view is not retried (one duckdb process,
 # a non-zero exit), as at 958cc410.
 srccnt -f ast:nosuchlang -t text "$TMP/src.py"; _rc=$?
@@ -1717,6 +1768,52 @@ has 'non-UTF-8 code file renders with no error' 'def g():' $DUCKEYE -t text "$TM
 printf 'x = "\xf4\x90\x80\x80"\ndef c():\n    pass\n' > "$TMP/src_above.py"
 has 'code point above U+10FFFF renders its text' 'def c():' $DUCKEYE -t text "$TMP/src_above.py"
 ok  'code point above U+10FFFF exits 0'          $DUCKEYE -t text "$TMP/src_above.py"
+# No temp directory for a run that needs no temp file (Teague, 2026-12-04: "nothing
+# should require a temporary directory"). TMPDIR names a folder that does not exist,
+# or one that cannot be written: a run on a file must work all the same, because it
+# must not try to create anything there. Each case covers one former $tmp use: the
+# output buffer, the 'source' error capture and its rerun, the sniff head and its
+# error capture, and the empty-result report.
+_nt_missing=$TMP/no-such-tmpdir
+mkdir -p "$TMP/ro-tmpdir"; chmod 555 "$TMP/ro-tmpdir"
+printf '# Sniffed Head\n\nbody text\n' > "$TMP/noext_doc"
+has 'no temp dir: code file view, TMPDIR missing'        'def c():'        env TMPDIR="$_nt_missing" $DUCKEYE -t text "$TMP/src_above.py"
+has 'no temp dir: code file view, TMPDIR read-only'      'def g():'        env TMPDIR="$TMP/ro-tmpdir" $DUCKEYE -t text "$TMP/src_latin1.py"
+has 'no temp dir: markdown view, TMPDIR missing'         'Alpha'           env TMPDIR="$_nt_missing" $DUCKEYE "$TMP/doc.md"
+# panduck 0.15.0 sniffs no plain markdown by its bytes (panduck_sniff_format gives NULL
+# with no MIME type), so -f md is the way to put a file with no .md suffix on that route.
+has 'no temp dir: no-extension file named with -f md, TMPDIR missing' 'Sniffed Head' env TMPDIR="$_nt_missing" $DUCKEYE -f md "$TMP/noext_doc"
+# -f md on a file with no .md suffix reads the text, not the path. It must give the
+# same output as the same file named .md for the data modes too (review F7: -x, -E and
+# -d -Q exited 64 because the content reader was not seen as a document reader).
+printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' > "$TMP/onetbl_noext"
+cp "$TMP/onetbl_noext" "$TMP/onetbl.md"
+_same_md() { # NAME ARGS...: same output and status on onetbl_noext (-f md) and onetbl.md
+  local n=$1 a b ra rb; shift
+  a=$($DUCKEYE "$@" -f md "$TMP/onetbl_noext" 2>&1); ra=$?
+  b=$($DUCKEYE "$@" "$TMP/onetbl.md" 2>&1); rb=$?
+  if (( ra == 0 && rb == 0 )) && [[ -n $a && $a == "$b" ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (rc %s vs %s; %q)\n' "$n" "$ra" "$rb" "${a:0:80}"; fi
+}
+_same_md 'no-suffix -f md: -x equals the .md file' -x -t csv
+_same_md 'no-suffix -f md: -E table:1 equals the .md file' -E table:1 -t csv
+_same_md 'no-suffix -f md: -d -Q equals the .md file' -d -Q table -t csv
+# read_csv takes a file by any name, so -f csv on a no-suffix file needs no symlink.
+printf 'ka,kb\nv1,v2\n' > "$TMP/noext_csv"
+has 'no temp dir: no-extension file named with -f csv, TMPDIR missing' 'v1' env TMPDIR="$_nt_missing" $DUCKEYE -f csv "$TMP/noext_csv"
+dies_with 'no temp dir: empty result still reported'     'no section matching' env TMPDIR="$_nt_missing" $DUCKEYE -S zzz_no_such_section "$TMP/doc.md"
+# Stdin CODE still spools to a temp file: sitting_duck's style 'source' re-reads the
+# file from disk (measured on v1.20.0: "style 'source' re-reads the file"), and zip
+# documents need a seekable file. Until sitting_duck reads 'source' from the rows,
+# the stdin view keeps its temp folder and must leave nothing behind.
+mkdir -p "$TMP/count-tmpdir"
+_nt_out=$(printf 'def k():\n    return 1\n' | env TMPDIR="$TMP/count-tmpdir" $DUCKEYE -f py -t text - 2>&1)
+if [[ $_nt_out == *'def k():'* && -z $(ls -A "$TMP/count-tmpdir") ]]; then
+  pass=$((pass+1)); printf '  ok   %s\n' 'stdin code view works and leaves no temp files'
+else
+  fail=$((fail+1)); printf '  FAIL %s (out %q, left %q)\n' 'stdin code view works and leaves no temp files' "${_nt_out:0:120}" "$(ls -A "$TMP/count-tmpdir")"
+fi
+chmod 755 "$TMP/ro-tmpdir"
 # -n USED to be the row limit. Reading `-n 5` as "number lines, file 5" would fail far
 # from the cause, so a bare number after -n refuses and names the new flag.
 dies_with 'old -n N names -l'  'use -l' $DUCKEYE -r -n 2 "$TMP/test_code.py"

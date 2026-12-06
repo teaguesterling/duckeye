@@ -2266,7 +2266,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       read_ast\(*)
         selector=$(compile_astcss "$find_query" "$(code_lang_hint)") || exit $?
         from="ast_select('$src', '$(q "$selector")'${ast_lang:+, language := '$(q "$ast_lang")'})" ;;
-      read_*_blocks\(*|read_panduck_doc\(*)
+      read_*_blocks\(*|read_panduck_doc\(*|"(SELECT unnest(parse_markdown_to_duck_blocks"*)
         selector=$(compile_astcss "$find_query" document) || exit $? ;;
       *) die "-F finds document blocks or code, and $f is read as data; drop -F or use -w" 64 ;;
     esac
@@ -2313,7 +2313,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     else
       die "-x: $f has $n_real tables; pick one with -E table:N" 1
     fi
-  elif [[ ( $from == read_*_blocks\(* || $from == read_panduck_doc\(* ) &&
+  elif [[ ( $from == read_*_blocks\(* || $from == read_panduck_doc\(* || $from == "$md_reader" ) &&
         ( -n ${selector:-} || -n $extract_kind || -n $as_data ) ]]; then
     if [[ -n ${selector:-} ]]; then
       doc="SELECT list(b) AS blocks FROM $from b"

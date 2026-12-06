@@ -4,9 +4,9 @@
 
 ---
 
-## 1. Table of Contents (`-t`)
+## 1. Table of Contents (`-T`)
 
-The `-t, --toc` flag parses the document structure and prints its heading hierarchy, indented by level:
+The `-T, --toc` flag parses the document structure and prints its heading hierarchy, indented by level:
 
 ```console
 $ duckeye -T spec.md
@@ -17,7 +17,7 @@ Title
     Beta Sub
 ```
 
-Every heading emitted by `-t` can be passed directly into `-S`.
+Every heading emitted by `-T` can be passed directly into `-S`.
 
 ---
 
@@ -60,13 +60,31 @@ The `-Q, --select SELECTOR` flag queries and extracts specific code structures u
 $ duckeye -Q '.func' service.py
 
 # Extract a specific class and its methods
-$ duckeye -Q '.class#Calculator' math_lib.py
+$ duckeye -Q '.class#Calculator' service.py
 
 # Extract async functions
-$ duckeye -Q '.func:async' routes.js
+$ duckeye -Q '.func:async' service.py
+▍ fetch(url)
+
+┃ python
+┃ async def fetch(url):
+┃     await asyncio.sleep(0)
+┃     return url
 
 # Target test functions by name pattern
-$ duckeye -Q '.func[name^=test_]' test_suite.py
+$ duckeye -Q '.func[name^=test_]' service.py
+```
+
+`-n` numbers the lines by their line in the file, like `cat -n`, so you can cite `file:line`:
+
+```console
+$ duckeye -n -S add service.py
+▍ add(self, a, b)
+
+┃ python
+┃      7	    def add(self, a, b):
+┃      8	        return a + b
+…
 ```
 
 ---
@@ -188,9 +206,31 @@ The `-t, --to FMT` flag serializes the extracted document or section into differ
 * `ansi` (default): Styled terminal rendering with 24-bit color.
 * `text`: Plain text with ANSI escape codes stripped.
 * `html`: HTML document tags (`<h1>`, `<p>`, `<pre><code>`).
-* `md`: Markdown (converts section through pandoc).
+* `md`: Markdown, written by `duck_blocks_to_md`. No `pandoc` binary is needed.
 * `blocks`: Raw JSON array of DuckDB `duck_block` structs.
 * `pandoc`: Pandoc JSON AST.
+
+`-t` does not apply to `-T`. Under `-d`, `-z` and `-Z`, `-t` names a DuckDB writer instead:
+`box`, `csv`, `tsv`, `json`, `jsonl`, `md`, `html`, `latex`, `line`, `list`, `ascii`,
+`column`, `table`, `insert` or `quote`.
+
+```console
+$ duckeye -d -t csv -l 3 products.parquet
+id,category,price,created_date,in_stock
+1,electronics,0.99,2026-01-01,false
+2,groceries,37.99,2026-01-02,true
+3,tools,74.99,2026-01-03,true
+```
+
+`-o FILE` writes to a file instead of stdout, with no escape codes. Data modes write JSONL
+to a file, as they do to a pipe:
+
+```console
+$ duckeye -d events.json -o out.jsonl
+$ cat out.jsonl
+{"level":"ERROR","msg":"disk full"}
+{"level":"INFO","msg":"ok"}
+```
 
 ### Reading one format, querying as HTML, writing another
 
@@ -240,7 +280,20 @@ $ duckeye -Z 'data/*.parquet'
 
 ## 8. Code & Document Intelligence (Natural Language & Semantic Re-ranking)
 
-`duckeye` incorporates decoupled local intelligence for semantic discovery, structural pruning, and discriminative re-ranking:
+!!! warning "Experimental"
+    `-F` and `-R` are experimental. Their flags, settings and requests can change in a
+    later release.
+
+`duckeye` incorporates decoupled local intelligence for semantic discovery, structural pruning, and discriminative re-ranking.
+
+`-F` needs a model server at `DUCKEYE_LLM_ENDPOINT`, and `-R` needs one at
+`DUCKEYE_RERANK_ENDPOINT` (see the [CLI Reference](cli_reference.md#environment-variables)).
+If the server is not there, the command exits 1:
+
+```console
+$ duckeye -F "add method" service.py
+duckeye: could not connect to LLM daemon for --find (add method). Set DUCKEYE_LLM_ENDPOINT.
+```
 
 ### Natural Language Discovery (`-F, --find`)
 Translates natural language descriptions (with no mandatory prefixes) into ASTCSS or document CSS selectors via a local compiler model (`qwen3.5-0.8b-astcss`):

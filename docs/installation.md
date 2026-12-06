@@ -12,6 +12,10 @@
   table reads, call panduck functions that arrived in 0.15.0. On an older panduck
   they exit 2 with a line that says to run `duckeye --update`.
 * **`http_client` from Query.Farm** for `-F` and `-R`. `duckeye --init` installs it. The requests, and a `DUCKEYE_LLM_KEY` or `DUCKEYE_API_KEY`, go through DuckDB, not curl. The key goes to DuckDB on stdin, so it stays off `ps`. A key sent over `http://` to a host that is not loopback prints a warning and is still sent.
+* **`-f log`** needs a panduck with format families, a release after v0.15.0. With
+  panduck v0.15.0 it exits 2 with a line that says to run `duckeye --update`.
+  `-f transcript` needs no panduck. It needs the `quackie_stack` extension. It is not on the community
+  registry, so build it from its repository.
 * **Pandoc** is not needed. `.rst`, `.docx`, `.epub`, `.odt`, `.tex`, `.org`, `.ipynb`, `.rtf`, `.textile` and `.mediawiki` read through the `panduck` extension.
 
 ---
@@ -87,8 +91,43 @@ duckeye --init
 ### Initializing Extensions
 Running `duckeye --init` installs:
 
-* **Official Extensions**: `http`, `aws`, `excel`
-* **Community Extensions**: `duck_block_utils`, `markdown`, `webbed`, `zim`, `pdf`, `sitting_duck`, `panduck`, `yaml`, `toml`, `read_lines`, `duck_tails`, `zipfs`, `textplot`
+* **Official extensions** (`DUCKEYE_OFFICIAL`): `http`, `aws`, `excel`
+* **Community extensions** (`DUCKEYE_COMMUNITY`): `duck_block_utils`, `markdown`, `webbed`, `zim`, `pdf`, `yaml`, `toml`, `read_lines`, `duck_tails`, `zipfs`, `sitting_duck`, `panduck`, `dmb`, `duck_hunt`
+* **Query.Farm extensions** (`DUCKEYE_QUERYFARM`): `textplot`, `http_client`
+
+`--init` prints one line for each extension. On DuckDB v2.0.1 the community registry has no
+`toml` build, so `--init` reports it as unavailable and `.toml` files do not read. `--init`
+also reports `quackie_stack` as not installed, because it is not on the community registry.
+
+```console
+$ duckeye --init
+http                 core       installed
+…
+toml                 community  UNAVAILABLE for this DuckDB version — .toml will not read
+…
+duck_hunt            community  installed
+textplot             query_farm installed
+http_client          query_farm installed
+quackie_stack        -          not installed: not on the community registry; -f transcript needs it
+…
+```
+
+### Query.Farm extensions
+
+`textplot` and `http_client` come from Query.Farm's own repository, a third-party source.
+`textplot` draws the `-Z` sparklines. `http_client` sends the `-F` and `-R` requests.
+duckeye always sets `QUERY_FARM_TELEMETRY_OPT_OUT=1`, so these extensions do not contact
+Query.Farm when they load.
+
+To decline Query.Farm, set the variable to empty before `--init`:
+
+```bash
+DUCKEYE_QUERYFARM= duckeye --init
+```
+
+Without these extensions, `-Z` has no sparklines, and `-F` and `-R` do not work.
+`DUCKEYE_QUERYFARM_URL` sets the repository prefix
+(default: `https://duckdb-extensions.query.farm`).
 
 ### Updating Extensions & Script
 Keep DuckDB extensions, `duckeye`, and AI skills updated with:
@@ -97,4 +136,9 @@ Keep DuckDB extensions, `duckeye`, and AI skills updated with:
 duckeye --update
 ```
 
-This runs DuckDB's `UPDATE EXTENSIONS;`, verifies that all required extensions are installed, and pulls the latest `duckeye` updates.
+`--update` does these steps:
+
+1. It runs DuckDB's `UPDATE EXTENSIONS;`.
+2. If `duckeye` is in a git checkout, it runs `git pull --ff-only` there, then `install.sh --no-init`.
+   Otherwise it downloads the latest `duckeye` and `install.sh` from GitHub.
+3. It runs `duckeye --init`.

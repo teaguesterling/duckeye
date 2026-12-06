@@ -741,22 +741,22 @@ q() { printf '%s' "${1//\'/\'\'}"; }
 
 # cap CMD...: run CMD and keep its stdout in cap_out, its stderr in cap_err and its exit
 # status in cap_rc, with no file. The stream from the process substitution is stderr,
-# NUL, the status, NUL, then stdout. stderr and the status are short, so `read` takes
-# them; stdout can be large, so `cat` takes it in blocks. Measured: a 2 MB stdout takes
-# 0.33 s, where `read -d ''` alone took 2.6 s. Trailing newlines are kept; NUL bytes
-# are not (bash cannot hold them).
+# NUL, then stdout. The status does not travel in that stream, which the child's own
+# output can reach: the substitution exits with it, and `wait` reads it. stderr is
+# short, so `read` takes it; stdout can be large, so `cat` takes it in blocks.
+# Measured: a 2 MB stdout takes 0.33 s, where `read -d ''` alone took 2.6 s. Trailing
+# newlines are kept; NUL bytes are not (bash cannot hold them), and a NUL in the
+# child's stderr ends cap_err there.
 #
 # Ctrl-C or SIGTERM during cap: this shell is in `read`, not in `wait`, so without a
 # trap it dies and leaves duckdb and the subshells running. cap_stop stops them first.
 cap() {
   local _o _r
   trap cap_stop INT TERM
-  { IFS= read -rd '' cap_err; IFS= read -rd '' cap_rc; cap_out=$(cat; printf .); cap_out=${cap_out%.}; } < <(
-    { _o=$("$@"; _r=$?; printf .; exit $_r); _r=$?; printf '\0%s\0%s' "$_r" "${_o%.}"; } 2>&1)
+  { IFS= read -rd '' cap_err; cap_out=$(cat; printf .); cap_out=${cap_out%.}; } < <(
+    { _o=$("$@"; _r=$?; printf .; exit $_r); _r=$?; printf '\0%s' "${_o%.}"; exit $_r; } 2>&1)
+  wait $!; cap_rc=$?
   trap - INT TERM
-  # A NUL in the child's stderr shifts the fields, so the status read is not a number.
-  # (( )) would read that as 0, success: it is a failure (EX_SOFTWARE) instead.
-  [[ $cap_rc =~ ^[0-9]+$ ]] || cap_rc=70
 }
 
 # cap_stop: TERM every process this shell started (duckdb, the subshells), KILL any

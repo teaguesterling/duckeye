@@ -1698,10 +1698,15 @@ fi
 # sitting_duck reject anything without the expected extension. Rename spooled stdin
 # or create a temporary symlink so DuckDB's scanners accept the file.
 # Markdown needs no symlink: its text goes to parse_markdown_to_duck_blocks, which gives
-# the same blocks (md_reader below). The other formats keep the symlink: their readers
-# take a file name only (read_ast and ast_to_blocks_list for code, read_pdf, the pandoc
-# readers), and none takes a format argument (measured on sitting_duck 1.19.0 and
-# 4661c044f8, panduck 0.15.0).
+# the same blocks (md_reader below). So does csv: read_csv takes the file by any name.
+# Every other -f format on a file with no matching suffix keeps the symlink, and so a
+# temp folder: tsv, json, jsonl, ndjson, parquet, pdf, html, htm, docx, odt, epub, org,
+# tex (latex), rtf, textile, mediawiki, rst, pandoc, and code (py, sh, js, ...), in the
+# default view and under -d (measured with TMPDIR missing, duckeye 23f39aa+; only md,
+# txt and csv ran). Their readers take a file name only (read_ast and ast_to_blocks_list
+# for code, read_pdf, the pandoc readers), and none takes a format argument (measured on
+# sitting_duck 1.19.0 and 4661c044f8, panduck 0.15.0). A no-suffix html file with no -f
+# (sniffed) keeps it too (measured); a no-suffix csv or md with no -f is refused.
 md_text=
 if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f != zim://* && ( -f $f || -n ${from_stdin:-} ) ]]; then
   base=$(basename "$f")
@@ -1710,6 +1715,8 @@ if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f 
       mv "$f" "$f.$norm" && f=$f.$norm
     elif [[ $norm == md ]]; then
       md_text=1
+    elif [[ $norm == csv ]]; then
+      : # read_csv takes the file by any name: no symlink
     else
       target_path=$(realpath "$f" 2>/dev/null || readlink -f "$f" 2>/dev/null || echo "$PWD/$f")
       need_tmp

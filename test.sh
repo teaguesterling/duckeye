@@ -3605,6 +3605,9 @@ EOF
 # The message is inline text now, so -t md escapes its backticks (\`x\`): correct markdown.
 _fact='**error** `src/main.rs:3:13` E0425 — cannot find value \`x\` in this scope'
 families has     '-t md: the fact line'                      "$_fact" $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+# A bare .log (no -f) takes the same route as -f log: duckeye's own duck_hunt macro, so its
+# fact line shows. Panduck's auto guess (removed in panduck #228) would not print it.
+families has     'a bare .log with no -f uses duckeye'"'"'s log route' "$_fact" $DUCKEYE -t md "$TMP/build.log"
 families has     '-t md: a warning keeps its severity'       '**warning** `src/lib.rs:7:9` — unused variable' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     '-t md: the raw line under the fact'        '```text'$'\n''error[E0425]: cannot find value' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     '-t md: an event with no file stays under the tool' '# cargo'$'\n' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"

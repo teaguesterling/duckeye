@@ -3670,6 +3670,15 @@ else
   has 'unparse: -Q prints the selected function'     'return a + b'    $DUCKEYE -t unparse -Q '.func' "$TMP/min.py"
   no_leak 'unparse: -Q leaves out what it did not select' 'z' \
       $DUCKEYE -t unparse -Q '.func' "$TMP/min.py"
+  # Several files or several -Q matches must not run together (#64 review nit).
+  mkdir -p "$TMP/unp2"
+  printf 'def f(a,b):\n  return a+b\n' > "$TMP/unp2/a.py"
+  printf 'def g(c):\n  return c\n' > "$TMP/unp2/b.py"
+  printf 'class A:\n  def m1(self):\n    return 1\n  def m2(self):\n    return 2\n' > "$TMP/unp2/nest.py"
+  has 'unparse: a glob names each file'              'unp2/b.py' $DUCKEYE -t unparse "$TMP/unp2/[ab].py"
+  has 'unparse: a glob separates files by a blank line' $'return a + b\n\n'"$TMP/unp2/b.py" $DUCKEYE -t unparse "$TMP/unp2/[ab].py"
+  has 'unparse: -Q matches are separated by a blank line' $'return 1\n\ndef m2' \
+      $DUCKEYE -t unparse -Q '.func' "$TMP/unp2/nest.py"
   has 'unparse: stdin with -f py'                    'return a + b' \
       bash -c "$DUCKEYE -t unparse -f py < '$TMP/min.py'"
   # sitting_duck#197: the duckdb language does not unparse. It gives no error, only a

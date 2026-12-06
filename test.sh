@@ -3663,13 +3663,15 @@ if [[ " $unavailable " == *" sitting_duck "* ]] ||
 else
   has 'unparse: python spaces an operator'           'return a + b'    $DUCKEYE -t unparse "$TMP/min.py"
   has 'unparse: python indents 4 spaces per level'   $'\n        return a + b' $DUCKEYE -t unparse "$TMP/min.py"
-  no_leak 'unparse: python keeps no 2-space indent'  $'\n  if a:'      $DUCKEYE -t unparse "$TMP/min.py"
+  # The next four also need real output: absence alone passes on empty output (#64 review).
+  ok 'unparse: python keeps no 2-space indent' bash -c \
+    "out=\$($DUCKEYE -t unparse '$TMP/min.py'); [[ \$out == *'return a + b'* && \$out != *\$'\n  if a:'* ]]"
   ok 'unparse: python output is plain code that parses' bash -c \
-    "$DUCKEYE -t unparse '$TMP/min.py' | python3 -c 'import ast,sys; ast.parse(sys.stdin.read())'"
+    "$DUCKEYE -t unparse '$TMP/min.py' | python3 -c 'import ast,sys; t=sys.stdin.read(); assert t.strip(); ast.parse(t)'"
   has 'unparse: go spaces a parameter list'          'func add(a int, b int) int' $DUCKEYE -t unparse "$TMP/min.go"
   has 'unparse: -Q prints the selected function'     'return a + b'    $DUCKEYE -t unparse -Q '.func' "$TMP/min.py"
-  no_leak 'unparse: -Q leaves out what it did not select' 'z' \
-      $DUCKEYE -t unparse -Q '.func' "$TMP/min.py"
+  ok 'unparse: -Q leaves out what it did not select' bash -c \
+    "out=\$($DUCKEYE -t unparse -Q '.func' '$TMP/min.py'); [[ \$out == *'return a + b'* && \$out != *z* ]]"
   # Several files or several -Q matches must not run together (#64 review nit).
   mkdir -p "$TMP/unp2"
   printf 'def f(a,b):\n  return a+b\n' > "$TMP/unp2/a.py"
@@ -3685,8 +3687,8 @@ else
   # wrong text ("1 unknown_table_ref"), so duckeye has to refuse it by name.
   exits_with 'unparse: duckdb language exits 2 naming it' 2 'duckdb' \
       $DUCKEYE -t unparse -f ast:duckdb "$TMP/q.sql"
-  no_leak 'unparse: duckdb language prints no unparse junk' 'unknown_table_ref' \
-      bash -c "$DUCKEYE -t unparse -f ast:duckdb '$TMP/q.sql' 2>&1"
+  ok 'unparse: duckdb language prints no unparse junk' bash -c \
+    "out=\$($DUCKEYE -t unparse -f ast:duckdb '$TMP/q.sql' 2>&1); [[ \$out == *duckdb* && \$out != *unknown_table_ref* ]]"
   # -t unparse:PRESET passes PRESET to ast_unparse_from. sitting_duck gives the default
   # output for a name it does not know, with no error (measured, v1.19.0 and v1.20.0),
   # so duckeye refuses an unknown name itself.

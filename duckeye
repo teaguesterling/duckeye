@@ -1676,6 +1676,10 @@ if [[ $fam_fmt == transcript* ]]; then
   IFS= read -r fam_n <<<"$cap_out"
   if (( cap_rc != 0 )); then
     fam_why=$(grep -m1 -v '^[[:space:]]*$' <<<"$cap_err")
+    # A runtime label quackie_stack does not know is a usage error, one line (#65 N1); its
+    # own text lists the runtimes it has.
+    [[ $fam_why == *'unsupported runtime'* ]] &&
+      die "-f $fam_fmt: unsupported runtime '$fam_runtime' (${fam_why#*(}" 64
     die "$fam_name: no session events (${fam_why:-quackie_stack could not read it})"
   fi
   [[ $fam_n == 0 ]] && die "$fam_name: no session events (empty, or no line is a $fam_runtime session event)"

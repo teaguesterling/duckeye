@@ -48,7 +48,7 @@ duckeye -t unparse -Q '.func' app.py   # source code rebuilt and formatted (-t u
 ```
 
 `-f FAMILY:SUB` names a reader family: `ast:LANG`, `log[:FORMAT]`, `transcript[:RUNTIME]`, `doc:FMT`, `data:FMT`.
-`-f log` needs `duck_hunt` and a panduck newer than 0.15.0 (`duckeye --update`). `-f transcript` needs
+`-f log` needs `duck_hunt` (`duckeye --update` installs it). `-f transcript` needs
 `quackie_stack`, which is not on the community registry; build it from its repository.
 `-t unparse` is for source code only. A run on a file needs no writable temp folder; stdin and code files
 with no suffix still use one.

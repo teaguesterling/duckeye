@@ -64,7 +64,7 @@ duckeye -Q '.class#Calculator' FILE # extract specific class & methods
 duckeye -Q '.func:async' FILE       # extract async functions
 duckeye -Q '.func[name^=test_]' FILE # extract test functions
 duckeye -T 'src/**/*.py'            # glob outline across multiple source files
-# Known issue (v0.27.0): use one file at a time; a glob mixes the outlines.
+# Known issue (v0.28.0): use one file at a time; a glob mixes the outlines.
 duckeye -d 'data/*.parquet'         # aggregate raw data over multiple files
 ```
 

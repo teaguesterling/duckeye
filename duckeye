@@ -1222,13 +1222,19 @@ setmode() { [[ $mode == full || $mode == "$1" ]] || die 'use only one of -T, -S,
 # itself, so it never knows one, and a guessed text/html would beat a URL's .md suffix
 # (duckeye-android read a .md page as HTML that way, 2026-12-02).
 # Not called in $(...): its refusals must end duckeye, not a subshell.
-sniff() {
-  local nm=NULL hd=NULL has name
-  sniffed=
-  [[ -n $1 ]] && nm="'$(q "$1")'"
+sniff_args() {
+  sniff_nm=NULL sniff_hd=NULL
+  [[ -n $1 ]] && sniff_nm="'$(q "$1")'"
   # The first bytes go in the SQL as a hex literal: no copy of them on disk.
   [[ -n $2 && -f $2 ]] &&
-    hd="from_hex('$(head -c 1024 "$2" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')')"
+    sniff_hd="from_hex('$(head -c 1024 "$2" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')')"
+}
+
+sniff() {
+  local has name
+  sniffed=
+  sniff_args "$1" "$2"
+  local nm=$sniff_nm hd=$sniff_hd
   # The catalog line comes first: on a panduck before 0.15.0 the call is a Catalog Error.
   cap duckdb -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql panduck)
     SELECT count(*) FROM duckdb_functions() WHERE function_name = 'panduck_sniff_format';
@@ -1271,6 +1277,7 @@ sniff_zip() {
   esac
 }
 
+orig_args=("$@")
 while (( $# )); do
   case $1 in
     -p|--page)     do_page=1 ;;
@@ -1659,6 +1666,25 @@ if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
     # doc_reader's own 'auto' guess of a log inside panduck is going away (panduck #228).
     *.log) norm=family fam_fmt=log ;;
     *.zip) [[ -f $f ]] && { sniff "$f" "$f"; norm=$sniffed; } ;;
+    # A suffix panduck always answers the same, whatever the bytes (measured on panduck
+    # 0.15.0, 11 byte heads per suffix), is read at once. The main run asks panduck in the
+    # same process and checks the answer (spec_name); a wrong answer or any failure reruns
+    # duckeye with DUCKEYE_NO_SPEC=1, which sniffs first, as before.
+    *.md|*.markdown|*.txt|*.pdf|*.docx|*.html|*.htm|*.epub|*.odt|*.rtf|*.rst|*.org|*.tex|*.ipynb)
+      if [[ -z ${DUCKEYE_NO_SPEC:-} && -f $f && $f != *://* && $f != *\** && $f != *\?* &&
+            ( $mode == full || $mode == toc || $mode == section || $mode == search ) &&
+            -z $as_data$reader$sheet$rank_criterion$find_query${selector:-}${extract_kind:-}$explicit_doc &&
+            $out_fmt != unparse ]]; then
+        case $(lower "$f") in
+          *.md|*.markdown) spec_name=markdown norm=md ;;
+          *.txt)           spec_name=text     norm=md ;;
+          *.tex)           spec_name=latex    norm=tex ;;
+          *.htm|*.html)    spec_name=html     norm=html ;;
+          *)               norm=${f##*.}; norm=$(lower "$norm"); spec_name=$norm ;;
+        esac
+      else
+        sniff "$f" "$f"; norm=$sniffed
+      fi ;;
     *)     sniff "$f" "$f"; norm=$sniffed ;;
   esac
 fi
@@ -3401,7 +3427,7 @@ load="${prethreads:-}"
 # A Query.Farm extension is installed into its own repository subdirectory, so every
 # session must name the repo on LOAD as well as on INSTALL. No registration is needed
 # here -- MEASURED 2026-10-29, a fresh session loads it with FROM alone.
-duckeye_need_exts $DUCKEYE_BASE $exts $DUCKEYE_EXTS
+[[ -n ${spec_name:-} ]] || duckeye_need_exts $DUCKEYE_BASE $exts $DUCKEYE_EXTS
 load+=$(duckeye_load_sql $DUCKEYE_BASE $exts $DUCKEYE_EXTS)
 
 # doc_reader_blocks arrived in panduck v0.10.0 (commit d8e4822). On an older panduck the
@@ -3554,6 +3580,23 @@ elif [[ $out_fmt == unparse ]]; then
     unparse_lang=$(duckdb -list -noheader -s "$load" -s "SELECT string_agg(DISTINCT language, ', ')
       FROM read_ast('$src'$ast_lang_arg);" 2>/dev/null) || unparse_lang=
     die "-t unparse: sitting_duck cannot unparse ${unparse_lang:-${ast_lang:-this}} code" 2
+  fi
+elif [[ -n ${spec_name:-} ]]; then
+  # One process: panduck's answer for the name comes first, then the document. Anything
+  # but a clean run that agrees with the suffix reruns duckeye with the sniff first, so
+  # every message and exit code is the old path's.
+  sniff_args "$f" "$f"
+  duck=(duckdb $(duckdb_color_mode) -list -noheader -s "$load"
+        -s "$(duckeye_load_sql panduck) SELECT 'duckeye-sniff:' || coalesce(panduck_sniff_format($sniff_nm, NULL, $sniff_hd), '');")
+  [[ -n $premacro ]] && duck+=(-s "$premacro")
+  duck+=(-s "$sql")
+  cap "${duck[@]}"
+  if (( cap_rc == 0 )) && [[ $cap_out == "duckeye-sniff:$spec_name"$'\n'* ]]; then
+    out=${cap_out#*$'\n'}
+    printf %s "$cap_err" >&2
+  else
+    DUCKEYE_NO_SPEC=1 "${BASH:-bash}" "$0" "${orig_args[@]}"
+    exit $?
   fi
 else
   run_out "${duck[@]}" || exit $?

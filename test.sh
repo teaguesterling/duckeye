@@ -736,6 +736,25 @@ if [[ -f $TMP/z.docx ]]; then
 else
   skipping 'c3: .docx sniffing' 'needs pandoc'
 fi
+# Start-up cost: every duckdb process is 0.1-0.3 s. A suffix panduck always answers the
+# same way is read in one process, the sniff asked in the same run; a code or data file
+# never asks. DUCKEYE_NO_SPEC=1 is the old path: sniff first, then read.
+mkdir -p "$TMP/cnt"
+printf '#!/usr/bin/env bash\necho x >>%q\nexec %q "$@"\n' "$TMP/cnt/n" "$(command -v duckdb)" >"$TMP/cnt/duckdb"
+chmod +x "$TMP/cnt/duckdb"
+# starts ARGS... -- how many duckdb processes one duckeye run starts.
+starts() { : >"$TMP/cnt/n"; PATH="$TMP/cnt:$PATH" $DUCKEYE "$@" >/dev/null 2>&1; printf 'starts=%s\n' "$(wc -l <"$TMP/cnt/n" | tr -d ' ')"; }
+starts_nospec() { DUCKEYE_NO_SPEC=1 starts "$@"; }
+has 'startup: a .md file is one duckdb process'   'starts=1' starts -T "$TMP/doc.md"
+has 'startup: a .md body read is one process'     'starts=1' starts "$TMP/doc.md"
+has 'startup: a .md section is one process'       'starts=1' starts -S Alpha "$TMP/doc.md"
+has 'startup: a .html file is one duckdb process' 'starts=1' starts -T "$TMP/doc.html"
+has 'startup: a .py file is one duckdb process'   'starts=1' starts -T "$TMP/c3.py"
+has 'startup: the old path still sniffs first (two)' 'starts=2' starts_nospec -T "$TMP/doc.md"
+has 'startup: the same text on both paths' "$(DUCKEYE_NO_SPEC=1 $DUCKEYE -T "$TMP/doc.md" | strip)" $DUCKEYE -T "$TMP/doc.md"
+if [[ -f $TMP/z.docx ]]; then
+  has 'startup: a .docx file is one duckdb process' 'starts=1' starts -T "$TMP/z.docx"
+fi
 # No suffix: the first bytes decide. Before C3 only a shebang counted here, and an HTML
 # page with no suffix was an unsupported extension.
 cp "$TMP/doc.html" "$TMP/page-noext"

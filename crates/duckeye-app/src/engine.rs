@@ -1,21 +1,69 @@
 //! The DuckDB engine: one in-memory connection to the libduckdb.so with extensions linked in.
 use duckdb::Connection;
+use std::ffi::{c_char, c_int, c_void, CStr};
 use duckeye_core::reader::{render_sql, toc_sql, Output, Reader};
+
+// The SQLite inside libduckdb.so (sqlite_scanner). It opens files itself, past DuckDB's lock.
+#[link(name = "duckdb")]
+extern "C" {
+    fn sqlite3_auto_extension(init: unsafe extern "C" fn(*mut c_void, *mut *mut c_char, *const c_void) -> c_int) -> c_int;
+    fn sqlite3_limit(db: *mut c_void, id: c_int, value: c_int) -> c_int;
+    fn sqlite3_set_authorizer(db: *mut c_void, auth: Authorizer, data: *mut c_void) -> c_int;
+}
+type Authorizer = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *const c_char, *const c_char, *const c_char) -> c_int;
+
+/// Refuses the PRAGMAs that name a path: temp_store_directory put SQLite's temp files in any folder
+/// (measured), for the whole process. data_store_directory and lock_proxy_file are the other two.
+unsafe extern "C" fn no_path_pragmas(_: *mut c_void, action: c_int, name: *const c_char, _: *const c_char, _: *const c_char, _: *const c_char) -> c_int {
+    const SQLITE_PRAGMA: c_int = 19;
+    const SQLITE_DENY: c_int = 1;
+    if action != SQLITE_PRAGMA || name.is_null() { return 0; }
+    let name = CStr::from_ptr(name).to_bytes();
+    let denied = ["temp_store_directory", "data_store_directory", "lock_proxy_file"].iter().any(|p| name.eq_ignore_ascii_case(p.as_bytes()));
+    if denied { SQLITE_DENY } else { 0 }
+}
+
+/// Runs on every SQLite connection as it opens. No SQL can ATTACH there, so none reaches another
+/// file: sqlite_query, sqlite_execute, a stored view or query() alike, and VACUUM INTO with them.
+/// No SQL can raise the limit again.
+unsafe extern "C" fn no_attach(db: *mut c_void, _err: *mut *mut c_char, _api: *const c_void) -> c_int {
+    const SQLITE_LIMIT_ATTACHED: c_int = 7;
+    sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
+    sqlite3_set_authorizer(db, no_path_pragmas, std::ptr::null_mut())
+}
 
 /// Opens the engine. Autoload and autoinstall are off, so any hidden LOAD fails loudly:
 /// every extension the app uses must be linked in.
+/// `allowed`: the only folders SQL may read or write: the app's cache. Every file the app
+/// opens is a copy in the cache, and the app fetches links itself, so DuckDB needs no network.
+/// Empty refuses every file.
 /// `ca_file`: the CA certificates httpfs checks https:// and s3:// against (engine p5).
 /// Android has no /etc/ssl, where httpfs's OpenSSL looks by default.
-pub fn open(ca_file: Option<&str>) -> Result<Connection, String> {
+pub fn open(ca_file: Option<&str>, allowed: &[String]) -> Result<Connection, String> {
+    // Before any SQLite connection exists. Registering the same function again does nothing.
+    if unsafe { sqlite3_auto_extension(no_attach) } != 0 { return Err("file lock: SQLite did not take its limit".into()); }
     let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
     conn.execute_batch("SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;")
         .map_err(|e| e.to_string())?;
     if let Some(f) = ca_file {
         conn.execute_batch(&format!("SET ca_cert_file = '{}'", f.replace('\'', "''"))).map_err(|e| format!("ca_cert_file: {e}"))?;
     }
+    let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    // Spill files: the default is ./.tmp, outside the lock.
+    if let Some(d) = allowed.first() {
+        conn.execute_batch(&format!("SET temp_directory = {}", lit(&format!("{d}/duckdb-tmp")))).map_err(|e| format!("temp_directory: {e}"))?;
+    }
     // Nothing after this may change the engine's settings: not a typed expression, not a
     // stored macro (second-session's plan review, 2026-11-12). Measured: tables, views and
     // COPY still work; SET is refused.
+    // duckdb_extensions() lists the home folder's extensions, which the lock refuses: read it now,
+    // for `loaded` (the self test).
+    conn.execute_batch("CREATE TEMP TABLE duckeye_loaded AS SELECT extension_name, extension_version, install_mode FROM duckdb_extensions() WHERE loaded")
+        .map_err(|e| format!("extension list: {e}"))?;
+    // After this DuckDB refuses every path outside `allowed`: `..`, symlinks, URLs, INSTALL.
+    let dirs: Vec<String> = allowed.iter().map(|d| lit(&format!("{d}/"))).collect();
+    conn.execute_batch(&format!("SET allowed_directories = [{}]; SET enable_external_access = false", dirs.join(", ")))
+        .map_err(|e| format!("file lock: {e}"))?;
     conn.execute_batch("SET lock_configuration = true").map_err(|e| e.to_string())?;
     Ok(conn)
 }
@@ -119,7 +167,7 @@ pub fn loaded(conn: &Connection) -> Result<Vec<String>, String> {
     let mut st = conn
         .prepare(
             "SELECT extension_name || ' ' || coalesce(extension_version, '?') || ' ' || install_mode \
-             FROM duckdb_extensions() WHERE loaded ORDER BY 1",
+             FROM duckeye_loaded ORDER BY 1",
         )
         .map_err(|e| e.to_string())?;
     let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
@@ -246,4 +294,97 @@ pub fn yaml(conn: &Connection, table: &str, scratch: &std::path::Path, limit: us
     let y = std::fs::read_to_string(scratch).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(scratch);
     y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder the engine may use, beside a canary it may not (cosmic-duckeye#10, F1's reach).
+    #[test]
+    fn the_engine_reads_only_its_own_folders() {
+        let root = std::env::temp_dir().join(format!("duckeye-lock-{}", std::process::id()));
+        let (cache, outside) = (root.join("cache"), root.join("outside"));
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("canary.txt"), "CANARY").unwrap();
+        std::fs::write(cache.join("a.csv"), "a,b\n1,2\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("canary.txt"), cache.join("link.txt")).unwrap();
+        let conn = open(None, &[cache.display().to_string()]).unwrap();
+        let try_sql = |sql: String| conn.execute_batch(&sql).map_err(|e| e.to_string());
+        let (c, o) = (cache.display(), outside.display());
+        for sql in [format!("CREATE TEMP TABLE x1 AS FROM read_text('{o}/canary.txt')"), format!("CREATE TEMP TABLE x2 AS FROM read_text('{c}/../outside/canary.txt')"),
+            format!("CREATE TEMP TABLE x3 AS FROM read_text('{c}/link.txt')"), format!("COPY (SELECT 1) TO '{o}/w.csv'"), format!("ATTACH '{o}/n.duckdb' AS n"),
+            "CREATE TEMP TABLE x4 AS FROM read_csv('http://127.0.0.1:9/a.csv')".into(), "CREATE TEMP TABLE x5 AS FROM read_parquet('https://127.0.0.1:9/a.parquet')".into(),
+            "INSTALL spatial".into(), "SET enable_external_access = true".into()] {
+            let e = try_sql(sql.clone()).expect_err(&sql);
+            assert!(e.contains("Permission Error") || e.contains("locked"), "{sql}: refused for another reason: {e}");
+        }
+        // What the app does in its own folder still works.
+        try_sql(format!("CREATE TEMP TABLE y AS FROM read_csv('{c}/a.csv'); COPY y TO '{c}/y.parquet' (FORMAT parquet); ATTACH '{c}/new.duckdb' AS own; DETACH own")).unwrap();
+        assert_eq!(yaml(&conn, "y", &cache.join("y.yaml"), 5).unwrap().is_empty(), false);
+        assert!(text(&conn, "SELECT current_setting('temp_directory')").unwrap().starts_with(&cache.display().to_string()), "spill files go to the cache");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The #133 review, finding A: SQLite opens files itself, where DuckDB's lock does not look.
+    #[test]
+    fn sqlite_cannot_leave_the_lock_by_its_own_sql() {
+        let root = std::env::temp_dir().join(format!("duckeye-lite-{}", std::process::id()));
+        let (cache, outside) = (root.join("cache"), root.join("outside"));
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let (c, o) = (cache.display(), outside.display());
+        duckdb::Connection::open_in_memory().unwrap().execute_batch(&format!(
+            "ATTACH '{o}/s.sqlite' AS a (TYPE sqlite); CREATE TABLE a.t AS SELECT 'CANARY' AS v; ATTACH '{c}/in.sqlite' AS b (TYPE sqlite); CREATE TABLE b.t AS SELECT 1 AS v")).unwrap();
+        let conn = open(None, &[cache.display().to_string()]).unwrap();
+        conn.execute_batch(&format!("ATTACH '{c}/in.sqlite' AS duckeye_src (TYPE sqlite, READ_ONLY); ATTACH '{c}/in.sqlite' AS rw (TYPE sqlite)")).unwrap();
+        let q = |s: &str| s.replace('\'', "''");
+        let inner = |db: &str, sql: String| format!("FROM sqlite_query('{db}', '{}')", q(&sql));
+        let read = inner("duckeye_src", format!("ATTACH '{o}/s.sqlite' AS e; SELECT json_extract('1', v) FROM e.t"));
+        for sql in [read.clone(), format!("FROM query('{}')", q(&read)),
+            inner("rw", format!("ATTACH '{o}/pwn.sqlite' AS e; SELECT 1")), inner("duckeye_src", format!("VACUUM INTO '{o}/vacuum.sqlite'")),
+            format!("CALL sqlite_execute('rw', '{}')", q(&format!("ATTACH '{o}/exec.sqlite' AS x"))),
+            inner("duckeye_src", format!("SELECT load_extension('{o}/s.sqlite')")),
+            inner("duckeye_src", format!("SELECT readfile('{o}/s.sqlite') AS r")), inner("duckeye_src", format!("SELECT writefile('{o}/w.txt', 'x') AS w"))] {
+            let r = conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE r AS {}", if sql.starts_with("CALL") { "SELECT 1".to_string() } else { sql.clone() }))
+                .and_then(|()| if sql.starts_with("CALL") { conn.execute_batch(&sql) } else { Ok(()) });
+            let e = r.map_err(|e| e.to_string()).expect_err(&sql);
+            assert!(!e.contains("near 'CANARY'") && !e.contains("path: 'CANARY'"), "{sql}: the value came back: {e}");
+        }
+        let left: Vec<_> = std::fs::read_dir(&outside).unwrap().map(|f| f.unwrap().file_name()).collect();
+        assert_eq!(left, ["s.sqlite"], "nothing was written outside");
+        // SQLite itself still answers.
+        assert_eq!(text(&conn, "SELECT v::VARCHAR FROM sqlite_query('duckeye_src', 'SELECT v FROM t')").unwrap(), "1");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// SQLite's temp files follow PRAGMA temp_store_directory, past DuckDB's lock. It unlinks them
+    /// at once, so a listing shows nothing: the folder's mtime is what a create moves.
+    #[test]
+    fn sqlite_temp_files_stay_out_of_other_folders() {
+        let root = std::env::temp_dir().join(format!("duckeye-spill-{}", std::process::id()));
+        let (cache, outside) = (root.join("cache"), root.join("outside"));
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let (c, o) = (cache.display(), outside.display());
+        duckdb::Connection::open_in_memory().unwrap().execute_batch(&format!("ATTACH '{c}/in.sqlite' AS b (TYPE sqlite); CREATE TABLE b.t AS SELECT 1 AS v")).unwrap();
+        let conn = open(None, &[cache.display().to_string()]).unwrap();
+        conn.execute_batch(&format!("ATTACH '{c}/in.sqlite' AS duckeye_src (TYPE sqlite, READ_ONLY)")).unwrap();
+        let run = |sql: String| conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE r AS FROM sqlite_query('duckeye_src', '{}')", sql.replace('\'', "''"))).map_err(|e| e.to_string());
+        let before = std::fs::metadata(&outside).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let spill = "PRAGMA temp_store = FILE; PRAGMA cache_size = 10; WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 100000) SELECT count(*) AS n FROM (SELECT randomblob(200) AS b FROM c ORDER BY b)";
+        let asked: Vec<_> = [format!("PRAGMA temp_store_directory = '{o}'; SELECT 1 AS x"), format!("PRAGMA main.Temp_Store_Directory('{o}'); SELECT 1 AS x"),
+            format!("SELECT * FROM pragma_temp_store_directory('{o}')"), format!("PRAGMA data_store_directory = '{o}'; SELECT 1 AS x")]
+            .into_iter().map(|sql| { let r = run(sql.clone()); let _ = run(spill.into()); (sql, r) }).collect();
+        assert_eq!(std::fs::metadata(&outside).unwrap().modified().unwrap(), before, "a file was made outside: {asked:?}");
+        // The table form of the PRAGMA does not exist in this build; it is here in case one adds it.
+        for (sql, r) in &asked {
+            let want = if sql.starts_with("SELECT * FROM pragma_") { "no such table" } else { "not authorized" };
+            assert!(r.as_ref().is_err_and(|e| e.contains(want)), "{sql}: want '{want}': {r:?}");
+        }
+        run(spill.into()).unwrap();   // a large sort still spills, in SQLite's own default folder
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

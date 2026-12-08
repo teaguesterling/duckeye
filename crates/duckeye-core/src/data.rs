@@ -541,7 +541,7 @@ mod tests {
         let h = cards_html(&sample());
         assert!(h.contains("<div class=\"field\"><span class=\"name\" data-col=\"b, c\" title=\"VARCHAR\">b, c<small>abc</small></span>"), "{h}");
     }
-    #[test] fn a_typed_table_expression_becomes_a_query() { // Teague: read_parquet('s3://…') in the address bar
+    #[test] fn a_typed_table_expression_becomes_a_query() { // Teague: a call such as read_parquet('…') in the address bar
         assert_eq!(sql_source("read_parquet('a.pq')").unwrap(), "SELECT * FROM read_parquet('a.pq')");
         assert_eq!(sql_source("  SELECT 1 AS x; ").unwrap(), "SELECT 1 AS x");
         assert_eq!(sql_source("FROM read_csv('a.csv') LIMIT 3").unwrap(), "FROM read_csv('a.csv') LIMIT 3");

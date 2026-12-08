@@ -323,7 +323,9 @@ fn css(style: &str, origin: &str) -> Result<String, String> {
 fn with_conn<T>(state: &AppState, f: impl FnOnce(&duckdb::Connection) -> Result<T, String>) -> Result<T, String> {
     let mut guard = state.conn.lock().unwrap();
     if guard.is_none() {
-        *guard = Some(engine::open(state.ca_file.lock().unwrap().as_deref())?);
+        // The cache only: every file DuckDB reads is a copy there. No cache: SQL reads no file.
+        let allowed: Vec<String> = state.cache().ok().map(|d| { let _ = std::fs::create_dir_all(&d); d.display().to_string() }).into_iter().collect();
+        *guard = Some(engine::open(state.ca_file.lock().unwrap().as_deref(), &allowed)?);
     }
     f(guard.as_ref().unwrap())
 }
@@ -737,9 +739,9 @@ fn open_db_table(state: &AppState, db: &Db, text: &str, confirmed: bool, dir: &s
         // A view is the file's own SQL: it runs only once the reader confirms (security review).
         // So does a table with a generated column: its expression runs on every read (CISO ruling 1).
         source::Pick::Table(i) if db.tables[i].kind == "view" && !confirmed =>
-            return Err(format!("confirm-view: {} is a view: it runs SQL stored in the file, which can read files and fetch web addresses.", db.tables[i].label())),
+            return Err(format!("confirm-view: {} is a view: it runs SQL stored in the file, which can read the other files duckeye has opened.", db.tables[i].label())),
         source::Pick::Table(i) if db.tables[i].kind == "generated" && !confirmed =>
-            return Err(format!("confirm-view: {} has a generated column: reading it runs SQL stored in the file, which can read files and fetch web addresses.", db.tables[i].label())),
+            return Err(format!("confirm-view: {} has a generated column: reading it runs SQL stored in the file, which can read the other files duckeye has opened.", db.tables[i].label())),
         source::Pick::Table(i) => (db.tables[i].select(), db.tables[i].label()),
         source::Pick::Query => (text.trim().to_string(), "query".to_string()),
         source::Pick::Unknown => return Err(format!("No table named \"{}\" in {}. Pick one from the list, or type a query (FROM …, SELECT …).", text.trim(), db.name)),
@@ -1239,5 +1241,31 @@ pub fn dispatch(state: &AppState, cmd: &str, args: serde_json::Value) -> Result<
         "fetch_image" => call!(fetch_image(url: String, link: bool, local_network: bool)),
         "as_database" => call!(as_database(parse_as: String)),
         _ => Err(format!("unknown command: {cmd}")),
+    }
+}
+
+#[cfg(test)]
+mod locked_flows {
+    use super::*;
+
+    /// The app's own paths into DuckDB, with the file lock on: a database, an SQLite file, a
+    /// workbook and a typed expression, all as copies in the cache (as the front ends make them).
+    #[test]
+    fn databases_workbooks_and_typed_sql_work_in_the_cache() {
+        let cache = std::env::temp_dir().join(format!("duckeye-flows-{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let fixture = |n: &str| { let to = cache.join(n); std::fs::copy(format!("{}/../duckeye-core/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR")), &to).unwrap(); to.display().to_string() };
+        let state = AppState::new(Ok(cache.clone()), None);
+        let lite = cache.join("l.sqlite").display().to_string();
+        with_conn(&state, |c| c.execute_batch(&format!("ATTACH '{lite}' AS w (TYPE sqlite); CREATE TABLE w.t AS SELECT 7 AS x; DETACH w")).map_err(|e| e.to_string())).unwrap();
+        let dir = cache.join("sql");
+        for (path, kind) in [(fixture("storage-v2.duckdb"), source::DbKind::DuckDb), (fixture("storage-v1.duckdb"), source::DbKind::DuckDb),
+            (lite, source::DbKind::Sqlite), (fixture("two-sheets.xlsx"), source::DbKind::Workbook)] {
+            open_db(&state, &path, kind, "n", &dir, 1).unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+        open_sql(&state, &format!("read_csv('{}')", fixture("q.csv")), &dir, 2).unwrap();
+        let e = open_sql(&state, "read_csv('https://127.0.0.1:9/a.csv')", &dir, 3).err().expect("a typed URL is refused");
+        assert!(e.contains("Permission Error"), "{e}");
+        std::fs::remove_dir_all(&cache).unwrap();
     }
 }

@@ -15,15 +15,25 @@ const GRAMMARS: &[&str] = &["bash", "c", "cpp", "go", "java", "javascript", "pyt
 
 /// The class views' own CSS, keyed on the blocks' `data-*` attributes (design 9.3 rule 3), so it can move to a dmb sheet.
 pub const CLASS_CSS: &str = "\
-.ln{display:inline-block;min-width:3ch;margin-right:1ch;text-align:right;opacity:.5;user-select:none}\
-.ast-code{overflow-x:auto;white-space:pre}.line-chip{font:.75em monospace;padding:0 .4em;border:1px solid currentColor;border-radius:1em;opacity:.7;text-decoration:none}\
-.ast-def .ast-def{padding-left:.5em;border-left:2px solid rgba(128,128,128,.35)}\
+.ln{display:inline-block;min-width:3ch;margin-right:1ch;text-align:right;text-indent:0;opacity:.75;user-select:none}\
+.ast-code{white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}.cl{display:block;padding-left:calc(6ch + var(--i,0ch));text-indent:calc(-6ch - var(--i,0ch))}\
+.line-chip{white-space:nowrap;position:relative;z-index:1;font:.75em/1.4 monospace;padding:0 .4em;border:1px solid currentColor;border-radius:1em;text-decoration:none}\
+.line-chip::after{content:'';position:absolute;left:50%;top:50%;width:48px;height:48px;transform:translate(-50%,-50%)}\
+p.event{min-height:48px}.ast-outline li,.log-section li{line-height:48px}\
+.ast-outline a:not(.line-chip),.log-section li a:not(.line-chip){display:inline-block;min-width:48px}\
+.ast-def:not([data-nest=\"0\"])>:is(h2,h3,h4,h5,h6,.ast-sig){margin-left:8px;padding-left:8px;border-left:2px solid rgba(128,128,128,.35)}\
+.ast-def:not([data-nest=\"0\"]):not([data-nest=\"1\"])>:is(h2,h3,h4,h5,h6,.ast-sig){margin-left:24px}\
 .ast-sig{margin:.1em 0;opacity:.7;font-family:monospace}.event{margin:.3em 0;padding-left:.5em;border-left:3px solid transparent}\
 .event-sev{text-transform:uppercase;font-size:.75em}\
 [data-severity=error]{border-left-color:#d33;background:rgba(220,50,50,.12)}[data-severity=error] .event-sev{color:#d33}\
 [data-severity=warning]{border-left-color:#c80;background:rgba(220,150,0,.12)}[data-severity=warning] .event-sev{color:#c80}\
-.log-line{font-family:monospace;white-space:pre-wrap;border-left:3px solid transparent;padding-left:.5em}\
-details.log-quiet>summary,details.event-fold>summary{cursor:pointer;opacity:.7}.log-counts{font-size:.8em;margin-left:.5em}";
+.log-line{font-family:monospace;white-space:pre-wrap;overflow-wrap:anywhere;border-left:3px solid transparent;padding-left:calc(.5em + 6ch);text-indent:-6ch}\
+details.log-quiet>summary,details.event-fold>summary{cursor:pointer;opacity:.7;line-height:48px;text-indent:0}.log-counts{font-size:.8em;margin-left:.5em}\
+@supports (color:light-dark(#000,#fff)){\
+.line-chip{color:color-mix(in srgb,var(--link) 60%,light-dark(#000,#fff))}\
+.ln{opacity:1;color:color-mix(in srgb,var(--muted) 55%,light-dark(#000,#fff))}\
+[data-severity=error] .event-sev{color:light-dark(#a81c1c,#ff7b72)}\
+[data-severity=warning] .event-sev{color:light-dark(#7a4d00,#e8a840)}}";
 
 /// One class, function or method of a source file, as read_ast gives it.
 #[derive(Clone, Debug, PartialEq)]
@@ -83,7 +93,9 @@ pub fn chip(line: u32) -> String {
 
 fn numbered(lines: &[(u32, &str)]) -> String {
     let mut h = String::from("<pre class=\"ast-code\"><code>");
-    for (n, t) in lines { h += &format!("<span class=\"ln\">{n}</span>{}\n", escape(t)); }
+    for (n, t) in lines { // A wrapped line goes on under its own indent, capped so that deep code keeps some width.
+        let indent: usize = t.chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>().min(16);
+        h += &format!("<span class=\"cl\" style=\"--i:{indent}ch\"><span class=\"ln\">{n}</span>{}\n</span>", escape(t)); }
     h + "</code></pre>"
 }
 

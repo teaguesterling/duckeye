@@ -341,3 +341,28 @@ fn very_deep_nesting_does_not_overflow_the_stack() {
     let h = ast_html("deep()\n", &defs, Variant::Reader);
     assert_eq!(h.matches("deep()").count(), 1, "the line is still shown, once");
 }
+
+// ---- Long lines (#121): a phone shows every character, and a wrapped line stays apart from the next.
+
+#[test]
+fn each_source_line_is_its_own_wrapping_box() {
+    let h = ast_html(SRC, &defs(), Variant::Reader);
+    assert!(h.contains("<span class=\"cl\" style=\"--i:4ch\"><span class=\"ln\">8</span>    return d\n</span>"), "one box per line, newline inside it, its indent named: {h}");
+    assert!(CLASS_CSS.contains(".ast-code{white-space:pre-wrap"), "code wraps: {CLASS_CSS}");
+    assert!(CLASS_CSS.contains("text-indent:-"), "with a hanging indent: {CLASS_CSS}");
+}
+
+// Teague, 2026-12-07: line numbers and their left border keep one column at every depth.
+#[test]
+fn nesting_indents_the_headings_and_never_the_code_box() {
+    assert!(!CLASS_CSS.contains(".ast-def .ast-def{"), "a nested section must not move its code box: {CLASS_CSS}");
+    assert!(CLASS_CSS.contains(".ast-def:not([data-nest=\"0\"])>:is("), "its heading and signature still nest: {CLASS_CSS}");
+}
+
+// #124 review: a chip never splits, and a WebView without light-dark() keeps a red ERROR.
+#[test]
+fn a_chip_stays_whole_and_old_webviews_keep_the_severity_colour() {
+    assert!(CLASS_CSS.contains("white-space:nowrap"), "a chip is one box: {CLASS_CSS}");
+    let new = CLASS_CSS.find("@supports (color:light-dark(").expect("newer colours sit behind @supports");
+    assert!(CLASS_CSS[..new].contains(".event-sev{color:#d33}") && !CLASS_CSS[..new].contains("light-dark("), "plain red first: {CLASS_CSS}");
+}

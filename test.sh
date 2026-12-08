@@ -8,6 +8,10 @@ set -uo pipefail
 
 cd "$(dirname "$0")" || exit 1
 DUCKEYE=${DUCKEYE:-./duckeye}
+# SCRIPT is duckeye's bash source, for the cases that read, copy or run it with bash. A
+# DUCKEYE that is not a script (duckeye-rs) hands these runs to ./duckeye.
+SCRIPT=${DUCKEYE%% *}
+[[ $(head -c2 "$SCRIPT" 2>/dev/null) == '#!' ]] || SCRIPT=./duckeye
 export DUCKEYE_THEME=dark
 export COLUMNS=120
 TMP=$(mktemp -d) || exit 1
@@ -1702,7 +1706,7 @@ fi
 # is v1.N.x with N < 20 (or v0.x), in every file found. A missing, short or unreadable
 # file, a local build's commit, v1.20.0 or a future v2.x all read as "may have
 # 'source'": the view tries it, with the narrowed rerun, and never fails for it.
-eval "$(sed -n '/^sd_before_source() {/,/^}/p' "${DUCKEYE%% *}")"
+eval "$(sed -n '/^sd_before_source() {/,/^}/p' "$SCRIPT")"
 sdfoot() { # sdfoot DIR VERSION: a fake sitting_duck file whose footer holds VERSION
   mkdir -p "$1/.duckdb/extensions/v2.0.1/linux_amd64"
   python3 -c 'import sys
@@ -1734,7 +1738,7 @@ else skipping 'an unreadable file tries source' 'root reads any file'; fi
 # cap with a NUL in the child's stderr: the status must still read as a number, and a
 # failed child must not read as success (review F5, probe nul-stderr).
 _capnul() {
-  eval "$(sed -n '/^cap() {/,/^}/p' "${DUCKEYE%% *}")"
+  eval "$(sed -n '/^cap() {/,/^}/p' "$SCRIPT")"
   cap sh -c "printf e1 >&2; printf 'x\\0y' >&2; printf out; exit $1" 2>/dev/null
   printf 'rc=%s\n' "$cap_rc"
 }
@@ -1746,7 +1750,7 @@ if [[ $_r =~ ^rc=[0-9]+$ ]]; then pass=$((pass+1)); printf '  ok   %s\n' 'cap: N
 else fail=$((fail+1)); printf '  FAIL %s (%s)\n' 'cap: NUL in stderr, the status is a number' "$_r"; fi
 # The status must not come from the stream the child writes to: NUL then digits in its
 # stderr read as the status (rc 3 read as 0; review F5, remainder).
-_r=$(eval "$(sed -n '/^cap() {/,/^}/p' "${DUCKEYE%% *}")"; cap sh -c 'printf "e\0000" >&2; exit 3' 2>/dev/null; printf 'rc=%s' "$cap_rc")
+_r=$(eval "$(sed -n '/^cap() {/,/^}/p' "$SCRIPT")"; cap sh -c 'printf "e\0000" >&2; exit 3' 2>/dev/null; printf 'rc=%s' "$cap_rc")
 if [[ $_r == rc=3 ]]; then pass=$((pass+1)); printf '  ok   %s\n' 'cap: NUL and digits in stderr do not change the status'
 else fail=$((fail+1)); printf '  FAIL %s (%s)\n' 'cap: NUL and digits in stderr do not change the status' "$_r"; fi
 # Both builds: a real error in a whole-file view is not retried (one duckdb process,
@@ -3233,11 +3237,11 @@ ok  '-V is the short form'       test "$($DUCKEYE -V 2>/dev/null)" = "$($DUCKEYE
 #   /usr/bin/env: 'bash': No such file or directory
 # which looks like a duckeye failure and is not one.
 mkdir -p "$TMP/empty"   # a genuinely empty bin dir -- $TMP/nopandoc holds a fake pandoc
-ok  'version needs nothing else' env PATH="$TMP/empty" "$BASH" "$DUCKEYE" --version
+ok  'version needs nothing else' env PATH="$TMP/empty" "$BASH" "$SCRIPT" --version
 # ... and says nothing on stderr while doing it. Without this, the assertion above passes
 # while duckeye complains about a missing basename(1) on every line it cannot run.
 ok  'version is silent on stderr' \
-    bash -c "[[ -z \$(env PATH='$TMP/empty' '$BASH' '$DUCKEYE' --version 2>&1 >/dev/null) ]]"
+    bash -c "[[ -z \$(env PATH='$TMP/empty' '$BASH' '$SCRIPT' --version 2>&1 >/dev/null) ]]"
 no_leak 'version is not the help' 'usage:' $DUCKEYE --version
 # --emit-sql prints duckeye's SQL core for a host that cannot run bash, such as the planned
 # duckdb-wasm app. The point is ONE copy: the host runs this text and keeps none of its own.
@@ -3266,9 +3270,9 @@ no_leak '--emit-sql has no reader group' '-- group: reader' $DUCKEYE --emit-sql
 # `has`, not `ok`: rc 0 with empty or broken output would pass `ok`. The last group's name
 # shows the output is whole. And the stderr check, for the reason the --version pair above
 # gives: a missing tool can complain and still exit 0.
-has '--emit-sql needs nothing else' '-- group: notes' env PATH="$TMP/empty" "$BASH" "$DUCKEYE" --emit-sql
+has '--emit-sql needs nothing else' '-- group: notes' env PATH="$TMP/empty" "$BASH" "$SCRIPT" --emit-sql
 ok  '--emit-sql is silent on stderr' \
-    bash -c "[[ -z \$(env PATH='$TMP/empty' '$BASH' '$DUCKEYE' --emit-sql 2>&1 >/dev/null) ]]"
+    bash -c "[[ -z \$(env PATH='$TMP/empty' '$BASH' '$SCRIPT' --emit-sql 2>&1 >/dev/null) ]]"
 # The pin must never be OLDER than the latest tag. --version is duckeye's ONLY version
 # surface -- no VERSION file, no changelog -- so a stale pin is invisible until someone
 # reports the wrong number.
@@ -3345,7 +3349,7 @@ has 'der raw output'             'function_definition' "$TMP/der" "$TMP/test_cod
 up=$TMP/up; mkdir -p "$up/home"
 git init -q --bare "$up/origin.git"
 git clone -q "$up/origin.git" "$up/seed" 2>/dev/null
-cp "$DUCKEYE" "$up/seed/duckeye"; cp install.sh "$up/seed/install.sh"
+cp "$SCRIPT" "$up/seed/duckeye"; cp install.sh "$up/seed/install.sh"
 [[ -f skills/duckeye/SKILL.md ]] && { mkdir -p "$up/seed/skills/duckeye"
   cp skills/duckeye/SKILL.md "$up/seed/skills/duckeye/SKILL.md"; }
 git -C "$up/seed" -c user.email=t@example.com -c user.name=t add -A >/dev/null 2>&1

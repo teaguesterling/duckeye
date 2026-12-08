@@ -89,10 +89,8 @@ jobs:
 
       # Last, so a failure here does not hide the gates above.
       # duckeye-app's dispatch tests need the app engine, with every extension linked in
-      # (cosmic-duckeye's and duckeye-android's engine/). It also calls sqlite3_* symbols that
-      # only such an engine has, so it cannot link here: type-check it, and test what needs no
-      # engine. Do not link a system SQLite instead: the engine's guard would configure a
-      # SQLite that is not the one DuckDB reads files with.
-      - name: App checks
+      # (cosmic-duckeye's and duckeye-android's engine/). Here: build it, and test what
+      # needs no engine.
+      - name: App builds
         if: ${{ !cancelled() }}
-        run: cargo check -p duckeye-app --all-targets && cargo test -p duckeye-app --test fonts
+        run: cargo test -p duckeye-app --no-run && cargo test -p duckeye-app --test fonts

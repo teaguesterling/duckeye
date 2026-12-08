@@ -25,3 +25,4 @@ DUCK_BLOCK_RENAME.md
 
 # Rust build output (crates/).
 /target/
+/tools/*/target/

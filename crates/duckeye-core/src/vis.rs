@@ -108,8 +108,11 @@ pub fn temporal_bins_sql(column: &str, ty: &str, lo: f64, hi: f64) -> String {
     let t = ty.to_ascii_uppercase();
     let mut c = name(column);
     if t == "TIME WITH TIME ZONE" { c = format!("{c}::TIME"); }
-    // The filter compares in microseconds, as the bar counts (#112 F3).
-    if matches!(t.as_str(), "TIMESTAMP_S" | "TIMESTAMP_MS" | "TIMESTAMP_NS") { c = format!("{c}::TIMESTAMP"); }
+    // The filter compares in microseconds, as the bar counts (#112 F3), by histogram_sql's own
+    // expression: DuckDB 2.0.1's epoch() and ::TIMESTAMP round a nanosecond value differently.
+    if matches!(t.as_str(), "TIMESTAMP_S" | "TIMESTAMP_MS" | "TIMESTAMP_NS") {
+        c = format!("CASE WHEN isfinite({c}) THEN make_timestamp(round(epoch({c}) * 1000000)::BIGINT) ELSE {c}::TIMESTAMP END");
+    }
     let (lo, hi) = ((lo * 1e6).round() as i64, (hi * 1e6).round() as i64);
     let span = hi - lo;
     let date = t == "DATE";

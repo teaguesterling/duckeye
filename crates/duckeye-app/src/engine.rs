@@ -28,6 +28,20 @@ static SQLITE: OnceLock<Result<Option<Sqlite>, String>> = OnceLock::new();
 /// How often no_attach ran: what the probe in open() reads.
 static HOOKED: AtomicUsize = AtomicUsize::new(0);
 
+/// The loaded library that holds DuckDB. Not the global scope: on Android the app's libraries are
+/// not in it, and another SQLite (the system's) is.
+fn duckdb_handle() -> Result<*mut c_void, String> {
+    let lost = || "file lock: cannot find the DuckDB library".to_string();
+    // Safety: dladdr fills `info` when it returns non-zero, and dli_fname is then a C string.
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        let symbol = duckdb::ffi::duckdb_library_version as *const c_void;
+        if libc::dladdr(symbol, &mut info) == 0 || info.dli_fname.is_null() { return Err(lost()); }
+        let handle = libc::dlopen(info.dli_fname, libc::RTLD_NOLOAD | libc::RTLD_NOW);
+        if handle.is_null() { Err(lost()) } else { Ok(handle) }
+    }
+}
+
 /// All three symbols, or none of them. Anything between is an error.
 fn sqlite_symbols(find: impl Fn(&CStr) -> *mut c_void) -> Result<Option<Sqlite>, String> {
     let p = [c"sqlite3_auto_extension", c"sqlite3_limit", c"sqlite3_set_authorizer"].map(find);
@@ -80,8 +94,11 @@ const HAS_SQLITE: &str = "SELECT count(*) > 0 FROM duckdb_functions() WHERE func
 /// Android has no /etc/ssl, where httpfs's OpenSSL looks by default.
 pub fn open(ca_file: Option<&str>, allowed: &[String]) -> Result<Connection, String> {
     // Before any SQLite connection exists. Registering the same function again does nothing.
-    // Safety: dlsym with a NUL-terminated name.
-    let sqlite = SQLITE.get_or_init(|| sqlite_symbols(|name| unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) })).clone()?;
+    let sqlite = SQLITE.get_or_init(|| {
+        let lib = duckdb_handle()?;
+        // Safety: a live handle and a NUL-terminated name.
+        sqlite_symbols(|name| unsafe { libc::dlsym(lib, name.as_ptr()) })
+    }).clone()?;
     if let Some(s) = sqlite {
         if unsafe { (s.auto_extension)(no_attach) } != 0 { return Err("file lock: SQLite did not take its limit".into()); }
     }

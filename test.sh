@@ -1643,11 +1643,11 @@ if [[ -n $sd_source ]]; then
     has "source view of $_f: every byte, with headings" 'bytes=same headings=yes' srctrip "$TMP/$_f"
   done
   has 'source view keeps file line numbers for -n' $'     5\tdef f(x):' $DUCKEYE -n -t text "$TMP/src.py"
-  has 'source view prints the definition heading'  $'\n# f(x)\n' $DUCKEYE -t md "$TMP/src.py"
+  has 'source view prints the definition heading'  $'\n# f(x) {start_line="5" end_line="6"}\n' $DUCKEYE -t md "$TMP/src.py"
   has '-T on code stays the outline'               'm(self)' $DUCKEYE -T "$TMP/src.py"
   # A ' in the file name: duckeye escapes it for SQL, and the file still gets 'source'.
   cp "$TMP/src.py" "$TMP/src'q.py"
-  has "source view of a file with ' in its name" $'\n# f(x)\n' $DUCKEYE -t md "$TMP/src'q.py"
+  has "source view of a file with ' in its name" $'\n# f(x) {start_line="5" end_line="6"}\n' $DUCKEYE -t md "$TMP/src'q.py"
   # No probe: a whole-file view is one duckdb process, as at 958cc410.
   srccnt -t text "$TMP/src.py"
   cnt_is 1 'source view runs one duckdb process'
@@ -3582,7 +3582,7 @@ gated sitting_duck has     '-d -f ast:py gives read_ast rows'          'function
 #    in document mode under a heading per TOOL, then one level-2 heading per file; the
 #    event table under -d. Red at bdce4bd: panduck's blocks head the log with the
 #    format name and have no file headings.
-families has     'log:pytest_text: a heading per tool'       '# pytest'$'\n' $DUCKEYE -t md -f log:pytest_text "$TMP/ci.log"
+families has     'log:pytest_text: a heading per tool'       '# pytest {tool_name="pytest"}'$'\n' $DUCKEYE -t md -f log:pytest_text "$TMP/ci.log"
 families has     'log:pytest_text: a heading per file'       '## tests/test_parse.py' $DUCKEYE -t md -f log:pytest_text "$TMP/ci.log"
 families has     '-f log finds the format from content'      '## tests/test_parse.py' $DUCKEYE -t md -f log "$TMP/ci.log"
 families has     'standard input reads with -f log:X'        '## tests/test_parse.py' bash -c "$DUCKEYE -t md -f log:pytest_text - <'$TMP/ci.log'"
@@ -3640,8 +3640,8 @@ families has     '-t md: the fact line'                      "$_fact" $DUCKEYE -
 # fact line shows. Panduck's auto guess (removed in panduck #228) would not print it.
 families has     'a bare .log with no -f uses duckeye'"'"'s log route' "$_fact" $DUCKEYE -t md "$TMP/build.log"
 families has     '-t md: a warning keeps its severity'       '**warning** `src/lib.rs:7:9` — unused variable' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
-families has     '-t md: the raw line under the fact'        '```text'$'\n''error[E0425]: cannot find value' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
-families has     '-t md: an event with no file stays under the tool' '# cargo'$'\n' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+families has     '-t md: the raw line under the fact'        '```text {log_line_start="2" log_line_end="3"}'$'\n''error[E0425]: cannot find value' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+families has     '-t md: an event with no file stays under the tool' '# cargo {tool_name="cargo"}'$'\n' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     'log view: severity, code and place'        'src/main.rs:3:13' $DUCKEYE -f log:cargo_build "$TMP/build.log"
 families has     'log -t text: severity, code and place'     'E0425' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
 #    The severity is a real bold element and the place a real code element, not `**`

@@ -27,8 +27,7 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y pandoc unzip
 
-      # 2.0.0 renamed the CLI asset to .tar.gz (see test.yml). The library asset is tried
-      # under both names, so a rename fails here and says which.
+      # 2.0.0 renamed the release assets to .tar.gz (see test.yml); the library is "shared-libs".
       - name: Install DuckDB 2.0.1 (CLI and libduckdb)
         run: |
           base=https://github.com/duckdb/duckdb/releases/download/v2.0.1
@@ -37,12 +36,8 @@ jobs:
           sudo install /tmp/duckdb /usr/local/bin/
           duckdb --version
           sudo mkdir -p /opt/libduckdb
-          if curl -fsSL "$base/libduckdb-linux-amd64.zip" -o /tmp/lib.zip; then
-            sudo unzip -o /tmp/lib.zip -d /opt/libduckdb
-          else
-            curl -fsSL "$base/libduckdb-linux-amd64.tar.gz" -o /tmp/lib.tar.gz
-            sudo tar -xzf /tmp/lib.tar.gz -C /opt/libduckdb
-          fi
+          curl -fsSL "$base/duckdb-shared-libs-linux-amd64.tar.gz" -o /tmp/lib.tar.gz
+          sudo tar -xzf /tmp/lib.tar.gz -C /opt/libduckdb
           ls /opt/libduckdb
 
       - name: Initialize duckeye extensions
@@ -56,16 +51,19 @@ jobs:
       # Every core test, including sql_matches_duckeye: the core's SQL against this
       # checkout's script, byte for byte, through the duckdb CLI.
       - name: Core tests
-        run: cargo test -p duckeye-core
+        run: |
+          # Some tests expect an engine with its extensions linked in. A stock CLI that
+          # LOADs them first stands in for it.
+          cat > /tmp/engine <<'EOF'
+          #!/usr/bin/env bash
+          exec duckdb -cmd ".output /dev/null" -cmd "LOAD sitting_duck; LOAD duck_hunt; LOAD panduck; LOAD duck_block_utils; LOAD markdown; LOAD webbed; LOAD yaml; LOAD pdf; LOAD zipfs; LOAD zim; LOAD excel; LOAD read_lines;" -cmd ".output" "$@"
+          EOF
+          chmod +x /tmp/engine
+          export DUCKEYE_TEST_DUCKDB=/tmp/engine DUCKEYE_TEST_P4_DUCKDB=/tmp/engine DUCKEYE_TEST_P7_DUCKDB=/tmp/engine
+          cargo test -p duckeye-core --no-fail-fast
 
       - name: CLI tests
         run: cargo test -p duckeye-cli
-
-      # duckeye-app's dispatch tests need the app engine, with every extension linked in
-      # (cosmic-duckeye's and duckeye-android's engine/). Here: build it, and test what
-      # needs no engine.
-      - name: App builds
-        run: cargo test -p duckeye-app --no-run && cargo test -p duckeye-app --test fonts
 
       - name: Build the Rust CLI
         run: cargo build --release -p duckeye-cli
@@ -88,3 +86,11 @@ jobs:
       # A record, not a gate: how long one native run takes against the script.
       - name: Time, script against Rust CLI
         run: scripts/time-rs.sh
+
+      # Last, so a failure here does not hide the gates above.
+      # duckeye-app's dispatch tests need the app engine, with every extension linked in
+      # (cosmic-duckeye's and duckeye-android's engine/). Here: build it, and test what
+      # needs no engine.
+      - name: App builds
+        if: ${{ !cancelled() }}
+        run: cargo test -p duckeye-app --no-run && cargo test -p duckeye-app --test fonts

@@ -15,3 +15,4 @@ duckdb = { version = "=1.20000.1" }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 base64 = "0.21"  # the gallery's Download hands fetched bytes to the bridge
 duckeye-core = { path = "../duckeye-core" }
+libc = "0.2"  # dlsym: the SQLite symbols a stock libduckdb does not have

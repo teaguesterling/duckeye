@@ -1,16 +1,49 @@
 //! The DuckDB engine: one in-memory connection to the libduckdb.so with extensions linked in.
 use duckdb::Connection;
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use duckeye_core::reader::{render_sql, toc_sql, Output, Reader};
 
-// The SQLite inside libduckdb.so (sqlite_scanner). It opens files itself, past DuckDB's lock.
-#[link(name = "duckdb")]
-extern "C" {
-    fn sqlite3_auto_extension(init: unsafe extern "C" fn(*mut c_void, *mut *mut c_char, *const c_void) -> c_int) -> c_int;
-    fn sqlite3_limit(db: *mut c_void, id: c_int, value: c_int) -> c_int;
-    fn sqlite3_set_authorizer(db: *mut c_void, auth: Authorizer, data: *mut c_void) -> c_int;
-}
+// The SQLite inside libduckdb.so (sqlite_scanner) opens files itself, past DuckDB's lock, so
+// open() puts a hook on it. A stock libduckdb has no SQLite, so the symbols are found at run time.
+//
+// Fail closed, all of it:
+//   some of the three symbols found      -> refuse to open
+//   none found, engine has sqlite_*      -> refuse to open
+//   none found, engine has no sqlite_*   -> open without the hook (the lock keeps SQLite out)
+//   all found, engine has sqlite_*       -> register, and refuse unless the hook ran on a probe
+//   all found, engine has no sqlite_*    -> register (some other SQLite; nothing to probe)
+type Init = unsafe extern "C" fn(*mut c_void, *mut *mut c_char, *const c_void) -> c_int;
 type Authorizer = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *const c_char, *const c_char, *const c_char) -> c_int;
+
+#[derive(Clone, Copy)]
+struct Sqlite {
+    auto_extension: unsafe extern "C" fn(Init) -> c_int,
+    limit: unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int,
+    set_authorizer: unsafe extern "C" fn(*mut c_void, Authorizer, *mut c_void) -> c_int,
+}
+
+static SQLITE: OnceLock<Result<Option<Sqlite>, String>> = OnceLock::new();
+/// How often no_attach ran: what the probe in open() reads.
+static HOOKED: AtomicUsize = AtomicUsize::new(0);
+
+/// All three symbols, or none of them. Anything between is an error.
+fn sqlite_symbols(find: impl Fn(&CStr) -> *mut c_void) -> Result<Option<Sqlite>, String> {
+    let p = [c"sqlite3_auto_extension", c"sqlite3_limit", c"sqlite3_set_authorizer"].map(find);
+    match p.iter().filter(|p| !p.is_null()).count() {
+        0 => Ok(None),
+        // Safety: each pointer is the non-null address of the SQLite function of that name.
+        3 => Ok(Some(unsafe {
+            Sqlite {
+                auto_extension: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Init) -> c_int>(p[0]),
+                limit: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int>(p[1]),
+                set_authorizer: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, Authorizer, *mut c_void) -> c_int>(p[2]),
+            }
+        })),
+        n => Err(format!("file lock: the engine has {n} of the 3 SQLite functions the lock needs")),
+    }
+}
 
 /// Refuses the PRAGMAs that name a path: temp_store_directory put SQLite's temp files in any folder
 /// (measured), for the whole process. data_store_directory and lock_proxy_file are the other two.
@@ -28,9 +61,15 @@ unsafe extern "C" fn no_path_pragmas(_: *mut c_void, action: c_int, name: *const
 /// No SQL can raise the limit again.
 unsafe extern "C" fn no_attach(db: *mut c_void, _err: *mut *mut c_char, _api: *const c_void) -> c_int {
     const SQLITE_LIMIT_ATTACHED: c_int = 7;
-    sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
-    sqlite3_set_authorizer(db, no_path_pragmas, std::ptr::null_mut())
+    const SQLITE_ERROR: c_int = 1;
+    // Registered only after SQLITE is set; an error here fails SQLite's open.
+    let Some(Ok(Some(sqlite))) = SQLITE.get() else { return SQLITE_ERROR };
+    HOOKED.fetch_add(1, Ordering::SeqCst);
+    (sqlite.limit)(db, SQLITE_LIMIT_ATTACHED, 0);
+    (sqlite.set_authorizer)(db, no_path_pragmas, std::ptr::null_mut())
 }
+
+const HAS_SQLITE: &str = "SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name IN ('sqlite_query', 'sqlite_scan', 'sqlite_attach')";
 
 /// Opens the engine. Autoload and autoinstall are off, so any hidden LOAD fails loudly:
 /// every extension the app uses must be linked in.
@@ -41,10 +80,23 @@ unsafe extern "C" fn no_attach(db: *mut c_void, _err: *mut *mut c_char, _api: *c
 /// Android has no /etc/ssl, where httpfs's OpenSSL looks by default.
 pub fn open(ca_file: Option<&str>, allowed: &[String]) -> Result<Connection, String> {
     // Before any SQLite connection exists. Registering the same function again does nothing.
-    if unsafe { sqlite3_auto_extension(no_attach) } != 0 { return Err("file lock: SQLite did not take its limit".into()); }
+    // Safety: dlsym with a NUL-terminated name.
+    let sqlite = SQLITE.get_or_init(|| sqlite_symbols(|name| unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) })).clone()?;
+    if let Some(s) = sqlite {
+        if unsafe { (s.auto_extension)(no_attach) } != 0 { return Err("file lock: SQLite did not take its limit".into()); }
+    }
     let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
     conn.execute_batch("SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;")
         .map_err(|e| e.to_string())?;
+    let has_sqlite: bool = conn.query_row(HAS_SQLITE, [], |r| r.get(0)).map_err(|e| format!("file lock: {e}"))?;
+    if has_sqlite {
+        let unhooked = "file lock: the engine has SQLite, and the lock cannot reach it";
+        if sqlite.is_none() { return Err(unhooked.into()); }
+        // The symbols could be another SQLite's. Opening one here must run the hook.
+        let before = HOOKED.load(Ordering::SeqCst);
+        conn.execute_batch("ATTACH ':memory:' AS duckeye_probe (TYPE sqlite); DETACH duckeye_probe").map_err(|e| format!("file lock: {e}"))?;
+        if HOOKED.load(Ordering::SeqCst) == before { return Err(unhooked.into()); }
+    }
     if let Some(f) = ca_file {
         conn.execute_batch(&format!("SET ca_cert_file = '{}'", f.replace('\'', "''"))).map_err(|e| format!("ca_cert_file: {e}"))?;
     }
@@ -386,5 +438,42 @@ mod tests {
         }
         run(spill.into()).unwrap();   // a large sort still spills, in SQLite's own default folder
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_sqlite_symbols_are_all_or_none() {
+        let some = |have: &'static [&'static str]| sqlite_symbols(move |n| {
+            if have.contains(&n.to_str().unwrap()) { std::ptr::NonNull::<u8>::dangling().as_ptr().cast() } else { std::ptr::null_mut() }
+        }).map(|s| s.is_some());
+        assert_eq!(some(&[]), Ok(false));
+        assert_eq!(some(&["sqlite3_auto_extension", "sqlite3_limit", "sqlite3_set_authorizer"]), Ok(true));
+        assert!(some(&["sqlite3_auto_extension"]).is_err());
+        assert!(some(&["sqlite3_limit", "sqlite3_set_authorizer"]).is_err());
+    }
+
+    /// A stock libduckdb: it opens, and nothing brings SQLite in after the lock (duckeye#72).
+    #[test]
+    #[ignore = "needs a libduckdb without SQLite: cargo test -p duckeye-app --lib -- --ignored"]
+    fn an_engine_without_sqlite_opens_and_stays_without_it() {
+        let cache = std::env::temp_dir().join(format!("duckeye-nolite-{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let c = cache.display();
+        // An empty file is a valid SQLite database; the header alone makes DuckDB sniff one.
+        std::fs::write(cache.join("empty.sqlite"), "").unwrap();
+        std::fs::write(cache.join("magic.db"), [&b"SQLite format 3\0"[..], &[0; 4080]].concat()).unwrap();
+        let conn = open(None, &[c.to_string()]).unwrap();
+        assert_eq!(text(&conn, "SELECT 'open'").unwrap(), "open");
+        assert_eq!(text(&conn, &format!("SELECT ({HAS_SQLITE})::VARCHAR")).unwrap(), "false", "this test needs an engine without SQLite");
+        for sql in ["LOAD sqlite".to_string(), "LOAD sqlite_scanner".into(), "INSTALL sqlite".into(),
+            format!("ATTACH '{c}/empty.sqlite' AS a (TYPE sqlite)"), format!("ATTACH '{c}/magic.db' AS m"),
+            format!("FROM sqlite_scan('{c}/empty.sqlite', 't')"), "FROM sqlite_query('a', 'SELECT 1')".into(),
+            "SET autoload_known_extensions = true".into()] {
+            let e = conn.execute_batch(&sql).expect_err(&sql);
+            println!("{sql}: {e}");
+            assert_eq!(text(&conn, &format!("SELECT ({HAS_SQLITE})::VARCHAR")).unwrap(), "false", "{sql} brought SQLite in");
+        }
+        // For the log: whether this box has an installed copy that an unlocked engine would load.
+        println!("unlocked LOAD sqlite: {:?}", duckdb::Connection::open_in_memory().unwrap().execute_batch("LOAD sqlite").map_err(|e| e.to_string()));
+        std::fs::remove_dir_all(&cache).unwrap();
     }
 }

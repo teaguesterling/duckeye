@@ -77,8 +77,8 @@ jobs:
       # A difference fails; the full outputs are kept for the diff.
       - name: test.sh, script against Rust CLI
         run: |
-          ./test.sh > /tmp/test-script.txt 2>&1; s=$?
-          DUCKEYE=target/release/duckeye-rs ./test.sh > /tmp/test-rs.txt 2>&1; r=$?
+          s=0; ./test.sh > /tmp/test-script.txt 2>&1 || s=$?
+          r=0; DUCKEYE=target/release/duckeye-rs ./test.sh > /tmp/test-rs.txt 2>&1 || r=$?
           tail -5 /tmp/test-script.txt
           echo "script exit $s, Rust CLI exit $r"
           diff /tmp/test-script.txt /tmp/test-rs.txt && [ "$s" = "$r" ]

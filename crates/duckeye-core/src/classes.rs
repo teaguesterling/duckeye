@@ -66,7 +66,7 @@ pub(crate) fn definitions_cte(language: &str) -> String {
     format!("WITH a AS (SELECT * FROM read_ast(?, '{language}')), \
      d0 AS (SELECT node_id, parent_id, descendant_count, name, type, start_line, end_line, split_part(peek, chr(10), 1) AS sig, \
             semantic_type_to_string(semantic_type) AS st, type ILIKE '%function%' OR type ILIKE '%method%' AS callable FROM a \
-            WHERE is_definition(semantic_type) AND is_construct(flags) AND coalesce(name, '') <> ''), \
+            WHERE is_definition(semantic_type) AND is_construct(flags) AND coalesce(name, '') <> '' AND depth > 0), \
      d1 AS (SELECT * FROM d0 c WHERE NOT EXISTS (SELECT 1 FROM d0 p WHERE p.node_id < c.node_id AND c.node_id <= p.node_id + p.descendant_count \
             AND ((c.st = 'DEFINITION_VARIABLE' AND p.st = 'DEFINITION_FUNCTION') \
               OR (p.name = c.name AND p.start_line = c.start_line AND p.st IN ('DEFINITION_VARIABLE', 'DEFINITION_FUNCTION'))))), \

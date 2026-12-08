@@ -1,0 +1,6 @@
+# duckeye's Rust side: one core that every front end uses (the CLI, cosmic-duckeye, the
+# Android app). The bash script `duckeye` stays the reference until the Rust CLI matches
+# test.sh; see crates/README.md.
+[workspace]
+members = ["crates/duckeye-core", "crates/duckeye-app", "crates/duckeye-cli"]
+resolver = "2"

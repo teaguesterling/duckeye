@@ -1,0 +1,93 @@
+# Move this file to .github/workflows/rust.yml to turn it on. It is kept here because
+# the session that wrote it could not push workflow files (no workflow scope).
+name: rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The shared Rust core (crates/) and the Rust CLI over it. The bash script stays the
+# reference: this job checks the core and the CLI AGAINST it, under one DuckDB.
+#
+# DuckDB is 2.0.0 here, not test.yml's 2.0.1: the duckdb crate (=1.20000.1) is the 2.0.0 C
+# API, and the CLI must install extensions where libduckdb 2.0.0 looks for them
+# (~/.duckdb/extensions/v2.0.0). Both suites run under the same CLI, so a 2.0.0 difference
+# shows on both sides and cancels out of the comparisons below.
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    env:
+      DUCKDB_LIB_DIR: /opt/libduckdb
+      DUCKDB_INCLUDE_DIR: /opt/libduckdb
+      LD_LIBRARY_PATH: /opt/libduckdb
+    steps:
+      # fetch-depth: 0 for the tags test.sh checks (see test.yml).
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y pandoc unzip
+
+      # 2.0.0 renamed the CLI asset to .tar.gz (see test.yml). The library asset is tried
+      # under both names, so a rename fails here and says which.
+      - name: Install DuckDB 2.0.0 (CLI and libduckdb)
+        run: |
+          base=https://github.com/duckdb/duckdb/releases/download/v2.0.0
+          curl -fsSL "$base/duckdb-cli-linux-amd64.tar.gz" -o /tmp/duckdb.tar.gz
+          tar -xzf /tmp/duckdb.tar.gz -C /tmp
+          sudo install /tmp/duckdb /usr/local/bin/
+          duckdb --version
+          sudo mkdir -p /opt/libduckdb
+          if curl -fsSL "$base/libduckdb-linux-amd64.zip" -o /tmp/lib.zip; then
+            sudo unzip -o /tmp/lib.zip -d /opt/libduckdb
+          else
+            curl -fsSL "$base/libduckdb-linux-amd64.tar.gz" -o /tmp/lib.tar.gz
+            sudo tar -xzf /tmp/lib.tar.gz -C /opt/libduckdb
+          fi
+          ls /opt/libduckdb
+
+      - name: Initialize duckeye extensions
+        run: ./duckeye --init
+
+      - name: Record the installed extension versions
+        run: ./scripts/extension_versions.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Every core test, including sql_matches_duckeye: the core's SQL against this
+      # checkout's script, byte for byte, through the duckdb CLI.
+      - name: Core tests
+        run: cargo test -p duckeye-core
+
+      - name: CLI tests
+        run: cargo test -p duckeye-cli
+
+      # duckeye-app's dispatch tests need the app engine, with every extension linked in
+      # (cosmic-duckeye's and duckeye-android's engine/). Here: build it, and test what
+      # needs no engine.
+      - name: App builds
+        run: cargo test -p duckeye-app --no-run && cargo test -p duckeye-app --test fonts
+
+      - name: Build the Rust CLI
+        run: cargo build --release -p duckeye-cli
+
+      # The gate for every path the Rust CLI does itself: the same stdout, stderr and exit
+      # code as the script, case by case.
+      - name: Parity, script against Rust CLI
+        run: scripts/parity.sh ./duckeye target/release/duckeye-rs
+
+      # test.sh through the Rust CLI must see exactly what it sees through the script.
+      # A difference fails; the full outputs are kept for the diff.
+      - name: test.sh, script against Rust CLI
+        run: |
+          ./test.sh > /tmp/test-script.txt 2>&1; s=$?
+          DUCKEYE=target/release/duckeye-rs ./test.sh > /tmp/test-rs.txt 2>&1; r=$?
+          tail -5 /tmp/test-script.txt
+          echo "script exit $s, Rust CLI exit $r"
+          diff /tmp/test-script.txt /tmp/test-rs.txt && [ "$s" = "$r" ]
+
+      # A record, not a gate: how long one native run takes against the script.
+      - name: Time, script against Rust CLI
+        run: scripts/time-rs.sh

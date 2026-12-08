@@ -1,0 +1,6 @@
+/* Solarized (Ethan Schoonover's palette). */
+:root { --bg: light-dark(#fdf6e3, #002b36); --ink: light-dark(#586e75, #93a1a1); --muted: light-dark(#93a1a1, #657b83);
+  --line: light-dark(#eee8d5, #073642); --link: #268bd2; --accent: #b58900; --code-bg: light-dark(#eee8d5, #073642);
+  --font-body: "IBM Plex Sans", system-ui, sans-serif; --font-head: "IBM Plex Sans", system-ui, sans-serif; --font-code: "IBM Plex Mono", monospace;
+  --size: 17px; --lh: 1.6; --measure: 40rem; --head-weight: 600; }
+h1, h2, h3 { color: light-dark(#cb4b16, #cb4b16); }

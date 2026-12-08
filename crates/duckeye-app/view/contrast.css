@@ -1,0 +1,7 @@
+/* High contrast: large type, pure ground, underlined links. */
+:root { --bg: light-dark(#ffffff, #000000); --ink: light-dark(#000000, #ffffff); --muted: light-dark(#222222, #e0e0e0);
+  --line: light-dark(#000000, #ffffff); --link: light-dark(#0000cc, #ffff00); --accent: light-dark(#000000, #ffff00);
+  --code-bg: light-dark(#eeeeee, #1a1a1a);
+  --font-body: "IBM Plex Sans", system-ui, sans-serif; --font-code: "IBM Plex Mono", monospace;
+  --size: 20px; --lh: 1.6; --measure: 36rem; --head-weight: 700; }
+a { text-decoration-thickness: 2px; font-weight: 600; }

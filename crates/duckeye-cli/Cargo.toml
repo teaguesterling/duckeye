@@ -1,0 +1,15 @@
+[package]
+name = "duckeye-cli"
+version = "0.1.0"
+edition = "2021"
+description = "duckeye's command line over the shared core: one process; what it does not cover yet, the duckeye script does"
+build = "build.rs"
+
+[[bin]]
+name = "duckeye-rs"
+path = "src/main.rs"
+
+[dependencies]
+duckeye-core = { path = "../duckeye-core" }
+# No "bundled": link libduckdb from DUCKDB_LIB_DIR (DuckDB v2.0.0), as duckeye-app does.
+duckdb = { version = "=1.20000.1" }

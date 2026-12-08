@@ -1,0 +1,9 @@
+/* Mono: duckeye in a terminal, on the Deep Field night palette. */
+:root { --bg: light-dark(#f6f9fb, #080d17); --ink: light-dark(#12202f, #d8e2ec); --muted: light-dark(#5a6b7d, #8a9cb0);
+  --line: light-dark(#cdd9e2, #1e2f47); --link: light-dark(#1f7a70, #43c0b1); --accent: light-dark(#b8770f, #e8a840);
+  --code-bg: light-dark(#eef3f7, #0f1626);
+  --font-body: "IBM Plex Mono", monospace; --font-code: "IBM Plex Mono", monospace;
+  --size: 14.5px; --lh: 1.55; --measure: 46rem; --head-weight: 600; }
+h1, h2, h3, h4 { font-size: 1em; color: var(--accent); margin: 1.4em 0 .4em; }
+h1::before { content: "# "; } h2::before { content: "## "; } h3::before { content: "### "; } h4::before { content: "#### "; }
+blockquote { font-style: normal; }

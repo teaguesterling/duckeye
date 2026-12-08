@@ -1,0 +1,20 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-8.3.3, pluggy-1.5.0
+collected 4 items
+
+tests/test_pond.py::test_count PASSED                                    [ 25%]
+tests/test_pond.py::test_visit FAILED                                    [ 50%]
+tests/test_pond.py::test_birds PASSED                                    [ 75%]
+tests/test_pond.py::test_dusk SKIPPED (no light)                         [100%]
+
+=================================== FAILURES ===================================
+__________________________________ test_visit __________________________________
+
+    def test_visit():
+>       assert visit(1) == 2
+E       assert 1 == 2
+
+tests/test_pond.py:9: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_pond.py::test_visit - assert 1 == 2
+==================== 1 failed, 2 passed, 1 skipped in 0.03s ====================

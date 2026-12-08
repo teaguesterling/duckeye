@@ -1,0 +1,13 @@
+[package]
+name = "duckeye-core"
+version = "0.2.2"
+edition = "2021"
+description = "duckeye-android's host-testable decisions: shares, readers, SQL, the view document"
+
+[lib]
+name = "duckeye_core"
+
+[dependencies]
+# Inflate xl/workbook.xml to list a workbook's sheets (source::xlsx_sheets). Already in the
+# app's lock file through Tauri (1.1.11), so nothing new is downloaded.
+flate2 = "1"

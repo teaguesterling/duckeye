@@ -1,0 +1,8 @@
+/* Deep Field: Teague's house style. Cool ground, warm signal (gold), Spectral heads, Plex body. */
+:root { --bg: light-dark(#eaf0f3, #080d17); --ink: light-dark(#12202f, #e8eef4); --muted: light-dark(#425264, #9fb1c4);
+  --line: light-dark(#cdd9e2, #1e2f47); --link: light-dark(#255b83, #7cb8e2); --accent: light-dark(#b8770f, #e8a840);
+  --code-bg: light-dark(#f6f9fb, #0f1626);
+  --font-body: "IBM Plex Sans", system-ui, sans-serif; --font-head: "Spectral", Georgia, serif; --font-code: "IBM Plex Mono", monospace;
+  --size: 17px; --lh: 1.65; --measure: 38rem; --head-weight: 600; --h1-weight: 500; }
+h1 { font-size: 2.1em; }
+h2 { border-bottom: 1px solid var(--line); padding-bottom: .2em; }

@@ -1,0 +1,17 @@
+* Field guide
+:PROPERTIES:
+:CUSTOM_ID: field-guide
+:END:
+A short note about ducks.
+
+** Mallard
+:PROPERTIES:
+:CUSTOM_ID: mallard
+:END:
+- green head
+- curly tail
+
+| Duck    | Weight |
+|---------+--------|
+| Mallard | 1.1    |
+| Teal    | 0.3    |

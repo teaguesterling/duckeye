@@ -1,0 +1,14 @@
+# The host check for crates/duckeye-app/src/statements.rs (review A #1). It predates duckeye-app, which also builds on a
+# host; this crate still compiles that one file alone against a host libduckdb.so:
+#   L=<duckdb-2.0.0>/build/x86/src
+#   DUCKDB_LIB_DIR=$L LD_LIBRARY_PATH=$L cargo run --manifest-path tools/statements-check/Cargo.toml
+[package]
+name = "statements-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+duckdb = { version = "=1.20000.1" }

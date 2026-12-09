@@ -1,0 +1,22 @@
+<span id="field-guide"></span>
+= Field guide =
+
+A short note about ducks.
+
+<span id="mallard"></span>
+== Mallard ==
+
+* green head
+* curly tail
+
+{| class="wikitable"
+|-
+! Duck
+! Weight
+|-
+| Mallard
+| 1.1
+|-
+| Teal
+| 0.3
+|}

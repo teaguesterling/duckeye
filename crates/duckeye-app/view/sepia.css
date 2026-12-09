@@ -1,0 +1,7 @@
+/* Sepia: paper and ink, a book page. */
+:root { --bg: light-dark(#f4ecd8, #2b2418); --ink: light-dark(#3b2f20, #e6d9bd); --muted: light-dark(#6e5d43, #b4a585);
+  --line: light-dark(#d9cba8, #4a3e2a); --link: light-dark(#8a4b14, #e0a96d); --accent: light-dark(#a0612a, #d79a5c);
+  --code-bg: light-dark(#ebe0c6, #362d1f);
+  --font-body: "Spectral", Georgia, serif; --font-head: "Spectral", Georgia, serif; --font-code: "IBM Plex Mono", monospace;
+  --size: 19px; --lh: 1.6; --measure: 36rem; --head-weight: 600; }
+p { hyphens: auto; }

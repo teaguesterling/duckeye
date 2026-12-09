@@ -1,0 +1,18 @@
+[package]
+name = "duckeye-app"
+version = "0.2.2"
+edition = "2021"
+description = "duckeye-android's app commands without Tauri: the engine, fetches, and the view document. The Android app and cosmic-duckeye both call it."
+
+[lib]
+name = "duckeye_app"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# No "bundled": link the libduckdb.so in DUCKDB_LIB_DIR (DuckDB v2.0.0, extensions linked in).
+duckdb = { version = "=1.20000.1" }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+base64 = "0.21"  # the gallery's Download hands fetched bytes to the bridge
+duckeye-core = { path = "../duckeye-core" }
+libc = "0.2"  # dlsym: the SQLite symbols a stock libduckdb does not have

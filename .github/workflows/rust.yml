@@ -1,0 +1,123 @@
+name: rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The shared Rust core (crates/) and the Rust CLI over it. The bash script stays the
+# reference: this job checks the core and the CLI AGAINST it, under one DuckDB.
+#
+# DuckDB is 2.0.1, as test.yml: the script needs a panduck the registry does not serve for
+# 2.0.0. The duckdb crate (=1.20000.1, the 2.0.0 C API) links the 2.0.1 library. The CLI and
+# the library must be one version, so both read the same extension directory.
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    env:
+      DUCKDB_LIB_DIR: /opt/libduckdb
+      DUCKDB_INCLUDE_DIR: /opt/libduckdb
+      LD_LIBRARY_PATH: /opt/libduckdb
+    steps:
+      # fetch-depth: 0 for the tags test.sh checks (see test.yml).
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y pandoc unzip
+
+      # 2.0.0 renamed the release assets to .tar.gz (see test.yml); the library is "shared-libs".
+      - name: Install DuckDB 2.0.1 (CLI and libduckdb)
+        run: |
+          base=https://github.com/duckdb/duckdb/releases/download/v2.0.1
+          curl -fsSL "$base/duckdb-cli-linux-amd64.tar.gz" -o /tmp/duckdb.tar.gz
+          tar -xzf /tmp/duckdb.tar.gz -C /tmp
+          sudo install /tmp/duckdb /usr/local/bin/
+          duckdb --version
+          sudo mkdir -p /opt/libduckdb
+          curl -fsSL "$base/duckdb-shared-libs-linux-amd64.tar.gz" -o /tmp/lib.tar.gz
+          sudo tar -xzf /tmp/lib.tar.gz -C /opt/libduckdb
+          ls /opt/libduckdb
+
+      - name: Initialize duckeye extensions
+        run: ./duckeye --init
+
+      - name: Record the installed extension versions
+        run: ./scripts/extension_versions.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Every core test, including sql_matches_duckeye: the core's SQL against this
+      # checkout's script, byte for byte, through the duckdb CLI.
+      - name: Core tests
+        run: |
+          # Some tests expect an engine with its extensions linked in. A stock CLI that
+          # LOADs them first stands in for it.
+          cat > /tmp/engine <<'EOF'
+          #!/usr/bin/env bash
+          exec duckdb -cmd ".output /dev/null" -cmd "LOAD sitting_duck; LOAD duck_hunt; LOAD panduck; LOAD duck_block_utils; LOAD markdown; LOAD webbed; LOAD yaml; LOAD pdf; LOAD zipfs; LOAD zim; LOAD excel; LOAD read_lines;" -cmd ".output" "$@"
+          EOF
+          chmod +x /tmp/engine
+          export DUCKEYE_TEST_DUCKDB=/tmp/engine DUCKEYE_TEST_P4_DUCKDB=/tmp/engine DUCKEYE_TEST_P7_DUCKDB=/tmp/engine
+          cargo test -p duckeye-core --no-fail-fast
+
+      - name: CLI tests
+        run: cargo test -p duckeye-cli
+
+      - name: Build the Rust CLI
+        run: cargo build --release -p duckeye-cli
+
+      # Two sets, each against the script. The -S/-s/-Q/-T cases go to the script from
+      # duckeye-rs: same stdout, stderr and exit code. Every tracked .md and .html file with
+      # -t md, text, html and blocks renders natively: same stdout and exit code (stderr is
+      # not compared). It fails if no case ran natively. Other flags and formats are not here.
+      - name: Parity, script-route cases and native md/html renders
+        run: scripts/parity.sh ./duckeye target/release/duckeye-rs
+
+      # test.sh through the Rust CLI must see exactly what it sees through the script.
+      # A difference fails; the full outputs are kept for the diff.
+      - name: test.sh, script against Rust CLI
+        run: |
+          s=0; ./test.sh > /tmp/test-script.txt 2>&1 || s=$?
+          r=0; DUCKEYE=target/release/duckeye-rs ./test.sh > /tmp/test-rs.txt 2>&1 || r=$?
+          tail -5 /tmp/test-script.txt
+          echo "script exit $s, Rust CLI exit $r"
+          diff /tmp/test-script.txt /tmp/test-rs.txt && [ "$s" = "$r" ]
+
+      # A record, not a gate: how long one native run takes against the script.
+      - name: Time, script against Rust CLI
+        run: scripts/time-rs.sh
+
+      # Last, so a failure here does not hide the gates above.
+      - name: App builds
+        if: ${{ !cancelled() }}
+        run: cargo test -p duckeye-app --no-run && cargo test -p duckeye-app --test fonts
+
+      # The app's fetch guard and one-statement guard, each file compiled alone. fetch-check
+      # takes the workspace's lock, so it tests the ureq the app ships. --tests: no doctests.
+      - name: Fetch and statement guards
+        if: ${{ !cancelled() }}
+        run: |
+          cp Cargo.lock tools/fetch-check/Cargo.lock
+          cargo test --manifest-path tools/fetch-check/Cargo.toml --tests
+          cargo run --manifest-path tools/statements-check/Cargo.toml
+
+      # Only what a stock libduckdb can run. NOT run here, five tests that need the app engine
+      # with every extension linked in (cosmic-duckeye's and duckeye-android's engine/):
+      #   the_engine_reads_only_its_own_folders
+      #   sqlite_temp_files_stay_out_of_other_folders
+      #   sqlite_cannot_leave_the_lock_by_its_own_sql
+      #   databases_workbooks_and_typed_sql_work_in_the_cache
+      #   each_command_takes_the_object_app_js_sends   (tests/dispatch.rs)
+      # Each grep fails the step if a rename leaves a filter empty.
+      - name: App engine and dispatch tests (stock libduckdb)
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test -p duckeye-app --lib -- the_sqlite_symbols_are_all_or_none | tee /tmp/symbols-test.txt
+          grep -q 'test result: ok. 1 passed' /tmp/symbols-test.txt
+          cargo test -p duckeye-app --lib -- --ignored an_engine_without_sqlite_opens_and_stays_without_it | tee /tmp/nosqlite-test.txt
+          grep -q 'test result: ok. 1 passed' /tmp/nosqlite-test.txt
+          cargo test -p duckeye-app --test dispatch -- --skip each_command_takes_the_object_app_js_sends | tee /tmp/dispatch-tests.txt
+          grep -q 'test result: ok. 4 passed' /tmp/dispatch-tests.txt

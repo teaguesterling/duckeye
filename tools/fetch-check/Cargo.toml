@@ -1,0 +1,16 @@
+# The host check for crates/duckeye-app/src/fetch.rs (#77). src-tauri cannot build on a host without
+# GTK, so this crate compiles that one file, with the same ureq, against local test servers:
+#   L=<duckdb-2.0.0>/build/x86p9/src
+#   DUCKDB_LIB_DIR=$L LD_LIBRARY_PATH=$L cargo test --manifest-path tools/fetch-check/Cargo.toml
+# Keep the ureq line equal to crates/duckeye-app/Cargo.toml's.
+[package]
+name = "fetch-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+duckeye-core = { path = "../../crates/duckeye-core" }

@@ -1,0 +1,8 @@
+/* Duck: warm, friendly, round. */
+:root { --bg: light-dark(#fffaf0, #17140c); --ink: light-dark(#2b2410, #f3ead2); --muted: light-dark(#6b5a33, #c2b38c);
+  --line: light-dark(#f1dfb6, #3a3016); --link: light-dark(#b45309, #fbbf24); --accent: light-dark(#f59e0b, #fbbf24);
+  --code-bg: light-dark(#fff1d6, #241e10);
+  --font-body: "Nunito", system-ui, sans-serif; --font-head: "Nunito", system-ui, sans-serif; --font-code: "IBM Plex Mono", monospace;
+  --size: 17.5px; --lh: 1.6; --measure: 38rem; --head-weight: 800; }
+h1, h2 { color: light-dark(#92400e, #fcd34d); }
+a { text-decoration-color: var(--accent); text-decoration-thickness: 2px; }

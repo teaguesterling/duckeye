@@ -1,0 +1,10 @@
+/* GitHub-like: the README look. */
+:root { --bg: light-dark(#ffffff, #0d1117); --ink: light-dark(#1f2328, #e6edf3); --muted: light-dark(#59636e, #9198a1);
+  --line: light-dark(#d1d9e0, #30363d); --link: light-dark(#0969da, #4493f8); --accent: light-dark(#d1d9e0, #3d444d);
+  --code-bg: light-dark(#f6f8fa, #151b23);
+  --font-body: -apple-system, "Segoe UI", system-ui, sans-serif; --font-code: ui-monospace, "IBM Plex Mono", monospace;
+  --size: 16px; --lh: 1.5; --measure: 56rem; --head-weight: 600; }
+h1, h2 { border-bottom: 1px solid var(--line); padding-bottom: .3em; }
+a { text-decoration: none; } a:hover { text-decoration: underline; }
+blockquote { font-style: normal; border-left-width: 4px; }
+th, td { border: 1px solid var(--line); }

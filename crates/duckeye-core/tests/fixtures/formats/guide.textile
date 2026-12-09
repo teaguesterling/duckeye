@@ -1,0 +1,12 @@
+h1(#field-guide). Field guide
+
+A short note about ducks.
+
+h2(#mallard). Mallard
+
+* green head
+* curly tail
+
+|_. Duck|_. Weight|
+|Mallard|1.1|
+|Teal|0.3|

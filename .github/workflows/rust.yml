@@ -90,9 +90,28 @@ jobs:
         run: scripts/time-rs.sh
 
       # Last, so a failure here does not hide the gates above.
-      # duckeye-app's dispatch tests need the app engine, with every extension linked in
-      # (cosmic-duckeye's and duckeye-android's engine/). Here: build it, and test what
-      # needs no engine.
       - name: App builds
         if: ${{ !cancelled() }}
         run: cargo test -p duckeye-app --no-run && cargo test -p duckeye-app --test fonts
+
+      # The app's fetch guard and one-statement guard, each file compiled alone. fetch-check
+      # takes the workspace's lock, so it tests the ureq the app ships. --tests: no doctests.
+      - name: Fetch and statement guards
+        if: ${{ !cancelled() }}
+        run: |
+          cp Cargo.lock tools/fetch-check/Cargo.lock
+          cargo test --manifest-path tools/fetch-check/Cargo.toml --tests
+          cargo run --manifest-path tools/statements-check/Cargo.toml
+
+      # Only what a stock libduckdb can run. NOT run here: the engine's folder-lock and SQLite
+      # tests, the locked_flows lib test, and dispatch's each_command_takes_the_object_app_js_sends.
+      # They need the app engine, with every extension linked in (cosmic-duckeye's and
+      # duckeye-android's engine/). The grep fails the step if a rename leaves a filter empty.
+      - name: App engine and dispatch tests (stock libduckdb)
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test -p duckeye-app --lib -- --include-ignored the_sqlite_symbols_are_all_or_none an_engine_without_sqlite | tee /tmp/engine-tests.txt
+          grep -q 'test result: ok. 2 passed' /tmp/engine-tests.txt
+          cargo test -p duckeye-app --test dispatch -- --skip each_command_takes_the_object_app_js_sends | tee /tmp/dispatch-tests.txt
+          grep -q 'test result: ok. 4 passed' /tmp/dispatch-tests.txt

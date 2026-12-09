@@ -68,9 +68,11 @@ jobs:
       - name: Build the Rust CLI
         run: cargo build --release -p duckeye-cli
 
-      # The gate for every path the Rust CLI does itself: the same stdout, stderr and exit
-      # code as the script, case by case.
-      - name: Parity, script against Rust CLI
+      # Two sets, each against the script. The -S/-s/-Q/-T cases go to the script from
+      # duckeye-rs: same stdout, stderr and exit code. Every tracked .md and .html file with
+      # -t md, text, html and blocks renders natively: same stdout and exit code (stderr is
+      # not compared). It fails if no case ran natively. Other flags and formats are not here.
+      - name: Parity, script-route cases and native md/html renders
         run: scripts/parity.sh ./duckeye target/release/duckeye-rs
 
       # test.sh through the Rust CLI must see exactly what it sees through the script.

@@ -27,8 +27,8 @@ run went, on stderr. `crates/duckeye-cli/src/plan.rs` lists what it does itself 
 
 A path moves into Rust only with these green (the `rust` workflow runs all three):
 
-- `scripts/parity.sh ./duckeye target/release/duckeye-rs`: the same stdout, stderr and exit
-  code, case by case.
+- `scripts/parity.sh ./duckeye target/release/duckeye-rs`: the same stdout and exit code,
+  case by case, for the native md and html renders; stderr too for its other cases.
 - `test.sh` through the script and through `duckeye-rs` gives the same output.
 - `cargo test -p duckeye-core`: `sql_matches_duckeye` runs the core's SQL against this
   checkout's script, byte for byte.

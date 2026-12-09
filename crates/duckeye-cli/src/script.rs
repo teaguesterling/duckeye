@@ -25,7 +25,7 @@ pub fn invoked() -> std::ffi::OsString {
 }
 
 /// Replaces this process with the script, with the same arguments. Does not return.
-pub fn exec(args: &[String]) -> ! {
+pub fn exec(args: &[std::ffi::OsString]) -> ! {
     let Some(script) = find() else {
         eprintln!("duckeye: cannot find the duckeye script (set DUCKEYE_SCRIPT)");
         std::process::exit(127);

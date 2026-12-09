@@ -11,10 +11,11 @@
 mod plan;
 mod script;
 
+use std::ffi::OsString;
 use std::io::Write;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let trace = std::env::var_os("DUCKEYE_RS_TRACE").is_some();
     let stdout_tty = is_tty(1);
     // An alias run is the script's: der and dep change what a plain invocation means.
@@ -23,18 +24,18 @@ fn main() {
         if trace { eprintln!("duckeye-rs: to the script (alias {name:?})"); }
         script::exec(&args);
     }
-    match plan::plan(&args, stdout_tty) {
-        plan::Plan::Version => {
-            println!("duckeye {}", env!("DUCKEYE_VERSION"));
-        }
+    // A native render reads UTF-8 arguments only; anything else is the script's, unchanged.
+    let Some(text) = args.iter().map(|a| a.to_str().map(String::from)).collect::<Option<Vec<_>>>() else {
+        if trace { eprintln!("duckeye-rs: to the script (an argument is not UTF-8)"); }
+        script::exec(&args);
+    };
+    match plan::plan(&text, stdout_tty) {
+        plan::Plan::Version => print_line(concat!("duckeye ", env!("DUCKEYE_VERSION"))),
         plan::Plan::Render(r) => match render(&r) {
             Ok(out) => {
                 if trace { eprintln!("duckeye-rs: native {:?}", r); }
-                let mut so = std::io::stdout().lock();
                 // The script strips SGR escapes when colour is off (stdout not a tty, no -p).
-                let _ = so.write_all(plan::strip_sgr(&out).as_bytes());
-                let _ = so.write_all(b"\n");
-                let _ = so.flush();
+                print_line(&plan::strip_sgr(&out));
             }
             Err(why) => {
                 if trace { eprintln!("duckeye-rs: to the script ({why})"); }
@@ -45,6 +46,19 @@ fn main() {
             if trace { eprintln!("duckeye-rs: to the script ({why})"); }
             script::exec(&args);
         }
+    }
+}
+
+/// `s` and a newline on stdout. Lost output fails the run: 1 with a message, or, when the
+/// reader went away, the script's quiet 141 (128 + SIGPIPE).
+fn print_line(s: &str) {
+    let mut so = std::io::stdout().lock();
+    if let Err(e) = so.write_all(s.as_bytes()).and_then(|()| so.write_all(b"\n")).and_then(|()| so.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(141);
+        }
+        eprintln!("duckeye: cannot write the output: {e}");
+        std::process::exit(1);
     }
 }
 

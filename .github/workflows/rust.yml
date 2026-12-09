@@ -103,15 +103,21 @@ jobs:
           cargo test --manifest-path tools/fetch-check/Cargo.toml --tests
           cargo run --manifest-path tools/statements-check/Cargo.toml
 
-      # Only what a stock libduckdb can run. NOT run here: the engine's folder-lock and SQLite
-      # tests, the locked_flows lib test, and dispatch's each_command_takes_the_object_app_js_sends.
-      # They need the app engine, with every extension linked in (cosmic-duckeye's and
-      # duckeye-android's engine/). The grep fails the step if a rename leaves a filter empty.
+      # Only what a stock libduckdb can run. NOT run here, five tests that need the app engine
+      # with every extension linked in (cosmic-duckeye's and duckeye-android's engine/):
+      #   the_engine_reads_only_its_own_folders
+      #   sqlite_temp_files_stay_out_of_other_folders
+      #   sqlite_cannot_leave_the_lock_by_its_own_sql
+      #   databases_workbooks_and_typed_sql_work_in_the_cache
+      #   each_command_takes_the_object_app_js_sends   (tests/dispatch.rs)
+      # Each grep fails the step if a rename leaves a filter empty.
       - name: App engine and dispatch tests (stock libduckdb)
         if: ${{ !cancelled() }}
         run: |
           set -o pipefail
-          cargo test -p duckeye-app --lib -- --include-ignored the_sqlite_symbols_are_all_or_none an_engine_without_sqlite | tee /tmp/engine-tests.txt
-          grep -q 'test result: ok. 2 passed' /tmp/engine-tests.txt
+          cargo test -p duckeye-app --lib -- the_sqlite_symbols_are_all_or_none | tee /tmp/symbols-test.txt
+          grep -q 'test result: ok. 1 passed' /tmp/symbols-test.txt
+          cargo test -p duckeye-app --lib -- --ignored an_engine_without_sqlite_opens_and_stays_without_it | tee /tmp/nosqlite-test.txt
+          grep -q 'test result: ok. 1 passed' /tmp/nosqlite-test.txt
           cargo test -p duckeye-app --test dispatch -- --skip each_command_takes_the_object_app_js_sends | tee /tmp/dispatch-tests.txt
           grep -q 'test result: ok. 4 passed' /tmp/dispatch-tests.txt

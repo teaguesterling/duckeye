@@ -28,6 +28,7 @@ Android app, must run the same SQL as the CLI. The design is in
 | pure | `DUCKEYE_SQL_PURE` | DuckDB core only | mode is `section` or `search` (`-S`, `-s`), and in the zim `-s` corpus query |
 | blocks | `DUCKEYE_SQL_BLOCKS` | duck_block_utils | every code source (sitting_duck reader), with `pure` before it |
 | toc | `DUCKEYE_SQL_TOC` | duck_block_utils | mode is `toc` (`-T`) |
+| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only | a markdown file read whole (no `-S`, `-s`, `-T`, `-Q`, `--reader`, `--sheet`, `-n`, `--json`, `-R`); the planner, see below |
 
 `--reader` has no group. panduck owns reading mode: duckeye calls `doc_reader_blocks`,
 the blocks-list form of `doc_reader`, and a host calls the same panduck functions.
@@ -305,3 +306,23 @@ blocks with only 5 distinct `element_order` values, one pair per file, and the `
 functions return no position column. duckeye's own macros break that tie on the list
 position. A caller must therefore pass the list through `duck_blocks_reorder` first,
 which makes `element_order` unique (measured: 10 distinct from 5).
+
+### The planner: `duckeye_run(path VARCHAR, fmt VARCHAR)`
+
+Group: plan. Status: branch `sql-plan-md`, first path only.
+
+The planner builds the SQL for a run as text, and `duckeye_run` runs that text with
+`query()`. Because the group only builds text, it binds with no extension loaded: the
+names it writes bind when `query()` runs, so only the chosen path's extensions must be
+loaded. Measured on DuckDB v2.0.1: a table macro `FROM query(f(args))` runs SQL that `f`
+built, when the arguments are constants. `query()` takes one `SELECT`, so `LOAD` stays
+with the caller, and `duckeye_exts(path, fmt)` names what to load.
+
+| Macro | Returns |
+|---|---|
+| `duckeye_exts(path, fmt)` | the extensions to load, base first, in `LOAD` order |
+| `duckeye_sql(path, fmt)` | the statement, or NULL when the planner does not cover the path |
+| `duckeye_run(path, fmt)` | the rows of that statement |
+
+Covered today: a `.md` or `.markdown` file read whole, written as any `-t` format but
+`unparse`. The script routes that case through `duckeye_run`; the bytes do not change.

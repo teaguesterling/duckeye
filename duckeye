@@ -388,6 +388,42 @@ SELECT CASE WHEN element_type IN ('bold', 'text') OR (element_type = 'code' AND 
 FROM b ORDER BY t_first, f_first, e, part;
 EOF
 
+# Group "plan": DuckDB core only. The planner: it builds the SQL for a run as TEXT, and
+# duckeye_run() runs that text with query(). Building text is why the group binds with no
+# extension loaded -- the function names it writes (read_markdown_blocks, duck_blocks_to_md)
+# bind only when query() runs, so only the extensions of the chosen path must be loaded.
+# MEASURED on v2.0.1: a table macro FROM query(f(args)) runs SQL that f built, when the
+# arguments are constants; query() takes one SELECT, so LOAD stays outside.
+# Scope today: a markdown file, read whole, written as any -t format. This is the first
+# path of the script moved into SQL (Teague, 2026-12-09: "SQL macros").
+#   duckeye_exts(path, fmt)  the extensions the run needs, in LOAD order (base first)
+#   duckeye_sql(path, fmt)   the statement; NULL when the planner does not cover the path
+#   duckeye_run(path, fmt)   runs it
+IFS= read -r -d '' DUCKEYE_SQL_PLAN <<'EOF' || :
+CREATE OR REPLACE MACRO duckeye_sqlq(s) AS replace(s, '''', '''''');
+CREATE OR REPLACE MACRO duckeye_reader(path) AS CASE
+  WHEN path LIKE '%.md' OR path LIKE '%.markdown' THEN 'markdown' END;
+CREATE OR REPLACE MACRO duckeye_doc_sql(path) AS CASE duckeye_reader(path)
+  WHEN 'markdown' THEN 'SELECT list(b) AS blocks FROM read_markdown_blocks('''
+                       || duckeye_sqlq(path) || ''') b' END;
+CREATE OR REPLACE MACRO duckeye_emit_sql(fmt, x) AS CASE fmt
+  WHEN 'ansi'   THEN 'duck_blocks_render_ansi(' || x || ')'
+  WHEN 'text'   THEN 'duck_blocks_to_text(' || x || ')'
+  WHEN 'html'   THEN 'duck_blocks_to_html(' || x || ')'
+  WHEN 'blocks' THEN 'to_json(' || x || ')'
+  WHEN 'md'     THEN 'duck_blocks_to_md(' || x || ')'
+  WHEN 'pandoc' THEN 'to_json(duck_blocks_to_pandoc_ast(' || x || '))' END;
+CREATE OR REPLACE MACRO duckeye_first_each(l) AS
+  list_filter(l, lambda x, i: x IS NOT NULL AND list_position(l, x) = i);
+CREATE OR REPLACE MACRO duckeye_exts(path, fmt) AS duckeye_first_each(
+  ['duck_block_utils', duckeye_reader(path),
+   CASE fmt WHEN 'html' THEN 'webbed' WHEN 'md' THEN 'markdown' WHEN 'pandoc' THEN 'panduck' END]);
+CREATE OR REPLACE MACRO duckeye_sql(path, fmt) AS
+  'WITH doc AS MATERIALIZED (' || duckeye_doc_sql(path) || ') SELECT '
+  || duckeye_emit_sql(fmt, 'blocks') || ' FROM doc WHERE blocks IS NOT NULL';
+CREATE OR REPLACE MACRO duckeye_run(path, fmt) AS TABLE FROM query(duckeye_sql(path, fmt));
+EOF
+
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
 # planned duckdb-wasm app) ships THIS text rather than a copy of it. Each group says what
 # it needs, because DuckDB binds a macro when it is created: a host loads those extensions
@@ -404,7 +440,8 @@ emit_sql() {
   printf -- '-- group: blocks\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_BLOCKS"
   printf -- '-- group: toc\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_TOC"
   printf -- '-- group: notes\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_NOTES"
-  printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_FAMILY"
+  printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_FAMILY"
+  printf -- '-- group: plan\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_PLAN"
 }
 
 usage() {
@@ -3406,6 +3443,15 @@ else
       # weeks.
       sql="$cte SELECT toc FROM doc, duckeye_toc_text(doc.blocks);" ;;
   esac
+fi
+
+# The planner (group "plan") covers a markdown file read whole: when nothing above
+# wrapped the markdown arm's doc, the statement comes from duckeye_run() instead of
+# being built here. The bytes must not change (scripts/parity.sh).
+if [[ $mode == full && -z $json_out && -z $rank_criterion && -z $md_text && -z $premacro
+      && $doc == "SELECT list(b) AS blocks FROM read_markdown_blocks('$src') b" ]]; then
+  premacro=$DUCKEYE_SQL_PLAN
+  sql="FROM duckeye_run('$(q "$f")', '$out_fmt');"
 fi
 
 [[ $out_fmt == html ]] && exts+=" webbed"     # duck_blocks_to_html lives there

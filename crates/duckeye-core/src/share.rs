@@ -309,7 +309,7 @@ mod tests {
         use std::net::IpAddr;
         // fc00::/7 (unique local) is not in Android's list by name; it is usually a directly connected
         // route, so it asks too (inferred: an extra prompt costs less than a 20-second hang).
-        for a in ["10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.4.22", "169.254.1.1", "100.64.0.1", "100.127.255.255",
+        for a in ["10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.0.10","169.254.1.1", "100.64.0.1", "100.127.255.255",
                   "224.0.0.251", "239.255.255.250", "255.255.255.255", "fe80::1", "ff02::fb", "fd12:3456::1", "::ffff:192.168.0.9"] {
             assert!(needs_local_network(a.parse::<IpAddr>().unwrap()), "{a} is on the local network");
         }
@@ -325,15 +325,15 @@ mod tests {
     }
     #[test] fn a_local_address_opens_after_the_permission() {
         use std::net::SocketAddr;
-        let lan = |_: &str| Ok(vec!["192.168.4.22:443".parse::<SocketAddr>().unwrap()]);
+        let lan = |_: &str| Ok(vec!["192.168.0.10:443".parse::<SocketAddr>().unwrap()]);
         let public = |_: &str| Ok(vec!["93.184.216.34:443".parse::<SocketAddr>().unwrap()]);
-        // The UAT repro: cof-manual.aidr.me resolves to 192.168.4.22. With the permission, it resolves.
-        assert_eq!(local_network_addrs("cof-manual.aidr.me:443", true, false, lan).unwrap(), vec!["192.168.4.22:443".parse::<SocketAddr>().unwrap()]);
+        // The UAT repro: a name that resolves to a LAN address. With the permission, it resolves.
+        assert_eq!(local_network_addrs("nas.example:443", true, false, lan).unwrap(), vec!["192.168.0.10:443".parse::<SocketAddr>().unwrap()]);
         // Without it, the error is the page's cue to ask, and it names the host and its address.
-        let e = local_network_addrs("cof-manual.aidr.me:443", false, false, lan).unwrap_err();
+        let e = local_network_addrs("nas.example:443", false, false, lan).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
         let m = e.to_string();
-        assert!(m.starts_with("local-network ") && m.contains("cof-manual.aidr.me") && m.contains("192.168.4.22"), "{m}");
+        assert!(m.starts_with("local-network ") && m.contains("nas.example") && m.contains("192.168.0.10"), "{m}");
         // Any local address in the answer asks: the connection may go to any of them.
         let mixed = |_: &str| Ok(vec!["93.184.216.34:443".parse::<SocketAddr>().unwrap(), "10.0.0.5:443".parse::<SocketAddr>().unwrap()]);
         assert!(local_network_addrs("mixed.example:443", false, false, mixed).unwrap_err().to_string().contains("10.0.0.5"));
@@ -368,8 +368,8 @@ mod tests {
             assert!(e.to_string().contains("rebind.example"), "{a}: {e}");
         }
         // A home-network page opens from a link, with the permission.
-        let lan = |_: &str| Ok(vec!["192.168.4.22:443".parse::<SocketAddr>().unwrap()]);
-        assert!(local_network_addrs("cof-manual.aidr.me:443", true, true, lan).is_ok());
+        let lan = |_: &str| Ok(vec!["192.168.0.10:443".parse::<SocketAddr>().unwrap()]);
+        assert!(local_network_addrs("nas.example:443", true, true, lan).is_ok());
         // Not a link: loopback opens.
         let lo = |_: &str| Ok(vec!["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]);
         assert!(local_network_addrs("localhost:8080", false, false, lo).is_ok());

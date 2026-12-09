@@ -17,7 +17,7 @@ use std::{path::PathBuf, sync::{atomic::{AtomicU64, Ordering}, Mutex}, time::Ins
 /// The Wikipedia "Python" page saved 2026-11-10 (882,401 B), the page phase 1 tested.
 const SELFTEST_PAGE: &[u8] = include_bytes!("../selftest/wiki_large.html");
 /// sha256 of duckeye's `-t html` SQL on that page, run by an x86 build of the same engine recipe
-/// (engine/p4.cmake, same extension commits) on longbottom, 2026-11-11. The registry still serves
+/// (engine/p4.cmake, same extension commits) on a build host, 2026-11-11. The registry still serves
 /// older webbed and markdown, so a stock duckeye install gives the p2 hash, 5511d4e5….
 const SELFTEST_SHA256: &str = "6612deff982c7e2f1e0612cbbad04eeba1f25d9e48df254237fb81712dc15413";
 

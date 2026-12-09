@@ -253,7 +253,7 @@ fn bar_clauses_select_their_rows() {
 
 /// The app's YAML is the yaml extension's own writer (Teague, 2026-11-11). This runs the app's
 /// COPY through the CLI with yaml >= 1.12 (the engine's pin). DUCKEYE_TEST_EXT_DIR names an
-/// extension directory that holds it (longbottom's default install was 1.9.2); unset, the
+/// extension directory that holds it (one build host's default install was 1.9.2); unset, the
 /// CLI's default directory is used (CI installs the newest yaml there with `duckeye --init`).
 #[test]
 fn yaml_copy_writes_the_ruled_shape() {
@@ -401,7 +401,7 @@ fn viz_sql_runs_for_each_chart() {
 }
 
 /// Phase 3: every panduck fixture renders through the app's SQL, run by an x86 build of the
-/// engine's own recipe (DUCKEYE_TEST_P4_DUCKDB): the installed panduck on longbottom is older.
+/// engine's own recipe (DUCKEYE_TEST_P4_DUCKDB): the build host's installed panduck is older.
 #[test]
 fn panduck_formats_render() {
     let bin = std::env::var("DUCKEYE_TEST_P4_DUCKDB").expect("set DUCKEYE_TEST_P4_DUCKDB to an x86 build of engine/p4.cmake or later");

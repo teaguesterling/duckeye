@@ -18,13 +18,19 @@ pub fn find() -> Option<PathBuf> {
         .find(|p| p.is_file() && p.canonicalize().ok() != me)
 }
 
+/// The name this program was run by, without its directory: `der` and `dep` change what
+/// the script does.
+pub fn invoked() -> std::ffi::OsString {
+    std::env::args_os().next().and_then(|a| Path::new(&a).file_name().map(Into::into)).unwrap_or_default()
+}
+
 /// Replaces this process with the script, with the same arguments. Does not return.
 pub fn exec(args: &[String]) -> ! {
     let Some(script) = find() else {
         eprintln!("duckeye: cannot find the duckeye script (set DUCKEYE_SCRIPT)");
         std::process::exit(127);
     };
-    let err = std::process::Command::new(&script).args(args).exec();
+    let err = std::process::Command::new(&script).args(args).env("DUCKEYE_ARGV0", invoked()).exec();
     eprintln!("duckeye: cannot run {}: {err}", script.display());
     std::process::exit(126);
 }

@@ -883,8 +883,12 @@ sd_before_source() {
 #   duckeye: line 292: basename: command not found
 # on stderr before the option loop had even started -- which `--version` must not do, since
 # it is what you run when the environment is broken. Also two fewer forks per run.
-[[ ${0##*/} == dep && -t 1 ]] && do_page=1 || do_page=
-[[ ${0##*/} == der ]] && mode=raw || mode=full
+#
+# DUCKEYE_ARGV0 is the name a front end was run by (duckeye-rs hands its runs to this
+# script, and $0 is then this script's path). It is read once and not passed on.
+invoked=${DUCKEYE_ARGV0:-$0}; invoked=${invoked##*/}; unset DUCKEYE_ARGV0
+[[ $invoked == dep && -t 1 ]] && do_page=1 || do_page=
+[[ $invoked == der ]] && mode=raw || mode=full
 arg= where= limit= fmt= color=auto out_fmt=ansi pages=
 in_file= out_file= data_fmt= columns= as_data= extract= explicit_doc= positional=()
 find_query= rank_criterion= rank_threshold= top_k= dialect= json_out= number_lines= reader= sheet= sheet_sql= html_args=
@@ -3595,7 +3599,7 @@ elif [[ -n ${spec_name:-} ]]; then
     out=${cap_out#*$'\n'}
     printf %s "$cap_err" >&2
   else
-    DUCKEYE_NO_SPEC=1 "${BASH:-bash}" "$0" "${orig_args[@]}"
+    DUCKEYE_ARGV0=$invoked DUCKEYE_NO_SPEC=1 "${BASH:-bash}" "$0" "${orig_args[@]}"
     exit $?
   fi
 else

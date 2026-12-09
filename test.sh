@@ -2432,8 +2432,8 @@ defstart /tmp/reranker.sock
 dflt 'no socket: -R ignores a socket at the old default path' nosock \
     'POST /v1/rerank auth=none host=localhost:8001' sockargv "${_kgR[@]}"
 defstop
-no_leak 'duckeye passes curl no socket'    '--unix-socket' cat "$DUCKEYE"
-no_leak 'duckeye reads no Tiiny key file'  'tiiny-pcsvr'   cat "$DUCKEYE"
+no_leak 'duckeye passes curl no socket'    '--unix-socket' cat "$SCRIPT"
+no_leak 'duckeye reads no Tiiny key file'  'tiiny-pcsvr'   cat "$SCRIPT"
 # ---- key residuals. R1: a key over http:// to a host that is not loopback prints one
 # warning and the request still runs. F1: no variable that holds the key is exported to
 # curl, even when the caller exported one of that name. F3: curl older than 7.55 cannot

@@ -559,7 +559,14 @@ if [[ $dbu_major == 1 && $dbu_minor =~ ^[0-9]+$ && $dbu_minor -ge 3 ]]; then
   has     'frontmatter: body still renders'            "$CANARY"    $DUCKEYE -t text "$TMP/frontmatter.md"
   # ...but the frontmatter values are absent from the rendered body, both formats.
   no_leak 'frontmatter: title out of body (text)'      "$FM_CANARY" $DUCKEYE -t text "$TMP/frontmatter.md"
-  no_leak 'frontmatter: title out of body (ansi)'      "$FM_CANARY" $DUCKEYE          "$TMP/frontmatter.md"
+  # The default ansi view shows front matter as a grey header in its own --- fence,
+  # ABOVE the body (duckeye adds it, not the renderer). So the title appears once, in
+  # that fence, and the body after the closing fence must still be free of it.
+  has     'frontmatter: shown in its fence (ansi)'     $'---\ntitle: '"$FM_CANARY" \
+          $DUCKEYE "$TMP/frontmatter.md"
+  ok      'frontmatter: title out of body (ansi)'      bash -c \
+          "$DUCKEYE '$TMP/frontmatter.md' 2>/dev/null | sed '1{/^---\$/!q1}; 1,/^---\$/d' \
+           | { ! grep -q '$FM_CANARY'; }"
 else
   skipping 'frontmatter body-predicate (IsBody)' \
     "duck_block_utils spec ${dbu_spec:-<pre-1.3, no duck_block_spec_version()>} < 1.3; leak not yet fixed in the installed build"

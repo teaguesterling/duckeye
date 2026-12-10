@@ -1,0 +1,296 @@
+[
+  {
+    "id": 1,
+    "name": "user01",
+    "address": {
+      "city": "Austin",
+      "zip": "87316"
+    },
+    "tags": [],
+    "active": true
+  },
+  {
+    "id": 2,
+    "name": "user02",
+    "address": {
+      "city": "Osaka",
+      "zip": "56854"
+    },
+    "tags": [
+      "trial",
+      "beta"
+    ],
+    "active": false
+  },
+  {
+    "id": 3,
+    "name": "user03",
+    "address": {
+      "city": "Leeds",
+      "zip": "19808"
+    },
+    "tags": [
+      "beta"
+    ],
+    "active": true
+  },
+  {
+    "id": 4,
+    "name": "user04",
+    "address": {
+      "city": "Toronto",
+      "zip": "27905"
+    },
+    "tags": [],
+    "active": false
+  },
+  {
+    "id": 5,
+    "name": "user05",
+    "address": {
+      "city": "Toronto",
+      "zip": "58205"
+    },
+    "tags": [
+      "beta",
+      "admin"
+    ],
+    "active": true
+  },
+  {
+    "id": 6,
+    "name": "user06",
+    "address": {
+      "city": "Toronto",
+      "zip": "56115"
+    },
+    "tags": [],
+    "active": true
+  },
+  {
+    "id": 7,
+    "name": "user07",
+    "address": {
+      "city": "Berlin",
+      "zip": "64677"
+    },
+    "tags": [],
+    "active": true
+  },
+  {
+    "id": 8,
+    "name": "user08",
+    "address": {
+      "city": "Toronto",
+      "zip": "11904"
+    },
+    "tags": [
+      "vip",
+      "churn-risk"
+    ],
+    "active": true
+  },
+  {
+    "id": 9,
+    "name": "user09",
+    "address": {
+      "city": "Toronto",
+      "zip": "19469"
+    },
+    "tags": [],
+    "active": false
+  },
+  {
+    "id": 10,
+    "name": "user10",
+    "address": {
+      "city": "Berlin",
+      "zip": "43712"
+    },
+    "tags": [
+      "trial"
+    ],
+    "active": true
+  },
+  {
+    "id": 11,
+    "name": "user11",
+    "address": {
+      "city": "Leeds",
+      "zip": "86146"
+    },
+    "tags": [
+      "vip"
+    ],
+    "active": true
+  },
+  {
+    "id": 12,
+    "name": "user12",
+    "address": {
+      "city": "Toronto",
+      "zip": "20981"
+    },
+    "tags": [
+      "churn-risk",
+      "beta"
+    ],
+    "active": true
+  },
+  {
+    "id": 13,
+    "name": "user13",
+    "address": {
+      "city": "Berlin",
+      "zip": "73039"
+    },
+    "tags": [],
+    "active": true
+  },
+  {
+    "id": 14,
+    "name": "user14",
+    "address": {
+      "city": "Leeds",
+      "zip": "24796"
+    },
+    "tags": [
+      "churn-risk"
+    ],
+    "active": true
+  },
+  {
+    "id": 15,
+    "name": "user15",
+    "address": {
+      "city": "Osaka",
+      "zip": "43532"
+    },
+    "tags": [],
+    "active": true
+  },
+  {
+    "id": 16,
+    "name": "user16",
+    "address": {
+      "city": "Austin",
+      "zip": "98884"
+    },
+    "tags": [
+      "admin",
+      "churn-risk"
+    ],
+    "active": true
+  },
+  {
+    "id": 17,
+    "name": "mara.silva",
+    "address": {
+      "city": "Lisbon",
+      "zip": "96506"
+    },
+    "tags": [
+      "vip",
+      "beta"
+    ],
+    "active": true
+  },
+  {
+    "id": 18,
+    "name": "user18",
+    "address": {
+      "city": "Toronto",
+      "zip": "63052"
+    },
+    "tags": [
+      "trial",
+      "admin"
+    ],
+    "active": true
+  },
+  {
+    "id": 19,
+    "name": "user19",
+    "address": {
+      "city": "Austin",
+      "zip": "38074"
+    },
+    "tags": [
+      "admin"
+    ],
+    "active": true
+  },
+  {
+    "id": 20,
+    "name": "user20",
+    "address": {
+      "city": "Toronto",
+      "zip": "37511"
+    },
+    "tags": [],
+    "active": false
+  },
+  {
+    "id": 21,
+    "name": "user21",
+    "address": {
+      "city": "Toronto",
+      "zip": "15317"
+    },
+    "tags": [
+      "beta",
+      "trial"
+    ],
+    "active": true
+  },
+  {
+    "id": 22,
+    "name": "user22",
+    "address": {
+      "city": "Berlin",
+      "zip": "69067"
+    },
+    "tags": [
+      "trial"
+    ],
+    "active": true
+  },
+  {
+    "id": 23,
+    "name": "user23",
+    "address": {
+      "city": "Osaka",
+      "zip": "60141"
+    },
+    "tags": [
+      "churn-risk",
+      "vip"
+    ],
+    "active": true
+  },
+  {
+    "id": 24,
+    "name": "user24",
+    "address": {
+      "city": "Leeds",
+      "zip": "91890"
+    },
+    "tags": [
+      "trial"
+    ],
+    "active": false
+  },
+  {
+    "id": 25,
+    "name": "user25",
+    "address": {
+      "city": "Berlin",
+      "zip": "46454"
+    },
+    "tags": [
+      "beta",
+      "trial"
+    ],
+    "active": true
+  }
+]

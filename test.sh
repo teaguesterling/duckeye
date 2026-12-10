@@ -821,6 +821,15 @@ else fail=$((fail+1)); printf '  FAIL %s\n' 'c3: kept: a code suffix wins over i
 # Schemes and data modes name their own route; they were not asked at b3ad001 either.
 no_leak 'c3: kept: zim:// does not ask panduck' 'panduck_sniff_format' sent_any 'zim://c3.zim/A'
 no_leak 'c3: kept: git:// does not ask panduck' 'panduck_sniff_format' sent_any "git://$TMP/c3repo/x.md"
+# Only a git:// path has an @REF revision. Elsewhere @ is part of the name: a duckeyefs
+# mount path book.epub@/sections/1.md is markdown, and -d read it as an EPUB.
+mkdir -p "$TMP/at/book.epub@/sections" "$TMP/at/data.csv@"
+printf '# Rc and Arc\n\nbody\n' >"$TMP/at/book.epub@/sections/1.md"
+printf '# Read me\n' >"$TMP/at/data.csv@/r.md"
+has     '@ in a path: -d reads the last name'   '"content":"Rc and Arc"' $DUCKEYE -d "$TMP/at/book.epub@/sections/1.md"
+no_leak '@ in a path: -d asks no epub reader'   'read_epub_blocks' sent_any -d "$TMP/at/book.epub@/sections/1.md"
+has     '@ in a path: a view reads it too'      'Rc and Arc' $DUCKEYE "$TMP/at/book.epub@/sections/1.md"
+has     '@ in a path: a .md under data.csv@ is a document' 'Read me' $DUCKEYE -T "$TMP/at/data.csv@/r.md"
 no_leak 'c3: kept: -d does not ask panduck' 'panduck_sniff_format' sent_any -d "$TMP/c3.tab"
 # .txt is panduck's text, which duckeye reads as markdown. It was an unsupported extension.
 cp "$TMP/doc.md" "$TMP/notes.txt"
@@ -1278,6 +1287,16 @@ RICH
   has 'odt renders'     'alpha body'    $DUCKEYE "$TMP/doc.odt"
   has 'odt toc'         'Alpha'         $DUCKEYE -T "$TMP/doc.odt"
 
+  # -t md drops Word and LibreOffice paragraph styles (the duckeyefs spike): no
+  # `::: {.first-paragraph}` divs, no `{.heading-1}` on headings. -t blocks keeps them.
+  for _st in docx odt; do
+    no_leak "$_st -t md has no style divs"       ':::'          $DUCKEYE -t md "$TMP/doc.$_st"
+    no_leak "$_st -t md has no style classes"    '{.'           $DUCKEYE -t md "$TMP/doc.$_st"
+    has     "$_st -t md keeps the text"          'alpha body'   $DUCKEYE -t md "$TMP/doc.$_st"
+    no_leak "$_st -S -t md has no style classes" '{.'           $DUCKEYE -S Alpha -t md "$TMP/doc.$_st"
+  done
+  has 'docx -t blocks keeps the style class'     '"class":'     $DUCKEYE -t blocks "$TMP/doc.docx"
+
   # LaTeX
   cat >"$TMP/doc.tex" <<'LATEX'
 \documentclass{article}
@@ -1549,13 +1568,30 @@ has 'code view carries start_line'     '"start_line":"1"' \
 # DEFINITIONS (-Q .func, -S/-s/-T on code) come from sitting_duck's ast_to_blocks_from
 # and ast_to_blocks_list. Since sitting_duck v1.19.0 their blocks carry start_line and
 # end_line, so -n numbers a definition by its file lines. -S cuts whole source lines.
-# -Q passes only the selected rows to ast_to_blocks_from, and without the file's root
-# row the first line of the body still loses its indent: those two report "known".
-cause=sitting_duck
-broken 'definition -Q keeps the first line indent' '    def execute(self' \
+# -Q passes the file's root row to ast_to_blocks_from along with the matches, so the
+# body is cut as whole lines and its first line keeps its indent.
+has 'definition -Q keeps the first line indent' '    def execute(self' \
     $DUCKEYE -Q '.func#execute' -t text "$TMP/test_code.py"
-broken 'line numbers: definition -Q'  $'     5\t    def cancel' \
+has 'line numbers: definition -Q'  $'     5\t    def cancel' \
     $DUCKEYE -n -Q '.func#cancel' -t text "$TMP/test_code.py"
+# A definition's doc comments and decorators sit BESIDE it in the syntax tree, so its
+# own lines cut them off: -s and -Q on a Rust const printed no `///` docs (the duckeyefs
+# spike). -Q also passes the comment and annotation rows, and sitting_duck's outline
+# starts the body at them. Before that sitting_duck change these report "known".
+printf '/// The largest buffer.\npub const MAX_BUF: usize = 4096;\n\n/// Parse it.\n#[inline]\npub fn parse(s: &str) -> u32 {\n    s.parse().unwrap()\n}\n' > "$TMP/docs.rs"
+if [[ $(duckdb -noheader -list -s "LOAD sitting_duck; SELECT count(*) FROM ast_to_blocks('$TMP/docs.rs') WHERE block.element_type = 'code' AND block.content LIKE '///%';" 2>/dev/null | tail -1) == 2 ]]; then
+  check=has
+else
+  check=broken
+fi
+cause=sitting_duck
+$check '-Q on a Rust const keeps its doc comment' '/// The largest buffer.' \
+    $DUCKEYE -Q '.var#MAX_BUF' -t text "$TMP/docs.rs"
+$check '-s on a Rust const keeps its doc comment' '/// The largest buffer.' \
+    $DUCKEYE -s MAX_BUF -t text "$TMP/docs.rs"
+$check '-Q on a Rust fn keeps its docs and attribute' $'/// Parse it.\n#[inline]' \
+    $DUCKEYE -Q '.func#parse' -t text "$TMP/docs.rs"
+cause=unattributed
 # -Q on YAML and JSON (#24). Both reach the data path, which has no selector engine, so
 # the selector used to be SILENTLY IGNORED: the whole document, exit 0. They route through
 # sitting_duck like code: each match prints as its source lines, so a key prints with its
@@ -2996,10 +3032,34 @@ ok  'md keeps frontmatter inside the fence' bash -c \
 ok  'html keeps frontmatter out of the body' bash -c \
     "$DUCKEYE -t html '$TMP/fm.md' 2>/dev/null \
      | perl -0pe 's{<script.*?</script>}{}gs' | grep -qv 'Secret Title'"
-# ansi omits it entirely, being a renderer rather than a writer -- paired with a
-# body assertion, since 'renders nothing' would also satisfy a no_leak.
-no_leak 'ansi omits metadata'          'title: Secret Title' $DUCKEYE -t ansi "$TMP/fm.md"
+# The ansi view is for a person, so it shows front matter ABOVE the body, in its own
+# --- fence and in grey, like a comment. It must stay out of body position: the
+# fence comes first, then the heading. -t text stays body only (asserted above).
+has     'ansi shows front matter in its fence' $'---\ntitle: Secret Title\nauthor: Jane\n---\n\n' \
+        $DUCKEYE -t ansi "$TMP/fm.md"
+ok      'ansi front matter comes before the body' bash -c \
+        "$DUCKEYE '$TMP/fm.md' 2>/dev/null | head -1 | grep -qx -- '---'"
+ok      'ansi front matter is grey' bash -c \
+        "$DUCKEYE --color always '$TMP/fm.md' 2>/dev/null | grep -qF $'\e[38;5;244mtitle: Secret Title'"
 has     'ansi still renders the body'  'body'                $DUCKEYE -t ansi "$TMP/fm.md"
+printf '+++\ntitle = "Toml Title"\n+++\n\n# H\n\nx\n' >"$TMP/fm-toml.md"
+has     'ansi toml front matter keeps its +++ fence' $'+++\ntitle = "Toml Title"\n+++' \
+        $DUCKEYE "$TMP/fm-toml.md"
+no_leak 'ansi without front matter adds no fence' '---' $DUCKEYE "$TMP/doc.md"
+# When -Q picks ONLY front matter, the plain view prints its YAML. Before, the
+# renderers dropped it and duckeye said "no output" for a selector that matched.
+has     '-Q front matter prints its YAML' $'title: Secret Title\nauthor: Jane' \
+        $DUCKEYE -Q 'metadata[role=frontmatter]' "$TMP/fm.md"
+has     '-Q front matter -t text prints it' 'author: Jane' $DUCKEYE -Q metadata -t text "$TMP/fm.md"
+has     '-Q front matter reads stdin'     'title: Secret Title' \
+        bash -c "cat '$TMP/fm.md' | $DUCKEYE -Q 'metadata[role=frontmatter]' -"
+no_leak '-Q front matter has no body'     'body' $DUCKEYE -Q 'metadata[role=frontmatter]' "$TMP/fm.md"
+# A selection with any body block renders as body, with the front matter as its
+# grey header, the same as the whole document.
+has     '-Q front matter plus a heading shows both' $'---\n\n' \
+        $DUCKEYE -Q 'metadata, heading' "$TMP/fm.md"
+has     '-Q front matter -t md keeps its fence' $'---\ntitle: Secret Title' \
+        $DUCKEYE -Q 'metadata[role=frontmatter]' -t md "$TMP/fm.md"
 cause='markdown reader'
 # Document metadata must stay out of RENDERER output. The control that stood here
 # checked doc.md, which has no value-kind rows at all, so it could not fail.
@@ -3786,6 +3846,33 @@ refuses64 'unparse: -s is refused'                   '-t unparse' $DUCKEYE -t un
 refuses64 'unparse: markdown is not code'            'code only'  $DUCKEYE -t unparse "$TMP/doc.md"
 refuses64 'unparse: -d is not code'                  'code only'  $DUCKEYE -t unparse -d "$TMP/min.py"
 refuses64 'unparse: a data file is not code'         'code only'  $DUCKEYE -t unparse "$TMP/cols.csv"
+
+echo 'many-file tables: -T --tsv, -s --blocks, -f log --tsv'
+# One table or one hit list over many files, in one duckdb run, for awk and sort. Measured
+# in the duckeyefs spike (prototypes/duckeyefs on spike/duckeyefs, rounds 8 to 10).
+mkdir -p "$TMP/mt"
+printf '# Alpha\n\nkumquat one.\n\n## Beta\n\nplain text here.\n\nkumquat and fig together.\n' > "$TMP/mt/a.md"
+printf 'def outer():\n    x = 1\n    return x\n\nclass K:\n    def m(self):\n        return "fig"\n' > "$TMP/mt/b.py"
+printf '2026-11-07T10:00:00 INFO api: started\n2026-11-07T10:00:01 ERROR db: kumquat failed\n' > "$TMP/mt/c.log"
+has '-T --tsv: a header row'                 $'file\tkind\tlevel\tname\tstart\tend\tlines\twords_incl_subsections' \
+    $DUCKEYE -T --tsv "$TMP/mt/a.md" "$TMP/mt/b.py"
+has '-T --tsv: a heading row with its words' $'a.md\theading\t2\tBeta\t\t\t\t10' $DUCKEYE -T --tsv "$TMP/mt/a.md" "$TMP/mt/b.py"
+has '-T --tsv: a method row with its lines'  $'b.py\tfunction\t2\tm\t6\t7\t2' $DUCKEYE -T --tsv "$TMP/mt/a.md" "$TMP/mt/b.py"
+has '-T --jsonl: one object a row'           '{"file":"b.py","kind":"class"' $DUCKEYE -T --jsonl "$TMP/mt/b.py"
+refuses64 '-T --tsv: another option is refused' '-S' $DUCKEYE -T --tsv -S Alpha "$TMP/mt/a.md"
+has '-s --blocks: the block and its heading' '§ Beta: kumquat and fig together.' $DUCKEYE -s kumquat --blocks "$TMP/mt/a.md"
+ok  '-s --blocks: only the matching block, not the section' bash -c \
+    "out=\$($DUCKEYE -s fig --blocks '$TMP/mt/a.md'); [[ \$out == *'fig together'* && \$out != *'plain text'* ]]"
+has '-s --blocks: a code line with its definition and range' 'L7 function m (L6-7): return "fig"' \
+    $DUCKEYE -s fig --blocks "$TMP/mt/b.py"
+has '-s --blocks: many files put the file first' 'b.py L7 function m' $DUCKEYE -s fig --blocks "$TMP/mt/a.md" "$TMP/mt/b.py"
+ok  '-s --blocks: every word must be in the block' bash -c \
+    "out=\$($DUCKEYE -s 'kumquat fig' --blocks '$TMP/mt/a.md'); [[ \$out == *Beta* && \$out != *Alpha* ]]"
+exits_with '-s --blocks: no match is exit 1 on stderr' 1 "no block matching 'zzqx'" $DUCKEYE -s zzqx --blocks "$TMP/mt/a.md"
+families has '-f log --tsv: one row per entry'  $'c.log\t2\t2026-11-07T10:00:01\tERROR\tdb\tkumquat failed' \
+    $DUCKEYE -f log --tsv "$TMP/mt/c.log"
+families has '-f log --jsonl: one object a row' '"level":"ERROR"' $DUCKEYE -f log --jsonl "$TMP/mt/c.log"
+exits_with '-f log --tsv with no duck_hunt installed' 2 'needs duck_hunt' env HOME="$TMP/home-bare" $DUCKEYE -f log --tsv "$TMP/mt/c.log"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

@@ -81,7 +81,7 @@ export -n DUCKEYE_LLM_KEY DUCKEYE_API_KEY 2>/dev/null
 # can lie about which duckeye you are running, which is the one question it exists to
 # answer. test.sh compares it to the most recent reachable tag, so cutting a release
 # without bumping this fails the suite rather than shipping a stale number.
-DUCKEYE_VERSION=0.27.0
+DUCKEYE_VERSION=0.28.0
 
 : "${DUCKEYE_BASE:=duck_block_utils}"
 : "${DUCKEYE_EXTS:=}"
@@ -470,6 +470,14 @@ Options:
                          indented by level (feeds straight into -S). On code,
                          each definition ends with its lines: "parse()  L8-10".
                          -t writes it in any format: -T -t md is a markdown outline
+  -T --tsv FILE...       one outline table over many files, for awk and sort:
+                         file kind level name start end lines
+                         words_incl_subsections (--jsonl: one JSON object a row)
+  -s WORDS --blocks FILE...  only the matching paragraph or code line, with its
+                         heading, or its definition and line range
+  -f log --tsv FILE...   one log table over many files, one row per entry:
+                         file line time level source message (duck_hunt;
+                         -f log:FORMAT picks a duck_hunt format)
   -S, --section NAME     print only the section whose heading matches NAME,
                          through to the next heading of the same or higher
                          level (so a chapter carries its subsections)
@@ -479,7 +487,9 @@ Options:
                          .func:async. Documents: heading, li, h2, code[language=sh],
                          list > list_item -- HTML type names are accepted as aliases
                          YAML and JSON: #key picks a key, e.g. #strength (a bare word matches nothing) --
-                         each match prints its own key and value
+                         each match prints its own key and value.
+                         metadata[role=frontmatter] prints a markdown file's
+                         front matter (the default view shows it in grey on top)
   -F, --find QUERY       natural language query compiled to ASTCSS or document selector
   -R, --rank EXPR        re-rank matching sections or code blocks with a cross-encoder
       --threshold SCORE  minimum acceptable rank score cutoff (default: 0.0 with --top-k, else 0.70)
@@ -803,6 +813,26 @@ init() {
   return $rc
 }
 
+# --mount / --unmount: duckeyefs's linked mode. duckeyefs is its own program (it needs FUSE
+# and runs on Linux only), so these only start it; duckeye itself never mounts anything.
+# Run as `eyesup`, duckeye does --mount, and `eyesup -d` does --unmount.
+fs_mount() {
+  local verb=$1 dir=${2:-.}
+  command -v duckeyefs >/dev/null 2>&1 ||
+    die "--$verb needs duckeyefs, a separate program (Linux, with FUSE); it is not on the PATH" 127
+  [[ -d $dir ]] || die "--$verb: $dir is not a folder" 66
+  if [[ $verb == mount ]]; then
+    # Read status whole first: under pipefail an early grep -q exit can fail the pipe.
+    local st; st=$(duckeyefs status 2>/dev/null) || true
+    if [[ $st != *$'\n'"server: running"* && $st != "server: running"* ]]; then
+      duckeyefs serve || return $?
+    fi
+    duckeyefs link "$dir"
+  else
+    duckeyefs unlink "$dir"
+  fi
+}
+
 update() {
   local rc=0
   printf 'updating duckdb extensions...\n'
@@ -938,6 +968,13 @@ sd_before_source() {
 invoked=${DUCKEYE_ARGV0:-$0}; invoked=${invoked##*/}; unset DUCKEYE_ARGV0
 [[ $invoked == dep && -t 1 ]] && do_page=1 || do_page=
 [[ $invoked == der ]] && mode=raw || mode=full
+if [[ $invoked == eyesup ]]; then
+  case ${1:-} in
+    -d|--down)    fs_mount unmount "${2:-.}"; exit $? ;;
+    -h|--help)    printf 'usage: eyesup [DIR]     link DIR (default .) to its duckeye views\n       eyesup -d [DIR]  remove those links\n'; exit 0 ;;
+    *)            fs_mount mount "${1:-.}"; exit $? ;;
+  esac
+fi
 arg= where= limit= fmt= color=auto out_fmt=ansi pages=
 in_file= out_file= data_fmt= columns= as_data= extract= explicit_doc= positional=()
 find_query= rank_criterion= rank_threshold= top_k= dialect= json_out= number_lines= reader= sheet= sheet_sql= html_args=
@@ -1330,6 +1367,197 @@ sniff_zip() {
   esac
 }
 
+# -T --tsv / -T --jsonl FILE...: one outline table over many files (duckeyefs spike, round 8).
+# One row per heading or definition, in one duckdb process:
+#   file kind level name start end lines words_incl_subsections
+# Headings: start, end and lines are empty; words_incl_subsections counts the section and
+# everything under it. Definitions: level is nesting depth + 1, words is empty. The
+# definition rule is duckeye-core's definitions_cte (classes.rs), copied here.
+toc_table() {
+  local fmt=$1; shift
+  local f q base ext lang reader parts=() sql
+  (( $# )) || die '-T --tsv needs at least one FILE' 64
+  for f in "$@"; do
+    [[ -f $f ]] || die "no such file: $f" 66
+    q=${f//\'/\'\'}; base=${f##*/}; base=${base//\'/\'\'}; ext=${f##*.}; ext=${ext,,}
+    reader= lang=
+    case $ext in
+      md|markdown) reader=read_markdown_blocks ;;
+      docx) reader=read_docx_blocks ;; odt) reader=read_odt_blocks ;;
+      epub) reader=read_epub_blocks ;; rst) reader=read_rst_blocks ;;
+      rs) lang=rust ;; go) lang=go ;; py) lang=python ;; js|mjs) lang=javascript ;;
+      ts) lang=typescript ;; c|h) lang=c ;; cc|cpp|hpp) lang=cpp ;; java) lang=java ;;
+      rb) lang=ruby ;; sh|bash) lang=bash ;;
+      *) printf 'duckeye: skipping %s: no outline for .%s\n' "$f" "$ext" >&2; continue ;;
+    esac
+    if [[ -n $reader ]]; then
+      parts+=("(WITH d AS MATERIALIZED (SELECT duck_blocks_reorder(list(b)) AS blocks FROM $reader('$q') b),
+ t AS (SELECT r.title, r.level, r.element_order FROM d, duck_blocks_toc_rows(d.blocks) r),
+ s AS (SELECT t.*, (SELECT min(u.element_order) FROM t u WHERE u.element_order > t.element_order AND u.level <= t.level) AS stop FROM t)
+ SELECT '$base' AS file, 'heading' AS kind, s.level::BIGINT AS level, regexp_replace(s.title, ' \{.*\$', '') AS name,
+  NULL::BIGINT AS start, NULL::BIGINT AS \"end\", NULL::BIGINT AS lines,
+  len(regexp_split_to_array(trim(duck_blocks_to_md(list_filter(d.blocks, lambda x: x.element_order >= s.element_order AND (s.stop IS NULL OR x.element_order < s.stop)))), '\\s+'))::BIGINT AS words_incl_subsections,
+  s.element_order::BIGINT AS o FROM s, d)")
+    else
+      parts+=("(WITH a AS (SELECT * FROM read_ast('$q', '$lang')),
+ d0 AS (SELECT node_id, parent_id, descendant_count, name, type, start_line, end_line,
+        semantic_type_to_string(semantic_type) AS st, type ILIKE '%function%' OR type ILIKE '%method%' AS callable FROM a
+        WHERE is_definition(semantic_type) AND is_construct(flags) AND coalesce(name, '') <> '' AND depth > 0),
+ d1 AS (SELECT * FROM d0 c WHERE NOT EXISTS (SELECT 1 FROM d0 p WHERE p.node_id < c.node_id AND c.node_id <= p.node_id + p.descendant_count
+        AND ((c.st = 'DEFINITION_VARIABLE' AND p.st = 'DEFINITION_FUNCTION')
+          OR (p.name = c.name AND p.start_line = c.start_line AND p.st IN ('DEFINITION_VARIABLE', 'DEFINITION_FUNCTION'))))),
+ d AS (SELECT c.* REPLACE (coalesce(w.start_line, c.start_line) AS start_line) FROM d1 c LEFT JOIN a w ON w.node_id = c.parent_id AND w.type = 'decorated_definition'),
+ n AS (SELECT d.*, (SELECT count(*) FROM d p WHERE p.node_id < d.node_id AND d.node_id <= p.node_id + p.descendant_count) AS nest FROM d)
+ SELECT '$base' AS file, replace(replace(replace(type, '_definition', ''), '_declaration', ''), '_item', '') AS kind,
+  (nest + 1)::BIGINT AS level, name, start_line::BIGINT AS start, end_line::BIGINT AS \"end\",
+  (end_line - start_line + 1)::BIGINT AS lines, NULL::BIGINT AS words_incl_subsections, node_id::BIGINT AS o FROM n)")
+    fi
+  done
+  (( ${#parts[@]} )) || exit 0
+  local IFS=$'\n'
+  sql="SELECT file, kind, level, name, start, \"end\", lines, words_incl_subsections FROM ("
+  local first=1 p
+  for p in "${parts[@]}"; do
+    (( first )) || sql+=" UNION ALL "
+    sql+="SELECT * FROM $p"; first=0
+  done
+  sql+=") ORDER BY file, o"
+  local mode=tabs; [[ $fmt == jsonl ]] && mode=jsonlines
+  duckdb -no-agent -cmd ".mode $mode" -cmd ".nullvalue ''" -c "SET autoload_known_extensions=false; $(duckeye_load_sql markdown duck_block_utils sitting_duck panduck $DUCKEYE_EXTS) $sql;" ||
+    die 'the outline table query failed' 1
+}
+# -s WORDS --blocks FILE...: search that returns the matching block, not the section
+# (duckeyefs spike, round 10). Documents: each paragraph, list item or code block whose text
+# holds all the words (any case), with the heading it sits under; -S 'HEADING' FILE prints the
+# whole section. Code: each line that holds them, with its innermost definition and that
+# definition's line range. One duckdb process for all FILEs; at most 60 hits.
+search_blocks() {
+  local words=$1; shift
+  local f q base ext lang reader parts=() w cond='' lw
+  (( $# )) || die '-s --blocks needs at least one FILE' 64
+  for w in $words; do
+    lw=${w,,}; lw=${lw//\'/\'\'}; lw=${lw//\\/\\\\}; lw=${lw//%/\\%}; lw=${lw//_/\\_}
+    cond+=" AND lower(txt) LIKE '%$lw%' ESCAPE '\\'"
+  done
+  [[ -n $cond ]] || die '-s needs search text' 64
+  for f in "$@"; do
+    [[ -f $f ]] || die "no such file: $f" 66
+    q=${f//\'/\'\'}; base=${f##*/}; base=${base//\'/\'\'}; ext=${f##*.}; ext=${ext,,}
+    reader= lang=
+    case $ext in
+      md|markdown) reader=read_markdown_blocks ;;
+      docx) reader=read_docx_blocks ;; odt) reader=read_odt_blocks ;;
+      epub) reader=read_epub_blocks ;; rst) reader=read_rst_blocks ;;
+      rs) lang=rust ;; go) lang=go ;; py) lang=python ;; js|mjs) lang=javascript ;;
+      ts) lang=typescript ;; c|h) lang=c ;; cc|cpp|hpp) lang=cpp ;; java) lang=java ;;
+      rb) lang=ruby ;; sh|bash) lang=bash ;;
+      *) reader=read_text ;;
+    esac
+    if [[ $reader == read_text ]]; then
+      parts+=("(WITH l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$q'))
+ SELECT '$base' AS file, n AS o, 'L' || n || ': ' || left(trim(txt), 200) AS hit FROM l WHERE true$cond)")
+    elif [[ -n $reader ]]; then
+      parts+=("(WITH r AS MATERIALIZED (SELECT * FROM $reader('$q')),
+ b AS (SELECT *, sum(CASE WHEN kind = 'block' THEN 1 ELSE 0 END) OVER (ORDER BY element_order) AS bid FROM r),
+ g AS (SELECT bid, min(element_order) AS o, arg_min(element_type, element_order) AS et,
+        coalesce(first(content ORDER BY element_order), string_agg(content, '' ORDER BY element_order) FILTER (WHERE kind = 'inline'), '') AS txt FROM b GROUP BY bid),
+ h AS (SELECT *, last_value(CASE WHEN et = 'heading' THEN txt END IGNORE NULLS) OVER (ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS sec FROM g)
+ SELECT '$base' AS file, o, '§ ' || coalesce(sec, '(before the first heading)') || ': ' ||
+   CASE WHEN length(txt) > 600 THEN left(txt, 600) || ' ...' ELSE txt END AS hit
+ FROM h WHERE et NOT IN ('heading', 'section', 'div', 'list') AND trim(txt) <> ''$cond)")
+    else
+      parts+=("(WITH a AS (SELECT * FROM read_ast('$q', '$lang')),
+ d AS (SELECT name, replace(replace(replace(type, '_definition', ''), '_declaration', ''), '_item', '') AS kind, start_line, end_line FROM a
+       WHERE is_definition(semantic_type) AND is_construct(flags) AND coalesce(name, '') <> '' AND depth > 0
+         AND semantic_type_to_string(semantic_type) <> 'DEFINITION_VARIABLE'),
+ l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$q')),
+ m AS (SELECT * FROM l WHERE true$cond)
+ SELECT '$base' AS file, m.n AS o, 'L' || m.n || ' ' ||
+   coalesce((SELECT arg_min(d.kind || ' ' || d.name || ' (L' || d.start_line || '-' || d.end_line || ')', d.end_line - d.start_line)
+             FROM d WHERE d.start_line <= m.n AND m.n <= d.end_line), '(top level)') || ': ' || left(trim(m.txt), 200) AS hit FROM m)")
+    fi
+  done
+  local IFS=$'\n' sql first=1 p
+  sql="SELECT file, hit FROM ("
+  for p in "${parts[@]}"; do (( first )) || sql+=" UNION ALL "; sql+="SELECT * FROM $p"; first=0; done
+  sql+=") ORDER BY file, o"
+  # One duckdb run: the hits (up to 60), then a last line with the total. The file goes in
+  # front of each hit when more than one FILE was given, so the output is the same shape
+  # whatever matched. Like -s, no match is exit 1 with a line on stderr.
+  local out n
+  out=$(duckdb -no-agent -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql markdown duck_block_utils sitting_duck panduck $DUCKEYE_EXTS)
+    CREATE TEMP TABLE r AS $sql;
+    SELECT CASE WHEN $(( $# > 1 )) = 1 THEN file || ' ' ELSE '' END || hit FROM r LIMIT 60;
+    SELECT '#total ' || count(*) FROM r;") || die 'the search query failed' 1
+  n=${out##*$'\n'}; n=${n#\#total }
+  [[ $out == *$'\n'* ]] && printf '%s\n' "${out%$'\n'*}"
+  (( n > 60 )) && printf 'duckeye: %s more matches; add a word to narrow it\n' $(( n - 60 )) >&2
+  (( n > 0 )) || { printf "duckeye: no block matching '%s'\n" "$words" >&2; return 1; }
+}
+if [[ " $* " == *" --blocks "* ]]; then
+  _words=; _files=(); _next=0
+  for _a in "$@"; do
+    if (( _next )); then _words=$_a; _next=0; continue; fi
+    case $_a in -s|--search) _next=1 ;; --blocks) ;; -*) die "$_a does not apply to -s --blocks" 64 ;; *) _files+=("$_a") ;; esac
+  done
+  search_blocks "$_words" "${_files[@]}"; exit $?
+fi
+# -f log[:FORMAT] --tsv / --jsonl FILE...: one log table over many files (duckeyefs spike,
+# round 9). One row per entry, through duck_hunt's read_duck_hunt_log, in one duckdb process:
+#   file line time level source message
+# FORMAT is any duck_hunt format; with none, duck_hunt's 'auto', and where that finds nothing,
+# a plain "TIME LEVEL source: message" line pattern. Lines that do not start an entry (stack
+# frames, "Caused by" lines) are not rows: line is the entry's first line in the file.
+log_table() {
+  local out=$1 fmt=$2; shift 2
+  local f q base parts=() gen
+  (( $# )) || die '-f log --tsv needs at least one FILE' 64
+  gen="regexp:^(?P<started_at>\\S+)\\s+(?P<severity>[A-Z]+)\\s+(?P<category>[A-Za-z0-9_.-]+):\\s+(?P<message>.*)\$"
+  for f in "$@"; do
+    [[ -f $f ]] || die "no such file: $f" 66
+    q=${f//\'/\'\'}; base=${f##*/}; base=${base//\'/\'\'}
+    if [[ -n $fmt ]]; then
+      parts+=("SELECT '$base' AS file, * FROM read_duck_hunt_log('$q', '${fmt//\'/\'\'}')")
+    else
+      parts+=("(WITH a AS (SELECT * FROM read_duck_hunt_log('$q', 'auto')),
+ g AS (SELECT * FROM read_duck_hunt_log('$q', '$gen'))
+ SELECT '$base' AS file, * FROM a UNION ALL SELECT '$base', * FROM g WHERE NOT EXISTS (SELECT 1 FROM a))")
+    fi
+  done
+  local IFS=$'\n' sql first=1 p
+  sql="SELECT file, log_line_start AS line,
+  nullif(regexp_extract(log_content, '^\\[?([0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.,]+Z?)', 1), '') AS time,
+  coalesce(nullif(regexp_extract(log_content, '^\\S+\\s+(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|FATAL|CRITICAL)\\b', 1), ''), upper(status)) AS level,
+  coalesce(nullif(category, ''), nullif(tool_name, '')) AS source, message FROM ("
+  for p in "${parts[@]}"; do (( first )) || sql+=" UNION ALL "; sql+="$p"; first=0; done
+  sql+=") ORDER BY file, line"
+  local mode=tabs; [[ $out == jsonl ]] && mode=jsonlines
+  # The same refusal as -f log: exit 2 and the fix, not DuckDB's LOAD error (#61 F1).
+  duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt)" >/dev/null 2>&1 ||
+    die "-f log --$out needs duck_hunt, which is not installed; run \`duckeye --update\`" 2
+  duckdb -no-agent -cmd ".mode $mode" -cmd ".nullvalue ''" -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt) $sql;" ||
+    die 'the log table query failed' 1
+}
+_lfmt=; _islog=0; _prev=
+for _a in "$@"; do
+  if [[ $_prev == -f || $_prev == --format ]]; then case $_a in log) _islog=1 ;; log:*) _islog=1; _lfmt=${_a#log:} ;; esac; fi
+  _prev=$_a
+done
+if (( _islog )) && [[ " $* " == *" --tsv "* || " $* " == *" --jsonl "* ]]; then
+  _out=tsv; [[ " $* " == *" --jsonl "* ]] && _out=jsonl
+  _files=(); _skip=0
+  for _a in "$@"; do
+    if (( _skip )); then _skip=0; continue; fi
+    case $_a in -f|--format) _skip=1 ;; --tsv|--jsonl) ;; -*) die "$_a does not apply to -f log --tsv" 64 ;; *) _files+=("$_a") ;; esac
+  done
+  log_table "$_out" "$_lfmt" "${_files[@]}"; exit $?
+fi
+if [[ " $* " == *" -T "* || " $* " == *" --toc "* ]] && [[ " $* " == *" --tsv "* || " $* " == *" --jsonl "* ]]; then
+  _fmt=tsv; [[ " $* " == *" --jsonl "* ]] && _fmt=jsonl
+  _files=(); for _a in "$@"; do case $_a in -T|--toc|--tsv|--jsonl) ;; -*) die "$_a does not apply to -T --tsv" 64 ;; *) _files+=("$_a") ;; esac; done
+  toc_table "$_fmt" "${_files[@]}"; exit $?
+fi
+
 orig_args=("$@")
 while (( $# )); do
   case $1 in
@@ -1344,6 +1572,9 @@ while (( $# )); do
     -h|--help)     usage; exit 0 ;;
     --init)        init; exit $? ;;
     --update)      update; exit $? ;;
+    --mount|--unmount)
+                   v=${1#--}; [[ $# -ge 2 && $2 != -* ]] && { fs_mount "$v" "$2"; exit $?; }
+                   fs_mount "$v" .; exit $? ;;
     -T|--toc)      setmode toc ;;
     # -r is a deprecated alias for -d. Its old spelling is unambiguous, so failing it
     # would cost users for no safety gain -- unlike -o, whose old spelling stays valid
@@ -1698,6 +1929,12 @@ case $norm in
     fi ;;
 esac
 
+# strip_ref PATH: PATH without a git://...@REF revision, for picking a reader by suffix.
+# Only a git:// path has a revision. Anywhere else @ is part of the name: a duckeyefs
+# mount path `book.epub@/sections/349.md` is markdown, and cutting at the @ read it as
+# an EPUB (duckeyefs spike, round 4).
+strip_ref() { if [[ $1 == git://* ]]; then printf '%s' "${1%@*}"; else printf '%s' "$1"; fi; }
+
 # With no -f, panduck names the format from the name and the first bytes. Not asked:
 # zim:// and git://, which name a route by scheme; a glob; -d, -z, -Z, which read data
 # by suffix, where txt means csv; and the kept rows below, which the suffix table routes.
@@ -1713,7 +1950,7 @@ esac
 if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
       $mode != raw && $mode != summary && $mode != profile &&
       ( $f == *://* || ( $f != *\** && $f != *\?* ) ) ]]; then
-  case $(lower "${f%@*}") in
+  case $(lower "$(strip_ref "$f")") in
     *.py|*.pyi|*.pyw|*.rs|*.go|*.c|*.h|*.cpp|*.hpp|*.cc|*.cxx|*.c++|*.hh|*.hxx|\
     *.js|*.jsx|*.mjs|*.cjs|*.ts|*.tsx|*.java|*.kt|*.kts|*.cs|*.swift|*.rb|*.ruby|\
     *.php|*.php3|*.php4|*.php5|*.phtml|*.lua|*.r|*.sh|*.bash|*.zsh|*.zig|*.dart|\
@@ -1796,7 +2033,7 @@ elif [[ -n $fam_fmt ]]; then
   fi
 fi
 
-f_no_ref="${f%@*}"
+f_no_ref=$(strip_ref "$f")
 key=$(lower "$f_no_ref")
 [[ -n $norm ]] && key=".$norm"
 
@@ -3090,9 +3327,24 @@ CREATE OR REPLACE TEMP TABLE __sel AS
    AND p.node_id < m.node_id AND m.node_id <= p.node_id + p.descendant_count
   QUALIFY p.node_id = max(p.node_id) OVER (PARTITION BY m.file_path, m.node_id); "
       fi
+      # The outline gets more than the matches: the file's root row, so a body is cut
+      # as whole lines and its first line keeps its indent (#14), and the comment and
+      # annotation rows plus each match's parent, so sitting_duck can start the body at
+      # the doc comments and decorators above it (the duckeyefs spike: -Q on a Rust
+      # const lost its /// docs). None of these rows is a definition, so the outline
+      # still holds exactly the matches. A parent that IS a definition stays out.
+      premacro+="CREATE OR REPLACE TEMP TABLE __seldoc AS
+  SELECT * FROM __sel
+  UNION ALL
+  SELECT a.* FROM __ast a
+  WHERE (a.depth = 0 OR is_comment(a.semantic_type) OR is_annotation(a.semantic_type)
+         OR (a.node_id IN (SELECT s.parent_id FROM __sel s WHERE s.file_path = a.file_path)
+             AND NOT (is_definition(a.semantic_type) AND is_construct(a.flags)
+                      AND coalesce(a.name, '') <> '')))
+    AND NOT EXISTS (SELECT 1 FROM __sel s WHERE s.file_path = a.file_path AND s.node_id = a.node_id); "
       doc="SELECT CASE
   WHEN (SELECT coalesce(bool_and(is_definition(semantic_type) AND is_construct(flags) AND name IS NOT NULL), true) FROM __sel)
-  THEN (SELECT list(block) FROM ast_to_blocks_from('__sel'))
+  THEN (SELECT list(block) FROM ast_to_blocks_from('__seldoc'))
   ELSE (SELECT flatten(list(duckeye_code_at(s.language, $stmt_text, s.start_line)
                             ORDER BY s.file_path, s.start_line, s.node_id))
         FROM __sel s JOIN (SELECT file_path, peek FROM __ast WHERE depth = 0) r ON r.file_path = s.file_path
@@ -3433,6 +3685,19 @@ if [[ -n ${selector:-} && -n $doc && -z ${code_src:-}
   doc_select
 fi
 
+# DOCX and ODT: panduck puts each paragraph's Word or LibreOffice style name in its class
+# (panduck#182), and --sheet and -Q select on it. duck_blocks_to_md writes a class as a
+# pandoc div or heading attribute, so every paragraph of a Word file came out wrapped in
+# `::: {.body-text}` and every heading carried `{.heading-3}`: tokens for each read, and
+# nothing a markdown reader can use (the duckeyefs spike). So -t md drops the class on
+# those two formats, AFTER --sheet and -Q have used it. pandoc's own docx reader does the
+# same unless asked for +styles. -t blocks, -t html and -t pandoc keep it.
+if [[ $out_fmt == md && ( $key == *.docx || $key == *.odt ) ]]; then
+  doc="SELECT list_transform(blocks, lambda b: struct_update(b, attributes :=
+    map_from_entries(list_filter(map_entries(b.attributes), lambda e: e.key <> 'class')))) AS blocks
+  FROM ($doc)"
+fi
+
 cte="WITH doc AS MATERIALIZED ($doc)"
 
 # A section runs to the block before the next heading. INT_MAX stands in for
@@ -3457,7 +3722,35 @@ else
       # documents AND on source code -- while -t md and -t html got the error right,
       # because their extra conversion step turned that row into genuinely empty
       # output and tripped the guard below. Dropping the row makes every writer agree.
-      sql="$cte SELECT $(emit 'blocks') FROM doc WHERE blocks IS NOT NULL;" ;;
+      body=$(emit 'blocks')
+      # The renderers leave front matter out of the body (see emit). Two views put it back,
+      # outside the body:
+      #  - When -Q picked ONLY front matter -- `-Q 'metadata[role=frontmatter]'` -- the
+      #    plain view (ansi or text) prints its own text, the YAML or TOML, so it pipes
+      #    to yq. Before, that left nothing, and "no output" for a selector that matched.
+      #  - The default ansi view of anything else that has front matter shows it first, in
+      #    its own fences and in grey, as a comment above the body. That view is for a
+      #    person; the escapes go when it is piped, leaving a plain --- block on top.
+      # -t text stays body only (it is what programs and indexers read), and -t md, html
+      # and blocks already write front matter in their own form. None of them change.
+      fm="list_filter(blocks, lambda b: b.kind = 'block' AND b.element_type = 'metadata')"
+      if [[ $out_fmt == ansi ]]; then
+        body="CASE WHEN len($fm) = 0 THEN $body
+              ELSE array_to_string(list_transform(string_split(array_to_string(
+                     list_transform($fm, lambda b: concat_ws(chr(10),
+                       CASE WHEN b.encoding = 'toml' THEN '+++' ELSE '---' END,
+                       rtrim(b.content, chr(10)),
+                       CASE WHEN b.encoding = 'toml' THEN '+++' ELSE '---' END)),
+                     chr(10)), chr(10)),
+                   lambda l: chr(27) || '[38;5;244m' || l || chr(27) || '[0m'), chr(10))
+                   || chr(10) || chr(10) || $body END"
+      fi
+      if [[ -n ${selector:-} && ( $out_fmt == ansi || $out_fmt == text ) ]]; then
+        body="CASE WHEN len(blocks) > 0 AND len($fm) = len(blocks)
+              THEN array_to_string(list_transform(blocks, lambda b: b.content), chr(10))
+              ELSE $body END"
+      fi
+      sql="$cte SELECT $body FROM doc WHERE blocks IS NOT NULL;" ;;
     toc)
       # The outline is duckeye_toc_text, in the "toc" group (see the heredoc for why
       # duck_blocks_toc_rows). It is a table MACRO, so it takes a column. That is the

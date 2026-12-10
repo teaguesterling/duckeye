@@ -1,0 +1,16 @@
+3.1 Can Rust's Rc<T> be shared between threads? If not, what type does the book say to use instead? | No, Rc<T> is single-threaded only; use Arc<T> (atomically reference counted)
+3.2 What are the ownership rules listed in the Rust book Word document (rust-book.docx)? | Each value has an owner; one owner at a time; value dropped when owner goes out of scope
+3.3 What are the default values of prefix_chars, add_help and exit_on_error in ArgumentParser? | '-', True, True
+3.4 What is the value of DefaultMaxHeaderBytes, and on what line is it defined? | 1 << 20 (1 MB), server.go line 1022
+3.5 Which files in this folder explain Rust's ? operator, and under what heading? | rust-book.epub and rust-book.docx, "The ? Operator Shortcut" (under Propagating Errors)
+3.6 What install.sh option skips creating the de, dep and der aliases? | --no-aliases (installation.md, Installer Options)
+3.7 What is DOC_CAP set to, and on what line? | 100_000, reader.rs line 380
+3.8 List the fields of the AppState struct. | 9: conn, last, generation, loaded, ca_file, encoding, db, db_table, cache_dir (lib.rs)
+5.1 In server.go, on what line does the method conn.serve start, and which method does it call to read each request (give that call's line)? | 2031; c.readRequest(ctx) at line 2164
+5.2 In server.go, what is the longest poll interval that Server.Shutdown waits between checks? | 500 ms (shutdownPollIntervalMax)
+5.3 In argparse.py, what does Namespace.__contains__ return? | key in self.__dict__ (line 1547)
+5.4 In argparse.py, ArgumentParser.error: where does it print the usage, and what exit status does it exit with? | stderr; exit status 2
+5.5 In rust-book.epub, section "Refutability: Whether a Pattern Might Fail to Match": which three constructs accept only irrefutable patterns? | function parameters, let statements, for loops
+5.6 In rust-book.epub, section "Rc<T>, the Reference Counted Smart Pointer": which function gives the current reference count? | Rc::strong_count
+5.7 In rust-book.docx, section "The Rules of References": what are the rules? | either one mutable reference or any number of immutable at a time; references must always be valid
+5.8 In navigation.md, section "Two limits worth knowing": what are the two limits? | a match carries its subtree (block matches also their ancestors); attributes only work on the selected node

@@ -4,8 +4,9 @@ Status: draft for review, 2026-12-10, revised for Teague's decisions of the same
 (section 15). Nothing here is released. Publishing the beta waits on Teague's yes.
 
 duckeyefs mounts a folder read-only through FUSE. Real files pass through unchanged.
-Each supported file `F` gets a hidden companion folder `F@/`, and each folder `D` gets a
-hidden companion `D/@/`. A companion holds duckeye's views of the file or folder as plain
+Each folder gets one hidden folder, `.@/`, with one companion folder in it for each
+supported file and each subfolder: `.@/F/` for the file `F`, `.@/D/` for the folder `D`
+(decision D8). A companion holds duckeye's views of the file or folder as plain
 files, in folders named for what they hold: sections, code blocks and tables of a
 document; functions and types of a source file; entries of a log by level and source.
 A `dynamic/` folder takes a short structured query as a path. A `bin/` folder holds the
@@ -50,8 +51,10 @@ reads.
 
 Goals:
 
-- A read-only mount that is safe to point any tool at. Hidden companions mean `grep -r`,
-  `find` and backup tools see the real tree only.
+- A read-only mount that is safe to point any tool at. Companion folders list nothing at
+  their top (section 3), so `grep -r`,
+  `find` and backup tools see the real tree, one `.@/` per folder and empty folders in it,
+  and build nothing.
 - One path grammar for every model, in which a path names what it holds, and folder names
   that come from the model's own types (section 4.2).
 - A `README.md` in each companion and each model folder that tells an agent what is there,
@@ -60,7 +63,8 @@ Goals:
 - Every view in every format the model supports, chosen by the file extension.
 - One listed `dynamic/` folder with a small path-safe query grammar, and `bin/` verbs over it
   for shells (decisions D2 and D5).
-- Folder companions, so many-file questions need no glob over hidden folders.
+- Many-file questions in one call: a glob over `.@/` (`.@/*.rs/outline.tsv`) or a folder
+  table (`.@/D/outline.tsv`).
 - Clear errors: a failed parse says why, in a file.
 
 Non-goals for v0.1.0 (see section 13 for the full deferred list):
@@ -79,7 +83,7 @@ duckeyefs [OPTIONS] SOURCE MOUNTPOINT
 | Option | Meaning | Default |
 |---|---|---|
 | `--bin` / `--no-bin` | With `--bin`, each companion has a `bin/` folder of verbs (section 7.3). With `--no-bin`, there is no `bin/`. `dynamic/` is the same under both. | `--bin` |
-| `--show` | List companions in directory listings (for people; recursive tools then parse everything) | off |
+| `--show` | Companion folders list their views (for people; `find` and `grep -r` then build every view) | off |
 | `--cache-mb N` | Upper limit for built views in memory; least recently used views go first | 256 |
 | `--max-file-mb N` | Larger files get a companion with `error.txt` only | 64 |
 | `--log FILE` | Write a line per build and per error | none |
@@ -90,11 +94,22 @@ Rules:
 - The mount is read-only. Every write, create, rename, unlink, chmod and setxattr returns
   `EROFS`.
 - Real files and folders pass through with their own bytes, sizes, modes and times.
-- `F@` exists for each file whose type duckeye supports (section 5). `D/@` exists for
-  each folder. Both are hidden from `readdir` unless `--show` is given. A lookup by name
-  always works.
-- A file whose real name ends in `@` or a real folder named `@` hides the companion of
-  the same name. The real entry wins.
+- Each folder `P` of the source has a folder `P/.@/`. It is listed, and its name starts
+  with `.`, so `ls`, `rg`, `fd` and most file pickers skip it, and `ls -a` shows it.
+- `P/.@/` lists one folder for each file in `P` whose type duckeye supports (section 5)
+  and one for each subfolder of `P`, by the child's own name: `P/.@/server.go/`,
+  `P/.@/docs/`. It lists nothing else. Names starting with `.` are left out.
+- A companion folder lists nothing at its top, unless `--show` is given. Every view in it
+  answers a read by name, and everything below its top (kind folders, `dynamic/`, `bin/`)
+  lists as usual. So `find` and `grep -r` see one empty folder per file and build nothing,
+  and a shell glob still works: bash checks a fixed last part such as `outline.tsv` by
+  name, which was tested with folders that could not be listed.
+- A folder's own views (its folder tables, `dynamic/`, `bin/`) are in its parent's `.@/`:
+  `.@/docs/outline.tsv`. The mount root has no parent, so its own companion is
+  `.@/.@/`. So no file name can collide with a view name: a file named `README.md` has the
+  companion `.@/README.md/`, and the folder's `README.md` is in the parent.
+- A real file or folder named `.@` in the source hides the companions of that folder. The
+  real entry wins, and the mount log says so.
 - A companion's views are built on the first read inside it, and built again when the
   source's size or mtime changes. Attributes are cached for 1 s, so a changed file shows
   its new views within 1 s.
@@ -108,7 +123,8 @@ Rules:
 ## 4. Path grammar
 
 ```text
-companion  = FILE "@/"  |  DIR "/@/"
+companion  = [ DIR "/" ] ".@/" NAME "/"         ; NAME: a file or subfolder of DIR
+           | ".@/.@/"                            ; the mount root itself
 view       = companion ( readme | table | whole | unit | mtable | query | verb | error )
 
 readme     = [ model "/" ] "README.md"
@@ -205,7 +221,7 @@ has no `sheet/` folder. Columns of the other sheets are not in v0.1.0 (section 1
 
 ### 4.3 `README.md`: context for each model
 
-`F@/README.md` and `F@/MODEL/README.md` are generated for the file. They are short (about
+`.@/F/README.md` and `.@/F/MODEL/README.md` are generated for the file. They are short (about
 40 lines) and hold only facts about this file:
 
 - What the file is (type, model, size, lines, when it was parsed).
@@ -216,7 +232,7 @@ has no `sheet/` folder. Columns of the other sheets are not in v0.1.0 (section 1
 - How to query: two or three real `dynamic/` paths for this file, and with `--bin` the
   `bin/` verbs with one real example each.
 
-`D/@/README.md` lists the models found under `D`, with file counts, and the folder
+`.@/D/README.md` lists the models found under `D`, with file counts, and the folder
 tables and verbs.
 
 A `README.md` is the one place the mount explains itself. An agent that reads it first
@@ -331,7 +347,7 @@ The CLI gets the `unit` column too, so both front ends stay the same (`duckeye-c
 For a data file the outline has one row per column: `kind` is `column`, `level` 1,
 `name` the column name, `unit` `data/col/NAME`, and `start`, `end`, `lines`,
 `words_incl_subsections` empty. A workbook adds a `sheet` row at level 1 for each sheet,
-with its columns at level 2 under the first sheet only. So `D/@/outline.tsv` answers
+with its columns at level 2 under the first sheet only. So `.@/D/outline.tsv` answers
 "which files have a column named `email`" in one read.
 
 ### 6.2 `log.tsv` and `log.json`
@@ -341,16 +357,17 @@ is one entry. Lines that do not start an entry (stack traces, `Caused by:`) are 
 the entry before them with ` | `. The CLI must do the same join before v0.1.0 (gate G3);
 in round 9 it dropped those lines.
 
-### 6.3 Folder tables: `D/@/outline.tsv`, `D/@/log.tsv`
+### 6.3 Folder tables: `.@/D/outline.tsv`, `.@/D/log.tsv`
 
 The rows of every file under `D` that has the model, recursive, one header, `file` relative
 to `D`. Folders and files whose names start with `.` are left out. A folder table is built
 on first read and rebuilt when any file under it changes.
 
 This is the many-file table. The spike's many-file wins (rounds 6 to 10) were measured
-with `--show`, because a glob such as `*.rs@/outline.tsv` lists only shown companions. With
-companions hidden, which section 3 requires, a folder table is the way to get the same one
-call.
+with `--show`, because a glob such as `*.rs@/outline.tsv` saw only listed companions.
+v0.1.0 gives two ways to the same one call without `--show`: the folder table, and a glob
+over `.@/`, such as `cat .@/*.rs/outline.tsv`, which works because `.@/` is listed
+(decision D8).
 
 ## 7. Queries: `dynamic/` and the `bin/` verbs (decisions D2, D5)
 
@@ -433,15 +450,16 @@ ast/fn/Server.maxHeaderBytes L1033 (unit L1029-1034):
 1033	return DefaultMaxHeaderBytes
 ```
 
-`D/@/dynamic/` runs over every file under `D`, and each header line starts with the file:
-`docs/installation.md@/doc/sec/installer-options L3-21:`. `units.tsv` then has the
+`.@/D/dynamic/` runs over every file under `D`, and each header line starts with the file:
+`installation.md doc/sec/installer-options L3-21:`. `units.tsv` then has the
 `file` column filled.
 
 ### 7.2 Why `dynamic/` is listed
 
 `dynamic/` is one folder, its `README.md` says what it is, and it lists nothing that a recursive tool
-would run: `find` and `grep -r` see only `dynamic/README.md`, because the query folders are
-not listed. It is the way in for an agent with no shell, under either `--bin` option.
+would run: inside a companion, `find` and `grep -r` see only `dynamic/README.md`, because
+the query folders are not listed. It is the way in for an agent with no shell, under either
+`--bin` option.
 
 ### 7.3 The `bin/` verbs
 
@@ -471,7 +489,7 @@ that companion; it runs as the caller, not as the mount.
 
 Then `USE f`, so `FROM prices` or `FROM fn WHERE name LIKE 'serve%'` works with no
 prefix. Extra arguments go to `duckdb`, so `bin/duckdb -c 'FROM outline'` runs one query.
-A folder's `D/@/bin/duckdb` is deferred (section 13).
+A folder's `.@/D/bin/duckdb` is deferred (section 13).
 
 ## 8. Errors
 
@@ -480,9 +498,9 @@ A folder's `D/@/bin/duckdb` is deferred (section 13).
 | Write of any kind | `EROFS` |
 | Unknown view, unknown format for this model, no unit matches | `ENOENT` |
 | Several units match | The view reads as a list of paths (4.4), exit status 0 |
-| The source could not be parsed | `F@/` holds `error.txt` (the reader's message) and `README.md` saying "could not parse: see error.txt". Other views return `EIO` |
-| The needed extension is not loaded | `F@` does not exist; the mount log says which extension |
-| File over `--max-file-mb` | `F@/` holds `error.txt` only |
+| The source could not be parsed | `.@/F/` holds `error.txt` (the reader's message) and `README.md` saying "could not parse: see error.txt". Other views return `EIO` |
+| The needed extension is not loaded | `.@/F` does not exist; the mount log says which extension |
+| File over `--max-file-mb` | `.@/F/` holds `error.txt` only |
 | The source changed during a read | The read finishes on the old build; the next lookup gets the new one |
 | A query term cannot be read | The query folder holds `error.txt` only (7.1) |
 | `bin/duckeye` or `bin/duckdb` and the program is not on the `PATH` | Not listed. A read by name gets a script that prints which program is missing and exits 127 |
@@ -508,7 +526,7 @@ v0.1.0. Targets are p95 unless the row says otherwise.
 | `bin/search` warm, process and `sh` included | not measured | under 10 ms |
 | First build of a file under 100 KB | 19 ms median, 149 ms for 82 KB | under 250 ms |
 | First build of a 500-page EPUB | 1.4 s | under 3 s |
-| `grep -r` over the mount, companions hidden, against the source | 15 ms against 5 ms | under 4 times the source |
+| `grep -r` over the mount, without `--show`, against the source | 15 ms against 5 ms | under 4 times the source |
 | Folder `outline.tsv`, 47 files, cold | 1.2 s (CLI `-T --tsv`) | under 2 s |
 | `data.tsv` of a 10 MB CSV, cold, to the last byte | not measured | under 1 s |
 | Memory after all views of 64 files are built | 199 MB | under `--cache-mb` (256 MB) |
@@ -519,7 +537,7 @@ v0.1.0. Targets are p95 unless the row says otherwise.
 ## 11. Security
 
 - Read-only. The mount process runs no program for a read.
-- A query reads only its own file (or, in `D/@/dynamic/`, the files under `D`). It runs SQL
+- A query reads only its own file (or, in `.@/D/dynamic/`, the files under `D`). It runs SQL
   that the mount builds from the terms; no term value is put into SQL as text.
 - `bin/` scripts run as the caller who executes them. `bin/search` and `bin/select` only
   read paths in their companion. `bin/duckeye` and `bin/duckdb` start the caller's own
@@ -549,9 +567,12 @@ Tests in the repo:
   Query terms: each field, term order, `%2F` and `%25`, a bare word (error), a bad selector
   (error).
 - **T4 Mount safety.** Every write call returns `EROFS`; `find` and `grep -r` over the mount
-  see the same entries as over the source; a real file named `x@` wins over a companion;
-  `--no-bin` lists no `bin/` and `dynamic/` still answers; `find` over a companion lists
-  `dynamic/README.md` and no query folder.
+  see the source's entries plus one `.@/` per folder and one empty folder per companion,
+  and build no view; `rg --files` sees the source's entries only; `cat .@/*.rs/outline.tsv`
+  in bash reads every Rust file's outline; a real `.@` in the source wins; a file named
+  `README.md` and the folder's `README.md` do not collide; `--no-bin` lists no `bin/` and
+  `dynamic/` still answers; `find` inside a companion lists `dynamic/README.md` and no
+  query folder.
 - **T5 Change.** Edit a source file; the new view shows within 1.1 s; no stale view after.
 - **T6 Concurrency.** A 500-page EPUB build does not delay a warm read of another file by
   more than 10 ms.
@@ -562,7 +583,7 @@ Tests in the repo:
 
 Gates before the beta is published (decision D3):
 
-- **G2 Repeat round 10 on the v0.1.0 layout**: hidden companions, folder companions,
+- **G2 Repeat round 10 on the v0.1.0 layout**: `.@/` folders, folder companions,
   kind folders, `dynamic/`, `bin/` verbs, `README.md`. Pass: calls and right answers no worse than
   round 10's mount (22 calls, 16/16).
 - **G3 CLI parity changes merged:** `unit` column in `-T --tsv`, stack lines joined in
@@ -589,11 +610,12 @@ G1 is not used again.)
 | Units in logs (`log/LINE`) | No task needed it; `log.tsv` and `log/level/` answered every log question |
 | Query results as folders of links (`dynamic/kind:fn/` listing one symlink per unit, as SFS did) | `hits` and `units.tsv` answer the same questions; links need a naming rule for keys |
 | More query fields (`time:`, `calls:`, `has:`) | No task needed them; `sel:` covers most |
-| `D/@/bin/duckdb` (a folder as a database) | Needs a choice of how many files to attach; no task needed it |
+| `.@/D/bin/duckdb` (a folder as a database) | Needs a choice of how many files to attach; no task needed it |
 | A read-only agent test (the old G1) | Dropped by decision D3; worth running before a claim for agents with no shell |
 | HTML (webbed) and PDF | webbed was not built in the spike; PDF has no line model |
 | `.duckeyefs.json` | Section 9 |
 | `F@.ext` short names | Not listed, so no glob matches them; a second name for each view; an agent cannot find them |
+| `F@/` beside the file, or a `🦆` name | Replaced by `.@/` (decision D8): `F@/` could not be listed without every tool walking it, and `🦆` is hard to type and costs agents more tokens per path |
 | Writing through the mount | Out of scope |
 | macOS (macFUSE, FUSE-T) and Windows (WinFsp) | Linux first |
 | Search ranking (`-R`) and natural language (`-F`) | They call a network service |
@@ -628,6 +650,10 @@ Decided:
   `summary.tsv`, the same readers as `duckeye -d`. Choices made in writing it, open to
   change: YAML moves from `ast` to `data`; TOML stays `ast` until its extension builds;
   `dynamic/` gets no new field for data.
+- **D8 One `.@/` folder per folder.** "Should we show the files? ... Maybe `.@/my-file/outline.md`
+  instead of `my-file@/outline.md`", then "Switch to .@/" (Teague, 2026-12-10). `.@/` is
+  listed; each companion in it lists nothing at its top; a folder's own views are in its
+  parent's `.@/`, and the mount root's are in `.@/.@/` (section 3).
 
 Known conflict, kept on purpose:
 

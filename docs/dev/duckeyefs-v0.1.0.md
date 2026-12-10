@@ -1,7 +1,10 @@
 # duckeyefs v0.1.0 beta: specification (draft)
 
-Status: draft for review, 2026-12-10, revised for Teague's decisions of the same day
-(section 15). Nothing here is released. Publishing the beta waits on Teague's yes.
+Status: living draft, 2026-12-10, revised for Teague's decisions of the same day
+(section 15). It stays open while v0.1.0 is built ("Let's keep the spec as fluid", Teague,
+2026-12-10): what the build and the gates find may change any part of it, and each change
+is added to section 15 with its date and reason. The interface (section 14) is fixed only
+when the beta is published. Nothing here is released.
 
 duckeyefs mounts a folder read-only through FUSE. Real files pass through unchanged.
 Each folder gets one hidden folder, `.@/`, with one companion folder in it for each

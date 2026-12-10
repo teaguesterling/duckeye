@@ -1,0 +1,17 @@
+q	arm	ok	calls	subtok	ms	note
+3.1	linked	1	2	7769	13166	
+3.2	linked	1	2	9548	10303	
+3.3	linked	1	2	6887	10698	
+3.4	linked	1	1	6124	8517	
+3.5	linked	1	2	8371	11801	
+3.6	linked	1	1	6580	9741	
+3.7	linked	1	1	6178	9591	
+3.8	linked	1	1	6574	8484	
+5.1	linked	1	1	6028	8757	
+5.2	linked	1	2	7052	11690	500 ms cap, plus up to 10% jitter
+5.3	linked	1	1	5932	8390	
+5.4	linked	1	1	6412	9452	
+5.5	linked	1	1	7218	10154	
+5.6	linked	1	1	7322	10643	
+5.7	linked	1	1	6077	8919	
+5.8	linked	1	1	6637	9663	

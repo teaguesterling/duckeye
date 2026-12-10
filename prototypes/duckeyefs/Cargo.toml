@@ -1,0 +1,17 @@
+# duckeyefs: a weekend spike (Teague, 2026-12-09: "a bit of a crazy proposal about a
+# duckeyefs through fuse"). Not part of the workspace, so CI and the core are untouched.
+[package]
+name = "duckeyefs"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "Spike: duckeye's views of a file as a read-only FUSE companion folder"
+
+[workspace]
+
+[dependencies]
+duckeye-core = { path = "../../crates/duckeye-core" }
+duckdb = { version = "=1.20000.1" }
+# 0.15.1: its pure-Rust mount needs no libfuse. 0.19 changed every callback's signature.
+fuser = { version = "=0.15.1", default-features = false }
+libc = "0.2"

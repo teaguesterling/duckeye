@@ -413,6 +413,11 @@ EOF
 # joined around the read by duckeye_plan_doc_sql. A macro copies an argument into each place
 # it names it, so CASE WHEN x THEN wrap(inner) ELSE inner END doubled the read at each level:
 # binding duckeye_sql took 76 ms that way and 7 ms this way (MEASURED, v2.0.1).
+# For the same reason a value used more than once is bound once, as a lambda's argument:
+# list_transform([duckeye_reader(path)], lambda r: ...)[1]. duckeye_reader is a CASE with a
+# regex, and duckeye_css_alias eleven regexp_replace calls; copied, they made binding
+# duckeye_sql 13 to 17 ms, and bound once 7 to 8 ms (MEASURED, v2.0.1). The result is
+# still a constant, which query() needs.
 # reader := true is --reader: duckeye_reader_sql narrows the read with panduck's
 # doc_reader_blocks, before the section and the selection, as reader_doc does.
 # sheet := a DCS sheet's path is --sheet: dmb's dcs_apply, after --reader, as sheet_doc
@@ -442,17 +447,13 @@ CREATE OR REPLACE MACRO duckeye_reader(path) AS CASE
   WHEN lower(path) LIKE '%.ipynb' THEN 'ipynb'
   WHEN lower(path) LIKE '%.rst' THEN 'rst'
   WHEN regexp_matches(lower(path), '\.(py|pyi|pyw|rs|go|c|h|cpp|hpp|cc|cxx|c\+\+|hh|hxx|js|jsx|mjs|cjs|ts|tsx|java|kt|kts|cs|swift|rb|ruby|php|php3|php4|php5|phtml|lua|r|sh|bash|zsh|zig|dart|sql|gql|graphql|tf|tfvars|hcl|css)$') THEN 'code' END;
-CREATE OR REPLACE MACRO duckeye_reader_exts(reader) AS CASE
-  WHEN reader = 'markdown' THEN ['markdown'] WHEN reader = 'html' THEN ['webbed']
-  WHEN reader = 'ipynb' THEN ['panduck', 'markdown'] WHEN reader = 'code' THEN ['sitting_duck']
-  WHEN reader IS NOT NULL THEN ['panduck'] END;
-CREATE OR REPLACE MACRO duckeye_doc_sql(path) AS CASE duckeye_reader(path)
+CREATE OR REPLACE MACRO duckeye_doc_sql(path) AS list_transform([duckeye_reader(path)], lambda r: CASE r
   WHEN 'ipynb' THEN 'SELECT list(b) AS blocks FROM read_panduck_doc(''' || duckeye_sqlq(path)
                     || ''', expand_embedded := true) b'
   WHEN 'rst'   THEN 'SELECT duckeye_drop_note_bodies(list(b)) AS blocks FROM read_rst_blocks('''
                     || duckeye_sqlq(path) || ''') b'
-  ELSE 'SELECT list(b) AS blocks FROM read_' || duckeye_reader(path) || '_blocks('''
-       || duckeye_sqlq(path) || ''') b' END;
+  ELSE 'SELECT list(b) AS blocks FROM read_' || r || '_blocks('''
+       || duckeye_sqlq(path) || ''') b' END)[1];
 CREATE OR REPLACE MACRO duckeye_emit_sql(fmt, x) AS CASE fmt
   WHEN 'ansi'   THEN 'duck_blocks_render_ansi(' || x || ')'
   WHEN 'text'   THEN 'duck_blocks_to_text(' || x || ')'
@@ -460,17 +461,6 @@ CREATE OR REPLACE MACRO duckeye_emit_sql(fmt, x) AS CASE fmt
   WHEN 'blocks' THEN 'to_json(' || x || ')'
   WHEN 'md'     THEN 'duck_blocks_to_md(' || x || ')'
   WHEN 'pandoc' THEN 'to_json(duck_blocks_to_pandoc_ast(' || x || '))' END;
-CREATE OR REPLACE MACRO duckeye_first_each(l) AS
-  list_filter(l, lambda x, i: x IS NOT NULL AND list_position(l, x) = i);
-CREATE OR REPLACE MACRO duckeye_exts(path, fmt, mode := 'full', selector := NULL, reader := false,
-    sheet := NULL) AS
-  duckeye_first_each(list_concat(['duck_block_utils'], duckeye_reader_exts(duckeye_reader(path)),
-   CASE WHEN reader THEN ['panduck'] ELSE [] END,
-   CASE WHEN sheet IS NOT NULL THEN ['dmb'] ELSE [] END,
-   CASE mode WHEN 'section' THEN ['panduck'] ELSE [] END,
-   CASE WHEN selector IS NOT NULL THEN ['sitting_duck'] ELSE [] END,
-   CASE WHEN mode = 'toc' THEN [] ELSE
-   [CASE fmt WHEN 'html' THEN 'webbed' WHEN 'md' THEN 'markdown' WHEN 'pandoc' THEN 'panduck' END] END));
 CREATE OR REPLACE MACRO duckeye_section_pre(mode) AS CASE WHEN mode = 'section' THEN
   'WITH doc AS MATERIALIZED (SELECT duck_blocks_reorder(blocks) AS blocks FROM (' ELSE '' END;
 CREATE OR REPLACE MACRO duckeye_section_post(mode, section) AS CASE WHEN mode = 'section' THEN
@@ -479,8 +469,6 @@ CREATE OR REPLACE MACRO duckeye_section_post(mode, section) AS CASE WHEN mode = 
   || 'element_order := element_order) ORDER BY element_order)) AS blocks '
   || 'FROM doc_section_blocks((SELECT blocks FROM doc), ''' || duckeye_sqlq(section)
   || ''', match := ''glob'') HAVING count(*) > 0' ELSE '' END;
-CREATE OR REPLACE MACRO duckeye_section_sql(doc_sql, section) AS
-  duckeye_section_pre('section') || doc_sql || duckeye_section_post('section', section);
 CREATE OR REPLACE MACRO duckeye_css_alias_head(h) AS
   regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(
   regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(h,
@@ -566,11 +554,9 @@ CREATE OR REPLACE MACRO duckeye_select_pre(sel) AS CASE
   THEN error('-Q: an attribute on a context node is not supported for documents yet (' || sel || ')')
   ELSE duckeye_select_head() END;
 CREATE OR REPLACE MACRO duckeye_select_post(sel, src) AS CASE WHEN sel IS NULL THEN '' ELSE
-  duckeye_select_tail(duckeye_sqlq(duckeye_css_alias(sel)),
-    duckeye_sqlq(regexp_replace(duckeye_css_alias(sel), '\[[^\]]*\]', '', 'g')),
-    duckeye_sqlq(src), contains(duckeye_css_alias(sel), '#')) END;
-CREATE OR REPLACE MACRO duckeye_select_sql(doc_sql, sel, src) AS
-  duckeye_select_pre(sel) || doc_sql || duckeye_select_post(sel, src);
+  list_transform([duckeye_css_alias(sel)], lambda a: duckeye_select_tail(duckeye_sqlq(a),
+    duckeye_sqlq(regexp_replace(a, '\[[^\]]*\]', '', 'g')),
+    duckeye_sqlq(src), contains(a, '#')))[1] END;
 CREATE OR REPLACE MACRO duckeye_reader_pre(reader) AS CASE WHEN reader THEN
   'WITH __read AS MATERIALIZED (SELECT blocks FROM (' ELSE '' END;
 CREATE OR REPLACE MACRO duckeye_reader_post(reader) AS CASE WHEN reader THEN '))
@@ -578,24 +564,21 @@ CREATE OR REPLACE MACRO duckeye_reader_post(reader) AS CASE WHEN reader THEN '))
                         coalesce(list(element_order ORDER BY element_order), [])) AS blocks
      FROM doc_reader_blocks((SELECT list_transform(blocks,
               lambda b, i: struct_update(b, element_order := i::INTEGER)) FROM __read))' ELSE '' END;
-CREATE OR REPLACE MACRO duckeye_reader_sql(doc_sql) AS
-  duckeye_reader_pre(true) || doc_sql || duckeye_reader_post(true);
 CREATE OR REPLACE MACRO duckeye_code_sql(path, mode) AS CASE WHEN mode = 'full' THEN
     'SELECT blocks FROM ast_to_blocks_list(''' || duckeye_sqlq(path)
     || ''', style := ''source'', include_metadata := false)'
   ELSE 'SELECT flatten(list(blocks)) AS blocks FROM ast_to_blocks_list(''' || duckeye_sqlq(path) || ''')' END;
-CREATE OR REPLACE MACRO duckeye_base_sql(path, mode, sheet) AS CASE
-  WHEN duckeye_reader(path) = 'code' THEN duckeye_code_sql(path, mode)
-  WHEN sheet IS NOT NULL AND duckeye_reader(path) = 'html' THEN
+CREATE OR REPLACE MACRO duckeye_base_sql(path, mode, sheet) AS
+  list_transform([duckeye_reader(path)], lambda r: CASE
+  WHEN r = 'code' THEN duckeye_code_sql(path, mode)
+  WHEN sheet IS NOT NULL AND r = 'html' THEN
     'SELECT list(b) AS blocks FROM read_html_blocks(''' || duckeye_sqlq(path)
     || ''', capture_attributes := ''classes'') b'
-  ELSE duckeye_doc_sql(path) END;
+  ELSE duckeye_doc_sql(path) END)[1];
 CREATE OR REPLACE MACRO duckeye_sheet_pre(sheet) AS CASE WHEN sheet IS NULL THEN '' ELSE
   'SELECT dcs_apply(blocks, coalesce((SELECT content FROM read_text(''' || duckeye_sqlq(sheet)
   || ''')), error(''read_text found no sheet file''))) AS blocks FROM (' END;
 CREATE OR REPLACE MACRO duckeye_sheet_post(sheet) AS CASE WHEN sheet IS NULL THEN '' ELSE ')' END;
-CREATE OR REPLACE MACRO duckeye_sheet_sql(doc_sql, sheet) AS
-  duckeye_sheet_pre(sheet) || doc_sql || duckeye_sheet_post(sheet);
 CREATE OR REPLACE MACRO duckeye_number_pre(number) AS CASE WHEN number THEN 'SELECT CASE
   WHEN len(list_filter(blocks, lambda b: b.element_type = ''code'' AND b.attributes[''start_line''] IS NULL)) > 0
   THEN error(''-n: line numbers for definitions (-Q .func/.class, -S/-s on code) need sitting_duck''''s ast_to_blocks to carry start_line (teaguesterling/duckeye#14)'')
@@ -618,6 +601,34 @@ CREATE OR REPLACE MACRO duckeye_run(path, fmt, mode := 'full', section := NULL, 
   FROM query(duckeye_sql(path, fmt, mode := mode, section := section, selector := selector,
                          reader := reader, sheet := sheet, number := number));
 EOF
+# The rest of the plan group: what a host calls and duckeye_run does not. The script
+# works out its own LOADs, so a planned run creates DUCKEYE_SQL_PLAN alone: MEASURED, each
+# CREATE MACRO costs about 0.7 ms, mostly the statement itself, and these 7 were 8 ms.
+IFS= read -r -d '' DUCKEYE_SQL_PLAN_HOST <<'EOF' || :
+CREATE OR REPLACE MACRO duckeye_reader_exts(reader) AS CASE
+  WHEN reader = 'markdown' THEN ['markdown'] WHEN reader = 'html' THEN ['webbed']
+  WHEN reader = 'ipynb' THEN ['panduck', 'markdown'] WHEN reader = 'code' THEN ['sitting_duck']
+  WHEN reader IS NOT NULL THEN ['panduck'] END;
+CREATE OR REPLACE MACRO duckeye_first_each(l) AS
+  list_filter(l, lambda x, i: x IS NOT NULL AND list_position(l, x) = i);
+CREATE OR REPLACE MACRO duckeye_exts(path, fmt, mode := 'full', selector := NULL, reader := false,
+    sheet := NULL) AS
+  duckeye_first_each(list_concat(['duck_block_utils'], duckeye_reader_exts(duckeye_reader(path)),
+   CASE WHEN reader THEN ['panduck'] ELSE [] END,
+   CASE WHEN sheet IS NOT NULL THEN ['dmb'] ELSE [] END,
+   CASE mode WHEN 'section' THEN ['panduck'] ELSE [] END,
+   CASE WHEN selector IS NOT NULL THEN ['sitting_duck'] ELSE [] END,
+   CASE WHEN mode = 'toc' THEN [] ELSE
+   [CASE fmt WHEN 'html' THEN 'webbed' WHEN 'md' THEN 'markdown' WHEN 'pandoc' THEN 'panduck' END] END));
+CREATE OR REPLACE MACRO duckeye_section_sql(doc_sql, section) AS
+  duckeye_section_pre('section') || doc_sql || duckeye_section_post('section', section);
+CREATE OR REPLACE MACRO duckeye_select_sql(doc_sql, sel, src) AS
+  duckeye_select_pre(sel) || doc_sql || duckeye_select_post(sel, src);
+CREATE OR REPLACE MACRO duckeye_reader_sql(doc_sql) AS
+  duckeye_reader_pre(true) || doc_sql || duckeye_reader_post(true);
+CREATE OR REPLACE MACRO duckeye_sheet_sql(doc_sql, sheet) AS
+  duckeye_sheet_pre(sheet) || doc_sql || duckeye_sheet_post(sheet);
+EOF
 
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
 # planned duckdb-wasm app) ships THIS text rather than a copy of it. Each group says what
@@ -636,7 +647,7 @@ emit_sql() {
   printf -- '-- group: toc\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_TOC"
   printf -- '-- group: notes\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_NOTES"
   printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_FAMILY"
-  printf -- '-- group: plan\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_PLAN"
+  printf -- '-- group: plan\n-- needs: (DuckDB core only)\n%s%s' "$DUCKEYE_SQL_PLAN" "$DUCKEYE_SQL_PLAN_HOST"
 }
 
 usage() {
@@ -3660,9 +3671,8 @@ fi
 # nothing above wrapped the reader arm's doc, the statement comes from duckeye_run()
 # instead of being built here. The bytes must not change (scripts/parity.sh).
 # An RST read carries the notes group (duckeye_drop_note_bodies), which its planned
-# statement calls too, so that premacro is kept and the plan group follows it. -T and -S
-# set their own group first (toc; pure, which the section statement does not call but
-# keeps). The read must reach the statement as the planner wraps it: $doc is $plan_doc,
+# statement calls too. -T and -S set their own group first (toc; pure). The planned run
+# creates only the groups its statement calls: toc for -T, notes for RST, blocks for -n. The read must reach the statement as the planner wraps it: $doc is $plan_doc,
 # with -S's section_span_doc and then -n's number_doc around it when given.
 # -Q compares what the read was before doc_select wrapped it, and the planner builds the
 # selection itself (duckeye_select_sql).
@@ -3712,7 +3722,11 @@ if [[ -z ${DUCKEYE_NO_PLAN:-} && $plan_pre != unplanned && -z $json_out && -z $r
         ( $r_pre == "$plan_pre$DUCKEYE_SQL_NOTES" &&
           $p_read == "SELECT duckeye_drop_note_bodies(list(b)) AS blocks FROM read_rst_blocks('$src') b" ) ) ]]; then
   planned=1
-  premacro=$r_pre
+  # Only the groups the planned statement calls: each CREATE MACRO costs about 0.7 ms.
+  premacro=
+  [[ $mode == toc ]] && premacro+=$DUCKEYE_SQL_TOC
+  [[ $r_pre == *"$DUCKEYE_SQL_NOTES" ]] && premacro+=$DUCKEYE_SQL_NOTES
+  [[ -n $number_lines ]] && premacro+=$DUCKEYE_SQL_BLOCKS
   # projection_pullup spends seconds on the selection's CTEs: MEASURED on a 157,000-block
   # file, -Q 'heading#section-7' took 7.6 s with it and 4.6 s without (temp tables: 4.9 s).
   # query() runs one SELECT, so the setting goes with the LOADs, from the caller.

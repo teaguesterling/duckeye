@@ -28,7 +28,7 @@ Android app, must run the same SQL as the CLI. The design is in
 | pure | `DUCKEYE_SQL_PURE` | DuckDB core only | mode is `section` or `search` (`-S`, `-s`), and in the zim `-s` corpus query |
 | blocks | `DUCKEYE_SQL_BLOCKS` | duck_block_utils | every code source (sitting_duck reader), with `pure` before it |
 | toc | `DUCKEYE_SQL_TOC` | duck_block_utils | mode is `toc` (`-T`) |
-| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only (an `.rst` plan also calls the notes group, a `-T` plan the toc group, a `-n` plan the blocks group) | a markdown, HTML or panduck-read file, whole, `-T` or `-S`, with or without `-Q`, `--reader` and `--sheet`; one source code file, whole, `-T` or `-S`, with or without `-n` (no `-s`, `--json`, `-R`, `-Q` on code); the planner, see below |
+| plan | `DUCKEYE_SQL_PLAN`, then `DUCKEYE_SQL_PLAN_HOST` | DuckDB core only (an `.rst` plan also calls the notes group, a `-T` plan the toc group, a `-n` plan the blocks group) | a markdown, HTML or panduck-read file, whole, `-T` or `-S`, with or without `-Q`, `--reader` and `--sheet`; one source code file, whole, `-T` or `-S`, with or without `-n` (no `-s`, `--json`, `-R`, `-Q` on code); the planner, see below |
 
 `--reader` has no group. panduck owns reading mode: duckeye calls `doc_reader_blocks`,
 the blocks-list form of `doc_reader`, and a host calls the same panduck functions.
@@ -337,6 +337,21 @@ Measured on DuckDB v2.0.1: binding `SELECT duckeye_sql(...)` took 76 ms in that 
 7 ms in this one, and the 5,376 statements of a test matrix (8 paths, 7 formats, 4 modes,
 6 selectors, `reader`, `sheet`) are byte-identical in the two forms.
 
+For the same reason, a value that a macro uses more than once is bound once, as the
+argument of a lambda: `list_transform([duckeye_reader(path)], lambda r: ...)[1]`.
+`duckeye_reader` is a `CASE` with a regex, and `duckeye_css_alias` is eleven
+`regexp_replace` calls. Copied into each use, they made binding `duckeye_sql` take 13 to
+17 ms; bound once, 7 to 8 ms (measured on DuckDB v2.0.1). The result is still a constant,
+which `query()` needs. The 11,088 statements of a test matrix (11 paths, 7 formats, 3
+modes, 6 selectors, `reader`, `sheet`, `number`) are byte-identical before and after.
+
+The script creates only what a planned run calls. `DUCKEYE_SQL_PLAN_HOST` holds the
+macros that a host calls and `duckeye_run` does not (`duckeye_exts`, `duckeye_reader_exts`
+and the `*_sql` helpers), because the script works out its own `LOAD`s. Of the other
+groups it creates toc for `-T`, notes for `.rst` and blocks for `-n`, and no others.
+Measured on DuckDB v2.0.1: each `CREATE MACRO` costs about 0.5 to 0.7 ms, and most of that
+is the cost of a statement, not of the macro. `--emit-sql` prints the whole plan group.
+
 Covered today: a `.md`, `.markdown`, `.html`, `.htm`, `.docx`, `.odt`, `.epub`, `.org`,
 `.tex`, `.rtf`, `.textile`, `.mediawiki`, `.ipynb` or `.rst` file read whole, written as any
 `-t` format but `unparse`. The suffix picks the reader (`duckeye_reader`; `.tex` is `latex`)
@@ -437,11 +452,19 @@ exit code compared for each of the six formats:
   newline), 14 cases each (six formats, `-n` as text and md, `-T`, `-S`, `-n -S`, a missing
   section, `-n -T`, `-n -Q .func`): 2,240 of 2,240 identical. 1,766 print output; 474 are
   the same error.
-- Source code time (medians of 9 runs): a planned run costs about 25 to 40 ms more than the
-  script on a whole file (for example 348 against 307 ms for `-n` on a 3 KB file). Creating
-  the plan group's 30 macros takes about 20 ms of that, and `query()` about 6 ms. `-T` on a
-  255 KB file is about 300 ms faster (846 against 1,149 ms), because the planner does not
-  build the `__ast` table that the script parses the file for.
+- Source code time (medians of 9 runs): `-T` on a 255 KB file is about 300 ms faster
+  (846 against 1,149 ms), because the planner does not build the `__ast` table that the
+  script parses the file for.
+- Startup, measured inside DuckDB (medians of 15 to 25 runs, DuckDB v2.0.1). A planned run
+  costs more than the script because it creates the plan group and runs `query()`. Creating
+  only what the run calls, and binding the reader and the selector once, cut that extra
+  cost from 31 to 21 ms on `-t text` of a 12 KB markdown file, from 33 to 18 ms on its
+  `-T`, and from 26 to 21 ms on `-n` of a 3 KB Python file. What is left is about 15 ms to
+  create 23 macros and about 6 ms to bind and plan the statement in `query()`. `-Q h2` on
+  the same markdown file is about twice as fast as the script (about 500 against 1,040 ms).
+- Parity after that change, on every third file of each suite above: 7,825 of 7,825
+  identical (5,942 print output, 1,883 are the same error), and 497 of 497 sampled runs
+  take the same route as before (no planned run falls back to the script).
 - Time: the routed run is within about 3% of the script, inside the spread between runs.
   `-T` costs the same. `-S` through `query()` costs about 15 to 30 ms more on a medium
   file (median 370 against 337 ms with the planner off) and nothing measurable on a 5 MB one.

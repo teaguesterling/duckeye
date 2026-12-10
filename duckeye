@@ -394,9 +394,10 @@ EOF
 # bind only when query() runs, so only the extensions of the chosen path must be loaded.
 # MEASURED on v2.0.1: a table macro FROM query(f(args)) runs SQL that f built, when the
 # arguments are constants; query() takes one SELECT, so LOAD stays outside.
-# Scope today: a markdown, HTML or panduck block-reader file (docx odt epub org tex rtf
-# textile mediawiki), read whole, written as any -t format. This is the first
-# path of the script moved into SQL (Teague, 2026-12-09: "SQL macros").
+# Scope today: a markdown, HTML or panduck-read file (docx odt epub org tex rtf textile
+# mediawiki ipynb rst), read whole, written as any -t format. An rst statement calls
+# duckeye_drop_note_bodies, so a host that plans .rst loads the notes group too. This is
+# the first path of the script moved into SQL (Teague, 2026-12-09: "SQL macros").
 #   duckeye_exts(path, fmt)  the extensions the run needs, in LOAD order (base first)
 #   duckeye_sql(path, fmt)   the statement; NULL when the planner does not cover the path
 #   duckeye_run(path, fmt)   runs it
@@ -412,12 +413,19 @@ CREATE OR REPLACE MACRO duckeye_reader(path) AS CASE
   WHEN lower(path) LIKE '%.tex' THEN 'latex'
   WHEN lower(path) LIKE '%.rtf' THEN 'rtf'
   WHEN lower(path) LIKE '%.textile' THEN 'textile'
-  WHEN lower(path) LIKE '%.mediawiki' THEN 'mediawiki' END;
-CREATE OR REPLACE MACRO duckeye_reader_ext(reader) AS CASE
-  WHEN reader = 'markdown' THEN 'markdown' WHEN reader = 'html' THEN 'webbed' WHEN reader IS NOT NULL THEN 'panduck' END;
-CREATE OR REPLACE MACRO duckeye_doc_sql(path) AS
-  'SELECT list(b) AS blocks FROM read_' || duckeye_reader(path) || '_blocks('''
-  || duckeye_sqlq(path) || ''') b';
+  WHEN lower(path) LIKE '%.mediawiki' THEN 'mediawiki'
+  WHEN lower(path) LIKE '%.ipynb' THEN 'ipynb'
+  WHEN lower(path) LIKE '%.rst' THEN 'rst' END;
+CREATE OR REPLACE MACRO duckeye_reader_exts(reader) AS CASE
+  WHEN reader = 'markdown' THEN ['markdown'] WHEN reader = 'html' THEN ['webbed']
+  WHEN reader = 'ipynb' THEN ['panduck', 'markdown'] WHEN reader IS NOT NULL THEN ['panduck'] END;
+CREATE OR REPLACE MACRO duckeye_doc_sql(path) AS CASE duckeye_reader(path)
+  WHEN 'ipynb' THEN 'SELECT list(b) AS blocks FROM read_panduck_doc(''' || duckeye_sqlq(path)
+                    || ''', expand_embedded := true) b'
+  WHEN 'rst'   THEN 'SELECT duckeye_drop_note_bodies(list(b)) AS blocks FROM read_rst_blocks('''
+                    || duckeye_sqlq(path) || ''') b'
+  ELSE 'SELECT list(b) AS blocks FROM read_' || duckeye_reader(path) || '_blocks('''
+       || duckeye_sqlq(path) || ''') b' END;
 CREATE OR REPLACE MACRO duckeye_emit_sql(fmt, x) AS CASE fmt
   WHEN 'ansi'   THEN 'duck_blocks_render_ansi(' || x || ')'
   WHEN 'text'   THEN 'duck_blocks_to_text(' || x || ')'
@@ -428,8 +436,8 @@ CREATE OR REPLACE MACRO duckeye_emit_sql(fmt, x) AS CASE fmt
 CREATE OR REPLACE MACRO duckeye_first_each(l) AS
   list_filter(l, lambda x, i: x IS NOT NULL AND list_position(l, x) = i);
 CREATE OR REPLACE MACRO duckeye_exts(path, fmt) AS duckeye_first_each(
-  ['duck_block_utils', duckeye_reader_ext(duckeye_reader(path)),
-   CASE fmt WHEN 'html' THEN 'webbed' WHEN 'md' THEN 'markdown' WHEN 'pandoc' THEN 'panduck' END]);
+  list_concat(['duck_block_utils'], duckeye_reader_exts(duckeye_reader(path)),
+   [CASE fmt WHEN 'html' THEN 'webbed' WHEN 'md' THEN 'markdown' WHEN 'pandoc' THEN 'panduck' END]));
 CREATE OR REPLACE MACRO duckeye_sql(path, fmt) AS
   'WITH doc AS MATERIALIZED (' || duckeye_doc_sql(path) || ') SELECT '
   || duckeye_emit_sql(fmt, 'blocks') || ' FROM doc WHERE blocks IS NOT NULL';
@@ -3460,13 +3468,19 @@ fi
 # The planner (group "plan") covers a markdown, HTML or panduck-read file whole: when
 # nothing above wrapped the reader arm's doc, the statement comes from duckeye_run()
 # instead of being built here. The bytes must not change (scripts/parity.sh).
+# An RST read carries the notes group (duckeye_drop_note_bodies), which its planned
+# statement calls too, so that one premacro is kept and the plan group follows it.
 if [[ -z ${DUCKEYE_NO_PLAN:-} && $mode == full && -z $json_out && -z $rank_criterion &&
-      -z $md_text && -z $premacro && -z $nosfx && -z $html_args &&
-      ( $doc == "SELECT list(b) AS blocks FROM read_markdown_blocks('$src') b" ||
-        $doc == "SELECT list(b) AS blocks FROM read_html_blocks('$src') b" ||
-        $doc =~ ^"SELECT list(b) AS blocks FROM read_"(docx|odt|epub|org|latex|rtf|textile|mediawiki)"_blocks('$src') b"$ ) ]]; then
+      -z $md_text && -z $nosfx && -z $html_args &&
+      ( ( -z $premacro &&
+          ( $doc == "SELECT list(b) AS blocks FROM read_markdown_blocks('$src') b" ||
+            $doc == "SELECT list(b) AS blocks FROM read_html_blocks('$src') b" ||
+            $doc == "SELECT list(b) AS blocks FROM read_panduck_doc('$src', expand_embedded := true) b" ||
+            $doc =~ ^"SELECT list(b) AS blocks FROM read_"(docx|odt|epub|org|latex|rtf|textile|mediawiki)"_blocks('$src') b"$ ) ) ||
+        ( $premacro == "$DUCKEYE_SQL_NOTES" &&
+          $doc == "SELECT duckeye_drop_note_bodies(list(b)) AS blocks FROM read_rst_blocks('$src') b" ) ) ]]; then
   planned=1
-  premacro=$DUCKEYE_SQL_PLAN
+  premacro+=$DUCKEYE_SQL_PLAN
   sql="FROM duckeye_run('$(q "$f")', '$out_fmt');"
 fi
 

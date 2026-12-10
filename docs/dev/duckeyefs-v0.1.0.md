@@ -1,15 +1,20 @@
 # duckeyefs v0.1.0 beta: specification (draft)
 
-Status: draft for review, 2026-12-10. Nothing here is released. Publishing the beta waits
-on Teague's yes.
+Status: draft for review, 2026-12-10, revised for Teague's decisions of the same day
+(section 15). Nothing here is released. Publishing the beta waits on Teague's yes.
 
 duckeyefs mounts a folder read-only through FUSE. Real files pass through unchanged.
 Each supported file `F` gets a hidden companion folder `F@/`, and each folder `D` gets a
 hidden companion `D/@/`. A companion holds duckeye's views of the file or folder as plain
-files: tables, conversions, single sections and definitions, and search results.
+files, in folders named for what they hold: sections, code blocks and tables of a
+document; functions and types of a source file; entries of a log by level and source.
+A `bin/` folder in each companion holds the verbs: `search`, `select`, `duckeye` and
+`duckdb`.
 
 duckeyefs is the third front end on the shared Rust core (`duckeye-core`), beside the CLI
-and the app. It runs the same SQL as the CLI. It adds no data model of its own.
+and the app. It runs the same SQL as the CLI. It adds no data model of its own: the folder
+names come from the models that already exist, sitting_duck's semantic classes for code and
+panduck's ATTACH views for documents.
 
 The design comes from the duckeyefs spike (branch `spike/duckeyefs`,
 `prototypes/duckeyefs/README.md`, rounds 1 to 10). The layout page that compares the
@@ -23,20 +28,20 @@ The spike measured three ways for an agent to answer questions about files: plai
 
 | Measure | What the spike found |
 |---|---|
-| Tokens | Not a reason to ship. Content tokens were within about 10% across approaches in every round after prompt tuning. Billed tokens were within 0.3%, because each agent's fixed context (about 152k) is far larger than the work. Plain tools used about 5% fewer on questions with a word to grep for (round 10). |
+| Tokens | Not a reason to ship yet. Content tokens were within about 10% across approaches in every round after prompt tuning. Billed tokens were within 0.3%, because each agent's fixed context (about 152k) is far larger than the work. Plain tools used about 5% fewer on questions with a word to grep for (round 10). Teague's view (2026-12-10): composition should lower tokens over time; v0.1.0 does not claim it. |
 | Correctness | The tables are the reason. Plain tools got 2 of 4 many-file questions wrong in round 8 (brace matching broken by Rust raw strings; `grep -c ' ERROR '` counting stack lines). The mount and the CLI tables got 4 of 4. |
 | Calls and time | The mount used the fewest calls and least time in rounds 6 to 10. Round 10: 22 calls, 82 s, against 29 calls, 133 s for the CLI and 28 calls, 90 s for plain tools, all near 16/16 right. |
 | Places a person can use | For DOCX and EPUB, plain agents cited line numbers inside unzipped XML. Mount agents cited the section and its lines (round 10). |
 | Against the CLI | With `-T --tsv`, `-f log --tsv` and `-s --blocks`, the CLI equals the mount on answers. The mount's remaining edge is fewer calls and no DuckDB start-up per call (1 to 2 s each). |
 
-So v0.1.0 is for three users:
+So v0.1.0 is for two users, and makes no claim for a third:
 
-1. **Agents with no shell**, only Read and Glob tools. For them the mount is the only way
-   to get a parsed table, a section or a definition. The spike has not tested this yet
-   (see section 12, gate G1).
-2. **Agents with a shell that make many small reads**, where one `cat` of a view is
-   cheaper in time than one `duckeye` process.
-3. **People and tools that do not know duckeye**: editors, `grep`, `less`, file pickers.
+1. **Agents with a shell**, which read views with `cat` and run the `bin/` verbs. This is
+   the user the spike measured, and the user gate G2 tests.
+2. **People and tools that do not know duckeye**: editors, `grep`, `less`, file pickers.
+3. **Agents with no shell** (Read and Glob only) can use a `--no-bin` mount: every view is
+   a file, and each `README.md` names the query paths. This is not tested for v0.1.0
+   (decision D3), so the beta makes no claim for these agents.
 
 v0.1.0 does not claim to save tokens. It claims correct tables, guessable paths and fast
 reads.
@@ -47,9 +52,13 @@ Goals:
 
 - A read-only mount that is safe to point any tool at. Hidden companions mean `grep -r`,
   `find` and backup tools see the real tree only.
-- One path grammar for every model, in which a path names what it holds.
+- One path grammar for every model, in which a path names what it holds, and folder names
+  that come from the model's own types (section 4.2).
+- A `README.md` in each companion and each model folder that tells an agent what is there,
+  with real paths from that file.
 - Tables with the same columns as the CLI's, so a pipeline works on either front end.
 - Every view in every format the model supports, chosen by the file extension.
+- `bin/` verbs as the interface for queries (decision D2).
 - Folder companions, so many-file questions need no glob over hidden folders.
 - Clear errors: a failed parse says why, in a file.
 
@@ -68,8 +77,8 @@ duckeyefs [OPTIONS] SOURCE MOUNTPOINT
 
 | Option | Meaning | Default |
 |---|---|---|
+| `--bin` / `--no-bin` | With `--bin`, each companion has a `bin/` folder of verbs (section 7). With `--no-bin`, there is no `bin/`, and each `README.md` names the query paths instead. The query paths answer a read by name under both options and are never listed. | `--bin` |
 | `--show` | List companions in directory listings (for people; recursive tools then parse everything) | off |
-| `--bin` | Add `bin/search` and `bin/select` scripts to each companion (decision D2) | off |
 | `--cache-mb N` | Upper limit for built views in memory; least recently used views go first | 256 |
 | `--max-file-mb N` | Larger files get a companion with `error.txt` only | 64 |
 | `--log FILE` | Write a line per build and per error | none |
@@ -90,22 +99,35 @@ Rules:
   its new views within 1 s.
 - Builds run off the FUSE request thread. A slow parse blocks only the reads that wait
   for that file. (The spike was single-threaded; this is a required change.)
-- Views have mode 0444, companions 0555. With `--bin`, scripts have 0555.
+- Views have mode 0444, folders 0555, `bin/` scripts 0555.
+- The `bin/` verbs need a mount that allows exec (no `noexec`) and a shell. `bin/duckeye`
+  and `bin/duckdb` are listed only if `duckeye` and `duckdb` are on the `PATH` at mount
+  start; the mount log says which are missing.
 
 ## 4. Path grammar
 
 ```text
 companion  = FILE "@/"  |  DIR "/@/"
-view       = companion ( table | whole | unit | query | script )
+view       = companion ( readme | table | whole | unit | mtable | query | verb | error )
 
+readme     = [ model "/" ] "README.md"
 table      = "outline." tfmt                     ; outline.tsv
 whole      = model "." fmt                       ; doc.md, log.tsv
-unit       = model "/" key [ "." fmt ]           ; doc/installer-options.md, ast/conn.serve.go
+unit       = model "/" [ kind "/" ] key [ "." fmt ]
+                                                 ; doc/sec/installer-options.md
+                                                 ; ast/fn/conn.serve.go
+                                                 ; ast/conn.serve   (short form, 4.4)
+mtable     = model "/" mname "." tfmt            ; doc/links.tsv
+           | "log/" ( "level" | "source" ) "/" value [ "." tfmt ]
+                                                 ; log/level/error.tsv
 query      = ( "search/" words | "select/" selector ) [ "." qfmt ]
-script     = "bin/search" | "bin/select"         ; only with --bin
+                                                 ; read by name, never listed
+verb       = "bin/" ( "search" | "select" | "duckeye" | "duckdb" )
+                                                 ; only with --bin
 error      = "error.txt"                         ; only when the build failed
 
 model      = "doc" | "ast" | "log"               ; v0.1.0; "data" and "transcript" reserved
+kind       = see section 4.2
 tfmt       = "tsv" | "json" | "md"
 qfmt       = "json" | "md"
 fmt        = see section 5
@@ -115,44 +137,114 @@ words      = word *( ( " " | "+" ) word )
 
 ### 4.1 Keys
 
-A unit is a section of a document or a definition in code. Its key is the chain of names
-from the outermost unit that contains it to itself, joined with `.`.
+A unit is one thing a model names: a section, a code block or a table of a document, or a
+definition in code. Its key is the chain of names from the outermost unit that contains it
+to itself, joined with `.`.
 
 - A section's name is its `{#id}` if it has one, else its title in lower case with runs of
   non-letters and non-digits as one `-`. "Installer options" is `installer-options`.
+- A code block's key is the key of the section it is in. A second block in the same
+  section is `~2`, and so on: `installer-options`, `installer-options~2`.
+- A table's key is its panduck view name (`TABLE_NAMES 'slugs'`): the slug of its caption
+  or nearest heading, with `_` for `-`, else `table_N`. So `doc/table/prices` and
+  `FROM prices` in `bin/duckdb` name the same table.
 - A definition's name is its identifier. A method's chain starts with its type: Python
   `ArgumentParser.exit`, Rust `AppState.new`, Go `conn.serve` (the receiver type).
-- Two units with the same chain get `~2`, `~3` in source order.
+- Two units with the same chain and kind get `~2`, `~3` in source order.
 - Section numbers never appear in a key. ("Use their actual IDs or text", Teague,
   2026-12-10.)
 
-### 4.2 Resolving a key
+### 4.2 Kind folders (decision D1)
 
-A key in a path need not be the whole chain. duckeyefs resolves it in this order:
+Each model has folders named for the kinds of unit it holds. The names come from the
+model's own types, so a path and a query say the same thing:
+
+| Model | Kind folder | Holds | Source of the name |
+|---|---|---|---|
+| `doc` | `sec/` | sections | panduck ATTACH view `sections` |
+| `doc` | `code/` | fenced code blocks | panduck view `code` |
+| `doc` | `table/` | tables | panduck view `tables` and one view per table |
+| `ast` | `fn/` | functions and methods | sitting_duck class `.fn` (`DEFINITION_FUNCTION`) |
+| `ast` | `type/` | classes, structs, enums, traits, interfaces, type aliases | sitting_duck `DEFINITION_CLASS` (`.class`) and type definitions (`is_type_definition`); see Q1 in section 15 |
+| `ast` | `var/` | top-level variables and constants, and fields of types | sitting_duck `.var` (`DEFINITION_VARIABLE`) |
+| `ast` | `mod/` | modules and namespaces declared in the file | sitting_duck `.mod` (`DEFINITION_MODULE`) |
+
+A kind folder that would be empty for a file is not listed. A Python file with no
+module-level constants has no `ast/var/`.
+
+Each model folder also has fixed tables, which are not kind folders:
+
+| Path | Rows | Source |
+|---|---|---|
+| `doc/links.tsv` | `text address title line` | panduck view `links` |
+| `doc/images.tsv` | `alt address title line` | panduck view `images` |
+| `doc/metadata.tsv` | `key value` | panduck view `metadata` |
+| `ast/imports.tsv` | `line text` | sitting_duck `.import` (`EXTERNAL_IMPORT`) |
+| `log/level/LEVEL` | the `log.tsv` rows with that level, one file per level found | duck_hunt `level` |
+| `log/source/SOURCE` | the `log.tsv` rows with that source, one file per source found | duck_hunt `source` |
+
+`log/level/` and `log/source/` list a file for each value in the log, in lower case:
+`log/level/error`, `log/level/warn`. The bare name is TSV.
+
+### 4.3 `README.md`: context for each model
+
+`F@/README.md` and `F@/MODEL/README.md` are generated for the file. They are short (about
+40 lines) and hold only facts about this file:
+
+- What the file is (type, model, size, lines, when it was parsed).
+- Each folder, with its count of units and two or three real paths from this file:
+  `ast/fn/conn.serve`, `ast/type/Server`.
+- How to get other formats: the extensions that this model takes (section 5).
+- How to query: with `--bin`, the `bin/` verbs with one real example each; with
+  `--no-bin`, the query paths (`search/WORDS`, `select/SELECTOR`) with one real example
+  each.
+
+`D/@/README.md` lists the models found under `D`, with file counts, and the folder
+tables and verbs.
+
+A `README.md` is the one place the mount explains itself. An agent that reads it first
+needs no other documentation.
+
+### 4.4 Resolving a key
+
+Inside a kind folder, a key is looked up among that kind only. The short form
+`MODEL/KEY` (no kind folder) looks across every kind of the model. It is not listed;
+it answers a read by name. Both forms give the same bytes for the same unit. ("It may be
+worth having both", Teague, 2026-12-10.)
+
+A key need not be the whole chain. duckeyefs resolves it in this order:
 
 1. **Exact.** A unit whose full chain equals the key.
 2. **Suffix.** Units whose chain ends with `.` + the key (`serve` finds `conn.serve`).
 3. **Part.** Units whose chain holds the key, case ignored (`rc` finds `rc-t-the-reference-counted-smart-pointer`).
 
 The first step with matches decides. One match: the view. Several matches: the view's
-content is a list, one path a line, under the line `# N units match KEY; read one of
-these:`. No match: `ENOENT`.
+content is a list, one path a line, each with its kind folder, under the line `# N units
+match KEY; read one of these:`. No match: `ENOENT`.
 
-The outline prints each unit's shortest key that resolves to it by step 1 or 2.
+Real names win over keys: a lookup of `ast/README.md` or `ast/fn` returns the file or
+folder, never a unit named `README` or `fn`. Such a unit is still found in its kind
+folder.
 
-### 4.3 Format suffix
+The outline's `unit` column prints the kind-folder form, with the shortest key that
+resolves by step 1 or 2: `ast/fn/conn.serve`, `doc/sec/installer-options`.
+
+### 4.5 Format suffix
 
 A unit path may end in `.fmt`. A name can also end in a format word (`Response.json` in
 Python). The rule: if the whole last segment resolves as a key by step 1, it is the key
 and the bare view is returned. Otherwise a trailing known format is taken off, and the
-rest is resolved as the key. So `ast/Response.json` is the method, and
-`ast/Response.json.json` is that method as JSON.
+rest is resolved as the key. So `ast/fn/Response.json` is the method, and
+`ast/fn/Response.json.json` is that method as JSON.
+
+A kind folder lists each unit once, by its bare key. The formats are not listed; a read
+of `KEY.fmt` builds them. (Listing every format would multiply each folder by about six.)
 
 ## 5. Models, file types and formats
 
 | Model | File types in v0.1.0 | Reader | Extension needed |
 |---|---|---|---|
-| `doc` | `.md`, `.markdown`, `.rst`, `.docx`, `.odt`, `.epub` | `read_markdown_blocks`, panduck `read_<fmt>_blocks` | markdown, duck_block_utils; panduck for the last four |
+| `doc` | `.md`, `.markdown`, `.rst`, `.docx`, `.odt`, `.epub` | `read_markdown_blocks`, panduck `read_<fmt>_blocks` | markdown, duck_block_utils; panduck for the last four and for the `doc/` tables |
 | `ast` | the languages sitting_duck reads (`.rs .py .go .js .ts .c .cpp .java` and others) | `duckeye_core::classes::definitions_sql` | sitting_duck |
 | `log` | `.log` | duck_hunt, `auto` then the line pattern `TIME LEVEL source: message` | duck_hunt |
 
@@ -162,14 +254,17 @@ log says which extension was missing.
 Formats. The bare name (no suffix) is always present. Each extra format is the CLI's `-t`
 output for the same selection, so the mount and the CLI give the same bytes.
 
-| View | bare | `.md` | `.txt` | `.html` | `.json` | `.tsv` | source ext |
-|---|---|---|---|---|---|---|---|
-| `doc.FMT` (whole document) | n/a | `-t md` | `-t text` | `-t html` | `-t blocks` | n/a | n/a |
-| `doc/KEY` (one section) | markdown with source line numbers where the file has lines | `-S -t md` | `-S -t text` | `-S -t html` | `-S -t blocks` | n/a | n/a |
-| `ast/KEY` (one definition) | code with file line numbers (`-n`) | heading, kind, line range, fenced code | n/a | n/a | one row: key, kind, start, end, text | n/a | the code, no numbers |
-| `log.FMT` (all entries) | n/a | counts by level and source | n/a | n/a | rows, JSON Lines | rows, with header | n/a |
-| `outline.FMT` | n/a | indented list | n/a | n/a | rows, JSON Lines | rows, with header | n/a |
-| `search/WORDS`, `select/SEL` | hits as text | hits as markdown | n/a | n/a | hits, JSON Lines | n/a | n/a |
+| View | bare | `.md` | `.txt` | `.html` | `.json` | `.tsv` | `.csv` | source ext |
+|---|---|---|---|---|---|---|---|---|
+| `doc.FMT` (whole document) | n/a | `-t md` | `-t text` | `-t html` | `-t blocks` | n/a | n/a | n/a |
+| `doc/sec/KEY` | markdown with source line numbers where the file has lines | `-S -t md` | `-S -t text` | `-S -t html` | `-S -t blocks` | n/a | n/a | n/a |
+| `doc/code/KEY` | code with document line numbers | fenced block with its language | n/a | n/a | one row: key, language, start, end, text | n/a | n/a | `.sh`, `.py`, ...: the code, no numbers |
+| `doc/table/KEY` | TSV with header | markdown table | n/a | n/a | rows, JSON Lines | TSV | CSV | n/a |
+| `ast/KIND/KEY` | code with file line numbers (`-n`) | heading, kind, line range, fenced code | n/a | n/a | one row: key, kind, start, end, text | n/a | n/a | the code, no numbers |
+| `log.FMT` (all entries) | n/a | counts by level and source | n/a | n/a | rows, JSON Lines | rows, with header | n/a | n/a |
+| `log/level/L`, `log/source/S` | TSV with header | n/a | n/a | n/a | rows, JSON Lines | TSV | n/a | n/a |
+| `outline.FMT` | n/a | indented list | n/a | n/a | rows, JSON Lines | rows, with header | n/a | n/a |
+| `search/WORDS`, `select/SEL` | hits as text | hits as markdown | n/a | n/a | hits, JSON Lines | n/a | n/a | n/a |
 
 `.json` on a table means JSON Lines: one object a line. `jq` reads it as a stream.
 
@@ -192,7 +287,7 @@ The same columns as `duckeye -T --tsv`, in the same order, plus `unit`:
 | `end` | int | Last line, inclusive; empty as above |
 | `lines` | int | `end - start + 1`; empty as above |
 | `words_incl_subsections` | int | Words in the section and all its subsections; empty for code |
-| `unit` | text | The path to read for it, relative to the file's companion: `doc/installer-options`, `ast/conn.serve` |
+| `unit` | text | The path to read for it, relative to the file's companion, in the kind-folder form: `doc/sec/installer-options`, `ast/fn/conn.serve` |
 
 The CLI gets the `unit` column too, so both front ends stay the same (`duckeye-core`).
 
@@ -214,32 +309,53 @@ with `--show`, because a glob such as `*.rs@/outline.tsv` lists only shown compa
 companions hidden, which section 3 requires, a folder table is the way to get the same one
 call.
 
-## 7. Search and select
+## 7. The `bin/` verbs (decision D2)
 
-`search/WORDS` returns each block that holds every word, case ignored. In a document a
-block is a paragraph, list item, table or code fence. In code it is a line. Each hit is a
-header line and the block:
+With `--bin` (the default), each companion has `bin/`. The verbs are the interface for
+queries. Each is a short `sh` script that the mount generates for that companion; it runs
+as the caller, not as the mount.
+
+| Verb | Does | Needs |
+|---|---|---|
+| `bin/search WORDS...` | Each block that holds every word, case ignored (below). `-f json` or `-f md` for other formats | nothing; it reads the hidden `search/` path |
+| `bin/select SELECTOR` | Each match of a duckeye CSS selector (`duckeye -Q`), same output form | nothing; it reads the hidden `select/` path |
+| `bin/duckeye ARGS...` | `duckeye ARGS... SOURCE`: the CLI on this file, any flags | `duckeye` on the `PATH` |
+| `bin/duckdb [ARGS...]` | DuckDB with this file attached as database `f`, and `f` first on the search path (below) | `duckdb` on the `PATH` |
+
+**`bin/search` output.** In a document a block is a paragraph, list item, table or code
+fence. In code it is a line. Each hit is a header line and the block:
 
 ```text
-doc/installer-options L3-21:
+doc/sec/installer-options L3-21:
 ...the block's text...
 
-ast/Server.maxHeaderBytes L1033 (unit L1029-1034):
+ast/fn/Server.maxHeaderBytes L1033 (unit L1029-1034):
 1033	return DefaultMaxHeaderBytes
 ```
 
-`select/SELECTOR` returns each match of a duckeye CSS selector (`duckeye -Q`), with the same
-header line. The selector is the file name, so `/` cannot appear in it. Quote it in a shell:
-`cat 'server.go@/select/.func:async'`.
+`bin/select` prints the same header line for each match. `D/@/bin/search` runs over every
+file under `D`, and each header line starts with the file:
+`docs/installation.md@/doc/sec/installer-options L3-21:`.
 
-`D/@/search/WORDS` runs the search over every file under `D`. Header lines then start with
-the file: `docs/installation.md@/doc/installer-options L3-21:`.
+**`bin/duckdb`.** The database `f` holds the same names as the companion's folders:
 
-`search/` and `select/` list as empty folders. Reading a name inside them runs the query.
-Results are cached like any view.
+- For a document, `f` is `ATTACH 'SOURCE' AS f (TYPE panduck, READ_ONLY)`: views `blocks`,
+  `sections`, `code`, `tables`, `links`, `images`, `metadata` and one view per table
+  (panduck's own ATTACH, unchanged).
+- For code, `f` is an in-memory database of views over sitting_duck: `ast` (`read_ast`),
+  `fn`, `type`, `var`, `mod`, `imports`, `outline`.
+- For a log, views `log` (the `log.tsv` rows), `entries` (duck_hunt's own rows) and
+  `outline`.
 
-With `--bin`, `bin/search WORDS...` is `cat "search/$*"` and `bin/select SEL` is
-`cat "select/$1"`. They need no CLI on the machine, unlike the spike's `bin/select`.
+Then `USE f`, so `FROM prices` or `FROM fn WHERE name LIKE 'serve%'` works with no
+prefix. Extra arguments go to `duckdb`, so `bin/duckdb -c 'FROM outline'` runs one query.
+A folder's `D/@/bin/duckdb` is deferred (section 13).
+
+**The query paths.** `search/WORDS` and `select/SELECTOR` are the engines under
+`bin/search` and `bin/select`. They answer a read by name under `--bin` and `--no-bin`,
+and are never listed, so they do not show in the companion. With `--no-bin`, the
+`README.md` names them, which is how an agent with no shell reaches search and select. The
+selector is the file name, so `/` cannot appear in it.
 
 ## 8. Errors
 
@@ -247,11 +363,12 @@ With `--bin`, `bin/search WORDS...` is `cat "search/$*"` and `bin/select SEL` is
 |---|---|
 | Write of any kind | `EROFS` |
 | Unknown view, unknown format for this model, no unit matches | `ENOENT` |
-| Several units match | The view reads as a list of paths (4.2), exit status 0 |
-| The source could not be parsed | `F@/` holds `error.txt` (the reader's message) and `outline.md` saying "could not parse: see error.txt". Other views return `EIO` |
+| Several units match | The view reads as a list of paths (4.4), exit status 0 |
+| The source could not be parsed | `F@/` holds `error.txt` (the reader's message) and `README.md` saying "could not parse: see error.txt". Other views return `EIO` |
 | The needed extension is not loaded | `F@` does not exist; the mount log says which extension |
 | File over `--max-file-mb` | `F@/` holds `error.txt` only |
 | The source changed during a read | The read finishes on the old build; the next lookup gets the new one |
+| `bin/duckeye` or `bin/duckdb` and the program is not on the `PATH` | Not listed. A read by name gets a script that prints which program is missing and exits 127 |
 
 ## 9. Configuration
 
@@ -260,7 +377,8 @@ None in v0.1.0. Options are mount flags (section 3).
 A `.duckeyefs.json` in a folder was proposed (Teague, 2026-12-10) to change which view a
 bare path gives. It is deferred: a path that means different things in different folders
 breaks the guessing that worked in round 5 (8 of 8 first guesses right), and an agent does
-not read a configuration file before it reads a path.
+not read a configuration file before it reads a path. The generated `README.md` (4.3)
+gives the context a configuration file would have given.
 
 ## 10. Performance targets
 
@@ -270,6 +388,7 @@ v0.1.0. Targets are p95 unless the row says otherwise.
 | Measure | Spike | v0.1.0 target |
 |---|---|---|
 | Warm `cat` of a view, process included | 1.30 ms median, 1.75 ms p95 | under 5 ms |
+| `bin/search` warm, process and `sh` included | not measured | under 10 ms |
 | First build of a file under 100 KB | 19 ms median, 149 ms for 82 KB | under 250 ms |
 | First build of a 500-page EPUB | 1.4 s | under 3 s |
 | `grep -r` over the mount, companions hidden, against the source | 15 ms against 5 ms | under 4 times the source |
@@ -277,45 +396,56 @@ v0.1.0. Targets are p95 unless the row says otherwise.
 | Memory after all views of 64 files are built | 199 MB | under `--cache-mb` (256 MB) |
 | Changed file to new view | 1 s | 1 s |
 
+`bin/duckdb` start-up is DuckDB's own (1 to 2 s with extensions) and has no target.
+
 ## 11. Security
 
-- Read-only. No view runs a program, except `bin/` scripts with `--bin`, which only `cat`.
+- Read-only. The mount process runs no program for a read.
+- `bin/` scripts run as the caller who executes them. `bin/search` and `bin/select` only
+  read paths in their companion. `bin/duckeye` and `bin/duckdb` start the caller's own
+  `duckeye` and `duckdb`, which can do anything those programs can (write files, load
+  extensions, use the network). The mount does not limit them; they are the same programs
+  the caller could run without the mount. `--no-bin` removes them.
 - The mount shows the source's own modes and owners for real files. Views take the source
   file's owner, and are readable by those who can read the source.
 - `allow_other` is off unless the FUSE option is passed.
-- No network. Extensions load from the local DuckDB extension folder; `duckeye --init`
-  installs them before the first mount.
+- No network from the mount. Extensions load from the local DuckDB extension folder;
+  `duckeye --init` installs them before the first mount.
 
 ## 12. Acceptance criteria and release gates
 
 Tests in the repo:
 
-- **T1 Golden views.** For each fixture under `fixtures/` (markdown, Rust, Python, Go,
-  DOCX, EPUB, a log), the expected bytes of every view in section 5. Run by `test.sh`.
+- **T1 Golden views.** For each fixture under `fixtures/` (markdown with code blocks and a
+  table, Rust, Python, Go, DOCX, EPUB, a log), the expected bytes of every view in section
+  5 and of each `README.md`. Run by `test.sh`.
 - **T2 CLI parity.** For each fixture, `outline.tsv` equals `duckeye -T --tsv`, `log.tsv`
-  equals `duckeye -f log --tsv`, `search/W` equals `duckeye -s W --blocks`, and each
+  equals `duckeye -f log --tsv`, `bin/search W` equals `duckeye -s W --blocks`, and each
   `doc.FMT` equals `duckeye -t FMT`.
-- **T3 Resolution.** Exact, suffix, part, ambiguous and missing keys, `~2` duplicates and
-  the `Response.json` case.
+- **T3 Resolution.** Exact, suffix, part, ambiguous and missing keys, `~2` duplicates, the
+  `Response.json` case, kind folder against short form, and a unit named `README`.
 - **T4 Mount safety.** Every write call returns `EROFS`; `find` and `grep -r` over the mount
-  see the same entries as over the source; a real file named `x@` wins over a companion.
+  see the same entries as over the source; a real file named `x@` wins over a companion;
+  `--no-bin` lists no `bin/` and the query paths still answer.
 - **T5 Change.** Edit a source file; the new view shows within 1.1 s; no stale view after.
 - **T6 Concurrency.** A 500-page EPUB build does not delay a warm read of another file by
   more than 10 ms.
 - **T7 Performance.** Section 10 targets, scripted from `bench/measure.py`.
+- **T8 Verbs.** `bin/duckdb -c 'FROM outline'` equals `outline.tsv` for each fixture;
+  `doc/table/KEY.tsv` equals `bin/duckdb -c 'FROM KEY'`; a missing `duckdb` gives exit 127.
 
-Gates before the beta is published:
+Gates before the beta is published (decision D3):
 
-- **G1 Read-only agent test.** 8 questions, mount against plain tools, agents with Read and
-  Glob only (no shell), 16 agents. Pass: the mount is right at least as often as plain
-  tools and uses fewer calls. This is the test for user 1 in section 1, and it has not
-  been run.
-- **G2 Repeat round 10 on the v0.1.0 layout**, folder companions instead of `--show`. Pass:
-  calls and right answers no worse than round 10's mount.
+- **G2 Repeat round 10 on the v0.1.0 layout**: hidden companions, folder companions,
+  kind folders, `bin/` verbs, `README.md`. Pass: calls and right answers no worse than
+  round 10's mount (22 calls, 16/16).
 - **G3 CLI parity changes merged:** `unit` column in `-T --tsv`, stack lines joined in
   `-f log --tsv`, `-s --blocks`.
-- **G4** T1 to T7 pass in CI on Linux.
+- **G4** T1 to T8 pass in CI on Linux.
 - **G5** Teague says yes to publishing.
+
+(G1, a test with agents that have Read and Glob only, is dropped by decision D3. The name
+G1 is not used again.)
 
 ## 13. Deferred
 
@@ -324,7 +454,10 @@ Gates before the beta is published:
 | `data` model (CSV, Parquet, JSON, XLSX) | `duckeye -d` and plain tools already read these; no spike test |
 | `transcript` model | Name reserved; no reader or test yet |
 | Whole-file `ast.FMT` | The source is the raw form; no task in the spike needed it |
-| Units in logs (`log/LINE`) | No task needed it; `log.tsv` answered every log question |
+| More `ast` kind folders (`call/`, `try/`, `loop/` ...) | sitting_duck has the classes, but a folder of every call is large and no task needed one; `bin/select .call` covers it |
+| Units in logs (`log/LINE`) | No task needed it; `log.tsv` and `log/level/` answered every log question |
+| `D/@/bin/duckdb` (a folder as a database) | Needs a choice of how many files to attach; no task needed it |
+| A read-only agent test (the old G1) | Dropped by decision D3; worth running before a claim for agents with no shell |
 | HTML (webbed) and PDF | webbed was not built in the spike; PDF has no line model |
 | `.duckeyefs.json` | Section 9 |
 | `F@.ext` short names | Not listed, so no glob matches them; a second name for each view; an agent cannot find them |
@@ -334,28 +467,41 @@ Gates before the beta is published:
 
 ## 14. Versioning
 
-The path grammar (section 4), the table columns (section 6) and the error table (section
-8) are the interface. In 0.x, a minor version may change them and must say so in the
-change log. A patch may not.
+The path grammar (section 4), the kind folder names (4.2), the table columns (section 6),
+the verbs (section 7) and the error table (section 8) are the interface. In 0.x, a minor
+version may change them and must say so in the change log. A patch may not.
 
-## 15. Decisions for Teague
+## 15. Decisions (Teague, 2026-12-10) and open questions
 
-- **D1 Kind folders in code paths.** Spike: `ast/fn/NAME`, `ast/type/NAME`. This draft:
-  `ast/NAME`, with kinds as a column in `outline.tsv` and as filters in `select/.func`.
-  Reason: one rule for documents and code, one less part to guess, and `select/` already
-  covers "only functions".
-- **D2 How search and select are reached.** This draft: `search/` and `select/` paths are
-  the interface, and `bin/` is an option (`--bin`). Reason: a path works for agents with
-  no shell and on `noexec` mounts; a script needs both. Teague preferred `bin/` verbs
-  (2026-12-10).
-- **D3 When to publish.** This draft makes the Read-only agent test (G1) a gate. Without
-  it, the beta has evidence for speed and correctness but no test for the users who have
-  no other route.
+Decided:
+
+- **D1 Kind folders.** Code paths are `ast/fn/KEY` and `ast/type/KEY`. Each model has
+  folders named from its own types (4.2): sitting_duck's semantic classes for code,
+  panduck's ATTACH views for documents, level and source for logs. The short form
+  `MODEL/KEY` also answers (4.4). Each model folder has a `README.md` (4.3).
+- **D2 `bin/` verbs are the interface.** `search/` and `select/` stay as hidden engines.
+  Verbs: `search`, `select`, `duckeye`, `duckdb` (section 7).
+- **D3 One agent gate.** The beta is gated on the round 10 rerun on this layout (G2), not
+  on a read-only agent test.
+- **D4 `--bin` / `--no-bin`.** Default `--bin`. `search/` and `select/` are never listed,
+  under either option ("I don't want search/ or select/ in the mount root", Teague).
+
+Open, for Teague:
+
+- **Q1 `type/` against sitting_duck's `.type`.** In sitting_duck, `.type` selects type
+  *references* (the `TYPE` kind), and classes are `.class`. So `ast/type/Server` and
+  `bin/select '.type#Server'` mean different things. Options: keep `type/` (it reads well
+  for Rust and Go, where the definitions are types); name it `class/` to match the
+  selector; or keep `type/` and add `.type` handling to the selector in duckeye. This
+  draft keeps `type/`.
+- **Q2 Default of `--bin`.** This draft follows D2 and makes `--bin` the default. The cost:
+  on a `noexec` mount, or for an agent with no shell, the default mount has no way to
+  search except paths that are not listed. `--no-bin` names them in `README.md`.
 
 ## 16. Release steps (none done)
 
 1. Move `prototypes/duckeyefs` to `crates/duckeyefs` on `duckeye-core`.
-2. Build sections 3 to 8; pass T1 to T7.
-3. Run G1 and G2; record results in `docs/dev/duckeyefs-results.md`.
+2. Build sections 3 to 8; pass T1 to T8.
+3. Run G2; record results in `docs/dev/duckeyefs-results.md`.
 4. Merge the CLI changes in G3.
 5. Tag `duckeyefs-v0.1.0-beta.1` and publish, only on Teague's yes (G5).

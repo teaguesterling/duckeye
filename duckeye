@@ -760,7 +760,7 @@ init() {
 fs_mount() {
   local verb=$1 dir=${2:-.}
   command -v duckeyefs >/dev/null 2>&1 ||
-    die "--$verb needs duckeyefs, a separate program (Linux, with FUSE); it is not on the PATH" 69
+    die "--$verb needs duckeyefs, a separate program (Linux, with FUSE); it is not on the PATH" 127
   [[ -d $dir ]] || die "--$verb: $dir is not a folder" 66
   if [[ $verb == mount ]]; then
     # Read status whole first: under pipefail an early grep -q exit can fail the pipe.

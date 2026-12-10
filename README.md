@@ -23,6 +23,10 @@ $ duckeye -s photosynthesis wikipedia.zim   # search 19M offline articles
 One bash script. No build step and no runtime beyond `duckdb` — every format is a DuckDB
 extension. `pandoc(1)` is not needed.
 
+## duckeyefs (beta): duckeye views as plain files
+
+duckeyefs is a separate program for Linux, in [`prototypes/duckeyefs/`](prototypes/duckeyefs/). It puts a hidden `.@` folder in each folder, with duckeye's views of each file: outlines, sections, functions and columns, so `cat`, `ls` and coding agents can read them. See the [duckeyefs docs](docs/duckeyefs/index.md).
+
 ## Install & Update
 
 Quick install via `curl`:
@@ -134,8 +138,8 @@ $ duckeye -f data:json events.json          # the same as -d -f json
 ```
 
 `ast:LANG` is duckeye's own sitting_duck route and needs no panduck. `log` reads
-through panduck's format families (a panduck release after v0.15.0) and needs
-duck_hunt, which `duckeye --init` installs. `transcript` needs no panduck: duckeye
+through duck_hunt, with no panduck call. `duckeye --init` and `duckeye --update`
+install duck_hunt; without it `-f log` exits 2. `transcript` needs no panduck: duckeye
 calls quackie_stack directly. quackie_stack is not on the community registry, so build
 it from its repository and install it by hand.
 `-Q` works on `ast` only. An unknown family exits 64 and lists the five.
@@ -187,7 +191,7 @@ Input file paths support glob patterns across document, AST, and raw modes:
 
 ```console
 $ duckeye -T 'src/**/*.py'             # outline all Python files in a directory tree
-# Known issue (v0.27.0): use one file at a time; a glob mixes the outlines.
+# Known issue (v0.28.0): use one file at a time; a glob mixes the outlines.
 $ duckeye -Q '.func' 'src/**/*.rs'      # extract all Rust functions across files
 $ duckeye -d 'data/*.parquet'          # query across parquet shards
 ```
@@ -1008,7 +1012,10 @@ against the libraries, not duckeye:
   serves.
 
   Only that one writer was affected, and the reason is worth knowing — the rule has
-  two halves. **Renderers** (`text`, `ansi`) omit anything that is not body.
+  two halves. **Renderers** (`text`, `ansi`) keep metadata out of the body.
+  `-t text` omits it. The default `ansi` view shows markdown front matter above the
+  body, in its own `---` or `+++` fence and in grey, like a comment, and `-Q
+  'metadata[role=frontmatter]'` prints just its YAML or TOML.
   **Format writers** serialise metadata into the format's own metadata home: `-t md`
   writes a `---` frontmatter fence, `-t html` a non-rendering
   `<script type="application/vnd.frontmatter+yaml">` carrier. Those round-trip

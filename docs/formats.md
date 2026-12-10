@@ -88,9 +88,8 @@ It changes only the family to lower case, so a sub such as `log:regexp:^ERR` kee
 
 `-Q` works on `ast` only. `log` and `transcript` need extra parts:
 
-* `log` needs a panduck with format families, a release after v0.15.0.
-  `duckeye --update` installs the newest one the registry serves.
-* `log` also needs `duck_hunt`, which `duckeye --init` installs.
+* `log` needs `duck_hunt`, which `duckeye --init` and `duckeye --update` install.
+  It needs no panduck.
 * `transcript` needs no panduck. It needs `quackie_stack`. It is not on the community registry, so build it
   from its repository.
 
@@ -121,7 +120,7 @@ $ duckeye -f data:json events.json | cat
 | `64` | `data:FMT` with `-T`, `-S` or `-s` | `duckeye: -f data:json reads rows; it does not combine with -T, -S or -s` |
 | `64` | `data:FMT` with `-D` | `duckeye: -D reads FILE as a document; -f data:json reads rows. Use -f doc:json` |
 | `64` | `doc:FMT` with `-z` or `-Z` | `duckeye: -f doc:html reads a document; -z and -Z summarise data. Use -f data:html` |
-| `2` | The panduck has no format families | ``duckeye: -f log needs a panduck with format families (panduck_reader_families); run `duckeye --update` `` |
+| `2` | `-f log` and duck_hunt is not installed | ``duckeye: -f log needs duck_hunt, which is not installed; run `duckeye --update` `` |
 
 ---
 

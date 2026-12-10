@@ -1,0 +1,17 @@
+q	arm	ok	calls	subtok	ms	note
+3.1	mountD2	1	1	8108	7076	
+3.2	mountD2	1	2	9747	8644	
+3.3	mountD2	1	2	6645	8755	
+3.4	mountD2	1	1	6411	6968	
+3.5	mountD2	1	1	12758	7689	
+3.6	mountD2	1	1	6597	7194	
+3.7	mountD2	1	1	6434	6757	
+3.8	mountD2	1	1	6844	7207	
+5.1	mountD2	1	1	6416	7523	
+5.2	mountD2	1	2	7405	10400	500 ms cap, plus up to 10% jitter
+5.3	mountD2	1	1	6197	7018	
+5.4	mountD2	1	1	6517	6978	
+5.5	mountD2	1	1	7382	7547	
+5.6	mountD2	1	1	7720	8329	used bin/search strong_count, not a section key
+5.7	mountD2	1	1	6267	7241	
+5.8	mountD2	1	1	6829	7120	

@@ -23,6 +23,9 @@ usage: duckeye [OPTION]... [FILE]
 | `-T` | `--toc` | Print table of contents / outline, indented by level |
 | `-S` | `--section NAME`| Print only the section whose heading matches NAME |
 | `-s` | `--search TEXT` | Search and print only innermost sections matching TEXT |
+| `-T --tsv` | `FILE...` | One outline table over many files, for awk and sort: `file kind level name start end lines words_incl_subsections` (headings carry words, definitions carry lines). `--jsonl` gives one JSON object a row |
+| `-s WORDS --blocks` | `FILE...` | Only the matching block (paragraph, list, code fence) with its heading, or each matching code line with its definition and line range. Every word must be in the block, in any case. With more than one FILE, each hit starts with the file name. At most 60 hits; no match exits 1 |
+| `-f log --tsv` | `FILE...` | One log table over many files, one row per entry: `file line time level source message`, through duck_hunt. `-f log:FORMAT` picks a duck_hunt format; `--jsonl` gives one JSON object a row |
 | `-Q` | `--select SEL` | Query by CSS selector — code (`.func`, `.class#Name`) or documents (`heading`, `h2`, `li`, `code[language=sh]`). In YAML and JSON, `#key` picks a key (`#strength`) |
 | `-F` | `--find QUERY` | **Experimental.** Natural language query compiled to ASTCSS or document selector. Its flags, settings and requests can change |
 | `-R` | `--rank EXPR` | **Experimental.** Re-rank matching sections or code blocks with a cross-encoder. Its flags, settings and requests can change |
@@ -88,5 +91,5 @@ The old socket, `DUCKEYE_LLM_API` and `DUCKEYE_TIINY_HOST` settings are gone. Wi
 |---|---|
 | `0` | Success |
 | `1` | General error (no section match, unreadable file, SQL error) |
-| `2` | Unsupported format, or a needed extension does not load or is too old (for example `-f log` with panduck v0.15.0) |
+| `2` | Unsupported format, or a needed extension does not load or is too old (for example `-f log` without duck_hunt) |
 | `64` | Command line usage error (invalid flag or argument) |

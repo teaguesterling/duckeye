@@ -1,0 +1,121 @@
+order_id,date,region,product,rep,qty,unit_price,discount_pct,note
+1001,2026-03-24,North,Widget,Eli Novak,10,19.99,0,
+1002,2026-05-30,South,Widget,Ana Ruiz,4,49.0,5,rush order
+1003,2026-01-18,West,Widget,Eli Novak,16,4.99,0,
+1004,2026-06-11,West,Widget,Ben Okafor,38,4.99,10,
+1005,2026-02-04,South,Thingamajig,Ana Ruiz,19,19.99,0,returned
+1006,2026-05-24,South,Gizmo,Ana Ruiz,12,4.99,15,returned
+1007,2026-01-17,South,Doohickey,Fay Osei,37,4.99,5,returned
+1008,2026-03-22,West,Gizmo,Chen Wei,30,49.0,0,
+1009,2026-06-28,East,Thingamajig,Dara Kim,16,4.99,15,
+1010,2026-04-25,North,Widget,Eli Novak,19,49.0,0,rush order
+1011,2026-03-29,West,Widget,Fay Osei,10,19.99,10,
+1012,2026-05-27,East,Thingamajig,Dara Kim,21,12.0,5,returned
+1013,2026-01-18,West,Widget,Ana Ruiz,6,12.0,15,gift wrap
+1014,2026-03-21,East,Doohickey,Fay Osei,37,19.99,0,
+1015,2026-04-29,North,Doohickey,Ana Ruiz,23,9.5,0,
+1016,2026-02-03,West,Doohickey,Ana Ruiz,16,19.99,5,
+1017,2026-04-13,South,Doohickey,Eli Novak,36,12.0,15,
+1018,2026-04-17,South,Gadget,Ana Ruiz,23,19.99,0,
+1019,2026-03-01,West,Thingamajig,Ben Okafor,15,4.99,0,
+1020,2026-01-02,East,Thingamajig,Eli Novak,10,19.99,0,
+1021,2026-06-26,North,Doohickey,Fay Osei,33,49.0,10,backorder
+1022,2026-04-11,West,Widget,Dara Kim,26,19.99,5,gift wrap
+1023,2026-01-16,South,Doohickey,Ben Okafor,13,4.99,0,
+1024,2026-06-03,North,Thingamajig,Ben Okafor,4,4.99,0,returned
+1025,2026-04-04,North,Gadget,Eli Novak,40,4.99,0,rush order
+1026,2026-06-12,East,Doohickey,Ana Ruiz,17,12.0,5,
+1027,2026-04-30,East,Widget,Ben Okafor,31,19.99,15,
+1028,2026-03-29,South,Thingamajig,Ana Ruiz,17,19.99,10,
+1029,2026-04-03,North,Thingamajig,Chen Wei,10,49.0,0,gift wrap
+1030,2026-06-28,East,Gadget,Chen Wei,17,49.0,0,backorder
+1031,2026-05-17,East,Gadget,Eli Novak,35,49.0,0,backorder
+1032,2026-03-03,South,Thingamajig,Dara Kim,26,9.5,15,
+1033,2026-01-08,West,Gizmo,Ben Okafor,2,12.0,10,gift wrap
+1034,2026-03-30,East,Widget,Ben Okafor,29,12.0,0,
+1035,2026-05-01,South,Doohickey,Eli Novak,13,12.0,0,returned
+1036,2026-05-03,North,Doohickey,Fay Osei,23,4.99,0,backorder
+1037,2026-05-03,East,Widget,Fay Osei,12,19.99,5,rush order
+1038,2026-04-13,South,Gadget,Ana Ruiz,6,9.5,10,
+1039,2026-04-30,West,Gizmo,Ben Okafor,10,49.0,10,returned
+1040,2026-02-03,North,Thingamajig,Fay Osei,2,4.99,5,
+1041,2026-02-19,East,Gadget,Chen Wei,14,4.99,0,returned
+1042,2026-05-31,West,Gadget,Ana Ruiz,21,12.0,0,customer asked for invoice in EUR
+1043,2026-04-28,West,Thingamajig,Ben Okafor,38,49.0,0,returned
+1044,2026-05-15,West,Gadget,Eli Novak,33,4.99,0,
+1045,2026-02-14,North,Thingamajig,Ana Ruiz,10,19.99,15,
+1046,2026-05-13,West,Widget,Eli Novak,34,49.0,0,
+1047,2026-02-18,North,Thingamajig,Dara Kim,18,4.99,0,returned
+1048,2026-01-17,South,Gizmo,Dara Kim,29,12.0,10,returned
+1049,2026-05-03,East,Thingamajig,Ben Okafor,33,9.5,5,backorder
+1050,2026-02-05,West,Doohickey,Chen Wei,27,4.99,15,
+1051,2026-03-03,South,Gizmo,Ana Ruiz,28,4.99,0,backorder
+1052,2026-06-14,East,Gadget,Dara Kim,24,9.5,15,
+1053,2026-01-25,South,Gadget,Ben Okafor,26,19.99,5,gift wrap
+1054,2026-05-12,West,Gadget,Chen Wei,26,12.0,0,
+1055,2026-04-04,West,Doohickey,Fay Osei,2,12.0,5,
+1056,2026-03-26,East,Thingamajig,Ana Ruiz,34,49.0,0,
+1057,2026-01-27,East,Widget,Ben Okafor,6,12.0,0,
+1058,2026-04-19,South,Thingamajig,Eli Novak,17,19.99,5,returned
+1059,2026-06-29,East,Widget,Fay Osei,21,4.99,5,
+1060,2026-01-19,North,Gizmo,Ana Ruiz,18,4.99,0,returned
+1061,2026-01-18,West,Widget,Chen Wei,17,4.99,5,returned
+1062,2026-03-10,North,Thingamajig,Fay Osei,40,9.5,0,
+1063,2026-02-11,South,Gadget,Chen Wei,17,4.99,0,gift wrap
+1064,2026-05-16,West,Thingamajig,Fay Osei,14,12.0,0,
+1065,2026-03-30,North,Widget,Ana Ruiz,2,12.0,10,gift wrap
+1066,2026-05-22,West,Gadget,Dara Kim,13,49.0,15,
+1067,2026-06-16,West,Thingamajig,Chen Wei,28,19.99,0,gift wrap
+1068,2026-02-28,South,Doohickey,Chen Wei,22,9.5,0,
+1069,2026-01-04,West,Gadget,Ana Ruiz,5,12.0,15,
+1070,2026-04-08,South,Gizmo,Ana Ruiz,33,12.0,0,rush order
+1071,2026-02-10,North,Gizmo,Chen Wei,18,19.99,10,
+1072,2026-03-24,East,Gadget,Chen Wei,16,4.99,0,
+1073,2026-03-27,West,Gizmo,Eli Novak,25,4.99,0,gift wrap
+1074,2026-03-05,North,Gizmo,Ana Ruiz,33,4.99,5,
+1075,2026-05-31,North,Gizmo,Chen Wei,3,19.99,0,gift wrap
+1076,2026-01-22,South,Thingamajig,Dara Kim,38,49.0,0,backorder
+1077,2026-05-07,South,Widget,Fay Osei,10,12.0,15,returned
+1078,2026-04-20,North,Thingamajig,Fay Osei,500,9.5,15,"bulk order, approved by J. Park"
+1079,2026-06-14,North,Widget,Ben Okafor,15,4.99,0,gift wrap
+1080,2026-01-27,North,Widget,Fay Osei,25,19.99,15,returned
+1081,2026-03-04,North,Doohickey,Ana Ruiz,32,12.0,10,gift wrap
+1082,2026-05-18,North,Doohickey,Chen Wei,6,49.0,0,backorder
+1083,2026-03-09,South,Doohickey,Dara Kim,16,9.5,5,backorder
+1084,2026-01-20,North,Thingamajig,Fay Osei,31,12.0,0,gift wrap
+1085,2026-01-20,East,Gizmo,Fay Osei,39,9.5,15,gift wrap
+1086,2026-03-19,South,Widget,Dara Kim,40,49.0,5,
+1087,2026-03-10,West,Gizmo,Fay Osei,7,9.5,0,returned
+1088,2026-04-29,North,Thingamajig,Ben Okafor,30,19.99,0,
+1089,2026-05-02,West,Widget,Eli Novak,2,12.0,0,rush order
+1090,2026-04-10,North,Thingamajig,Ana Ruiz,14,9.5,15,
+1091,2026-05-15,South,Thingamajig,Fay Osei,17,,0,returned
+1092,2026-01-29,West,Doohickey,Dara Kim,24,9.5,0,
+1093,2026-01-01,West,Gizmo,Fay Osei,32,19.99,5,
+1094,2026-03-30,North,Gizmo,Ana Ruiz,25,12.0,0,
+1095,2026-04-12,North,Gizmo,Chen Wei,8,9.5,0,
+1096,2026-04-11,North,Gizmo,Dara Kim,25,49.0,0,backorder
+1097,2026-01-13,North,Gizmo,Fay Osei,18,4.99,0,
+1098,2026-03-10,East,Gadget,Chen Wei,28,49.0,5,backorder
+1099,2026-01-08,South,Widget,Ana Ruiz,26,49.0,5,gift wrap
+1100,2026-04-26,East,Doohickey,Ana Ruiz,40,9.5,0,returned
+1101,2026-02-13,East,Gizmo,Chen Wei,31,19.99,15,
+1102,2026-06-17,South,Gizmo,Dara Kim,17,19.99,15,returned
+1103,2026-04-11,South,Widget,Ben Okafor,8,9.5,5,returned
+1104,2026-05-21,East,Doohickey,Dara Kim,15,19.99,10,
+1105,2026-02-19,South,Gizmo,Eli Novak,16,4.99,0,
+1106,2026-03-03,South,Widget,Fay Osei,24,12.0,5,backorder
+1107,2026-04-09,South,Doohickey,Chen Wei,27,49.0,0,
+1108,2026-05-08,East,Gadget,Fay Osei,18,49.0,10,returned
+1109,2026-06-11,East,Gadget,Dara Kim,14,4.99,15,rush order
+1110,2026-04-25,North,Gadget,Ana Ruiz,28,12.0,15,rush order
+1111,2026-05-02,North,Widget,Dara Kim,38,19.99,10,backorder
+1112,2026-04-30,North,Gadget,Ben Okafor,29,9.5,10,
+1113,2026-06-24,North,Thingamajig,Ana Ruiz,7,19.99,0,
+1114,2026-03-01,East,Gadget,Fay Osei,37,4.99,10,
+1115,2026-06-12,North,Widget,Chen Wei,28,4.99,10,returned
+1116,2026-02-19,South,Thingamajig,Ana Ruiz,25,12.0,10,
+1117,2026-03-19,East,Gadget,Dara Kim,30,12.0,0,returned
+1118,2026-05-21,West,Gizmo,Ana Ruiz,16,4.99,0,
+1119,2026-05-08,East,Gadget,Fay Osei,27,4.99,0,rush order
+1120,2026-02-28,East,Doohickey,Chen Wei,32,4.99,5,gift wrap

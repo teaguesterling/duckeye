@@ -9,6 +9,18 @@ duckeyefs unlink SRC
 duckeyefs status
 ```
 
+The short way, from the `duckeye` CLI:
+
+```sh
+duckeye --mount [DIR]      # DIR defaults to .; starts the server if needed, then links
+duckeye --unmount [DIR]    # removes the links; the server keeps running
+eyesup [DIR]               # optional short name for duckeye --mount
+eyesup -d [DIR]            # optional short name for duckeye --unmount
+```
+
+`install.sh` adds `eyesup` only if you ask. `--mount-standalone` and `--mount-shared`
+are planned for a later version.
+
 `serve` starts one server for your user at `$XDG_RUNTIME_DIR/duckeyefs`
 (`/run/user/UID/duckeyefs`). `link` puts a symbolic link in each folder of `SRC`:
 

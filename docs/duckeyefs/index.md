@@ -24,7 +24,7 @@ CLI's columns, and a pipeline works on either.
 
 | Mode | Command | Use it for |
 |---|---|---|
-| Linked | `duckeyefs serve`, then `duckeyefs link ~/proj` | Your own projects. `.@` appears in the real folders, and the files stay editable |
+| Linked | `duckeye --mount` in the project (or `duckeyefs serve`, then `duckeyefs link ~/proj`) | Your own projects. `.@` appears in the real folders, and the files stay editable |
 | Mount | `duckeyefs ~/proj ~/mnt/proj` | Containers and remote hosts, or a read-only copy for an agent |
 
 Both modes give the same bytes for every view. See [Modes and safety](modes.md).
@@ -32,10 +32,10 @@ Both modes give the same bytes for every view. See [Modes and safety](modes.md).
 ## Quick start
 
 ```sh
-duckeyefs serve
-duckeyefs link ~/proj
 cd ~/proj
+duckeye --mount           # starts the server if needed, and links every folder here
 cat .@/README.md          # what is here, with real paths from your files
+duckeye --unmount         # takes the links out again
 ```
 
 Each companion folder has a `README.md` that lists its folders, with two or three real

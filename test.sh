@@ -3351,7 +3351,8 @@ git init -q --bare "$up/origin.git"
 git clone -q "$up/origin.git" "$up/seed" 2>/dev/null
 cp "$SCRIPT" "$up/seed/duckeye"; cp install.sh "$up/seed/install.sh"
 [[ -f skills/duckeye/SKILL.md ]] && { mkdir -p "$up/seed/skills/duckeye"
-  cp skills/duckeye/SKILL.md "$up/seed/skills/duckeye/SKILL.md"; }
+  cp skills/duckeye/SKILL.md "$up/seed/skills/duckeye/SKILL.md"
+  cp skills/duckeye/reference.md "$up/seed/skills/duckeye/reference.md"; }
 git -C "$up/seed" -c user.email=t@example.com -c user.name=t add -A >/dev/null 2>&1
 git -C "$up/seed" -c user.email=t@example.com -c user.name=t commit -qm seed >/dev/null 2>&1
 git -C "$up/seed" push -q origin HEAD:refs/heads/main >/dev/null 2>&1

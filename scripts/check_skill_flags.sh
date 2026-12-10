@@ -42,6 +42,10 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DUCKEYE="${DUCKEYE_BIN:-$ROOT/duckeye}"
 SKILL="${DUCKEYE_SKILL:-$ROOT/skills/duckeye/SKILL.md}"
+# The skill is two files: a short SKILL.md that every agent reads, and reference.md beside it
+# that an agent opens when it needs more. A flag counts as documented when EITHER file names it,
+# and a flag either file tells an agent to use must exist. A DUCKEYE_SKILL given by hand is
+# checked alone, so the check can still be pointed at a single shipped copy.
 
 # Flags that need no mention in the skill, each with the reason it is exempt. An exemption is a
 # decision; a flag absent from both this list and the skill is a finding.
@@ -150,6 +154,11 @@ if [[ ${1-} == --self-test ]]; then
 fi
 
 [[ -f $SKILL ]] || { printf 'check_skill_flags: no skill at %s\n' "$SKILL"; exit 2; }
+if [[ -z ${DUCKEYE_SKILL-} && -f $ROOT/skills/duckeye/reference.md ]]; then
+  combined="$(mktemp)"; trap 'rm -f "$combined"' EXIT
+  cat "$SKILL" "$ROOT/skills/duckeye/reference.md" > "$combined"
+  SKILL=$combined
+fi
 if check "$SKILL" "check_skill_flags"; then
   printf 'check_skill_flags: every flag the skill uses is defined by --help, and every flag --help defines is documented (%d flag(s), %d exempt)\n' \
          "$(help_flags | wc -l)" "${#EXEMPT[@]}"

@@ -101,10 +101,12 @@ if [[ ! -x $bin_src || ! -f $skill_md ]]; then
       curl -fsSL "$repo_raw/duckeye" -o "$dl_tmp/duckeye" || die "failed to download duckeye"
       mkdir -p "$dl_tmp/skills/duckeye"
       curl -fsSL "$repo_raw/skills/duckeye/SKILL.md" -o "$dl_tmp/skills/duckeye/SKILL.md" || die "failed to download SKILL.md"
+      curl -fsSL "$repo_raw/skills/duckeye/reference.md" -o "$dl_tmp/skills/duckeye/reference.md" || die "failed to download reference.md"
     elif command -v wget >/dev/null; then
       wget -q "$repo_raw/duckeye" -O "$dl_tmp/duckeye" || die "failed to download duckeye"
       mkdir -p "$dl_tmp/skills/duckeye"
       wget -q "$repo_raw/skills/duckeye/SKILL.md" -O "$dl_tmp/skills/duckeye/SKILL.md" || die "failed to download SKILL.md"
+      wget -q "$repo_raw/skills/duckeye/reference.md" -O "$dl_tmp/skills/duckeye/reference.md" || die "failed to download reference.md"
     else
       die "curl or wget is required to download duckeye"
     fi
@@ -268,6 +270,7 @@ for i in "${!skill_labels[@]}"; do
   if [[ $is_remote == yes ]]; then
     if [[ $label == agy ]]; then
       copy_file "$skill_md" "$dst/SKILL.md" "$label"
+      copy_file "$skill_dir/reference.md" "$dst/reference.md" "$label"
     else
       copy_file "$skill_md" "$dst" "$label"
     fi

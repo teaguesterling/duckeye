@@ -31,6 +31,11 @@ duckeye -s "photosynthesis" wikipedia.zim -l 5
 duckeye -S "Chlorophyll" wikipedia.zim
 ```
 
+!!! tip "New: duckeyefs (beta)"
+    duckeyefs shows duckeye's views (outlines, sections, functions, columns) as plain
+    files in a hidden `.@` folder, so `cat`, `ls` and coding agents can read them. It is a
+    separate program for Linux. See [duckeyefs (beta)](duckeyefs/index.md).
+
 ---
 
 ## Why DuckEye?

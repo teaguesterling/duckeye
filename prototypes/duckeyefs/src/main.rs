@@ -3023,6 +3023,8 @@ fn cmd_status() {
 }
 
 fn main() {
+    // A closed pipe (status | head) ends the program quietly, as other Unix tools do.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("serve") => cmd_serve(parse(&args[1..])),

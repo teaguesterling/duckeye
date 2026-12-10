@@ -31,6 +31,7 @@ duckeye -d FILE                  # data files and a document's blocks as rows
 - A short file: read it whole. That is one call, not two.
 - DOCX, EPUB, ODT, PDF, HTML, notebooks: same flags. `-P 3-5` picks PDF pages.
 - `-S` and `-s` exit 1 when nothing matches.
+- `-T` is already plain text and takes no `-t`.
 
 Everything else (data modes, tables as data, ZIM, `-F`/`-R`, style sheets, environment
 variables) is in `reference.md` beside this file, and in `duckeye --help`.

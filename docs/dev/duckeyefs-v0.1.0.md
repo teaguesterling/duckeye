@@ -590,7 +590,9 @@ Gates before the beta is published (decision D3):
   `-f log --tsv`, `-s --blocks`, and `duckeye-core` opens `.yaml` and `.yml` as data with
   `read_yaml` (today `reader.rs` gives them sitting_duck's `yaml` language).
 - **G4** T1 to T8 pass in CI on Linux.
-- **G5** Teague says yes to publishing.
+- **G5** Teague says yes to publishing. Given 2026-12-10 ("Publish when ready"), on condition
+  that G2 to G4 pass. Before anything goes out, he sees what is published and where, and
+  confirms that step.
 
 (G1, a test with agents that have Read and Glob only, is dropped by decision D3. The name
 G1 is not used again.)

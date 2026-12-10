@@ -648,6 +648,27 @@ G1 is not used again.)
 | macOS (macFUSE, FUSE-T) and Windows (WinFsp) | Linux first |
 | Search ranking (`-R`) and natural language (`-F`) | They call a network service |
 
+### 13.1 Later: one process for every folder (proposal)
+
+Teague asked on 2026-12-10 for one `duckeyefs` process that serves every folder and puts
+`.@` in each. v0.1.0 already serves every folder under `SRC` from one process, but only
+inside `MNT`. Four ways to go further were compared; the tests ran on Linux 6.18 with the
+scratch fuser 0.15.1 mount used for section 3.
+
+| Option | How | Cost and risk |
+|---|---|---|
+| A. One mount per source (v0.1.0) | `duckeyefs SRC MNT`; `.@` in every folder of `MNT` | Agents work in `MNT` and edit in `SRC`. One process can hold several mounts |
+| B. Mirror of `/` | One daemon per user at `$XDG_RUNTIME_DIR/duckeyefs`: `root/` mirrors `/` with a `.@` link in each folder, `companions/` serves the views by absolute path | Every `stat`, `readdir` and `open` goes through the daemon. FUSE passthrough removes the read cost, but needs Linux 6.9 or later and `CAP_SYS_ADMIN` for its backing-file call, and fuser 0.15.1 has no passthrough (checked). Must run as the user, never with `allow_other` (as root it would let any user read any file). Must hide its own mount point (a loop) and skip `/proc`, `/sys`, `/dev`, network and other FUSE mounts. `/run` is owned by root, so the path is `$XDG_RUNTIME_DIR` |
+| C. Mount over the source | `duckeyefs --over SRC`: the daemon opens `SRC` before it mounts on `SRC` | Tested: the daemon still reads the hidden source through the open folder. But the folder is read-only while mounted, so editors and builds there fail. Usable only with a write passthrough, which is outside v0.1.0 (section 2) |
+| D. Linked companions | One companion-only daemon per user at `$XDG_RUNTIME_DIR/duckeyefs/ABS/PATH/`; `duckeyefs link SRC` writes a real `.@` link in each folder of `SRC` to that folder's companions; `duckeyefs unlink SRC` removes them | Tested in a real folder: `grep -r` skips `.@`, `cat docs/.@/a.rs/outline.tsv` works, the files stay editable, and a stopped daemon leaves the link dangling (`No such file or directory`). It writes one link per folder into the user's tree; new folders need `link` again or a watcher; Git shows `.@` as untracked unless `.@` is in an exclude file; a container that mounts only the project sees dangling links |
+
+Proposal: keep A for v0.1.0. D gives `.@` in every real folder from one process at the
+lowest cost, because only the companion views go through FUSE; the source keeps native
+reads and writes, needs no passthrough and no mirror of `/`. B and C put every file
+operation, or every write, behind the daemon to get the same result. D needs its own
+spike: `link`, `unlink`, a watcher for new folders, Git excludes, and T4's tool checks on
+linked folders. Not decided; Teague's answer goes in section 15.
+
 ## 14. Versioning
 
 The path grammar (section 4), the kind folder names (4.2), the table columns (section 6),

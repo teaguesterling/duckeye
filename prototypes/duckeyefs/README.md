@@ -14,22 +14,22 @@ crates/duckeye-app/src/lib.rs@/functions/AppState.new.rs   one definition's sour
 
 ## Verdict
 
-Shelve it. The review's rule was to stop unless the mount is at least 20% better than the
-CLI on calls or tokens with the same right answers. It is about 5% better on tokens and
-worse on calls.
+Shelve it. The third round settled it: once each agent was told to search first and read
+only what it needs, plain file tools did best, and the mount was 14% behind them.
 
 - **The mechanics work and are fast.** A warm `cat` of a view takes 1 to 1.3 ms. The kill
-  line was 100 ms. DOCX and EPUB work through panduck with the same SQL as markdown.
-- **Agents: all 27 answers were right in every arm.** Over 9 tasks, the mount used the
-  fewest tokens: about 5% fewer than the CLI with its skill, and 0 to 10% fewer than plain
-  file reads. Plain reads made the fewest calls (1 per task).
-- **Most of the mount's lead over the CLI is the skill.** The CLI agents read the 19 KB
-  skill first, about 5k tokens. In a long session that cost is paid once, so the gap would
-  shrink.
-- **Documents were not the win the plan expected.** Plain agents read each DOCX and EPUB
-  in one call, and used about the same tokens as the mount. These test documents are short
-  (10 to 40 KB). A large book, where one read cannot hold the whole file, is the one case
-  left untested that could still favour structure.
+  line was 100 ms. DOCX and EPUB work through panduck with the same SQL as markdown, and a
+  whole 500-page book builds in 1.4 s.
+- **Rounds 1 and 2 flattered the mount.** Every agent carries a fixed prompt of about
+  152k tokens (measured with an agent that does nothing). Taking that out, round 2 read
+  128k tokens of content with plain files, 64k through the mount and 143k with the CLI.
+  But the plain agents had no hint and read whole files. That was the main waste.
+- **Round 3 (tuned prompts, mixed files): plain 45k, mount 51k, CLI 59k** content tokens
+  over 8 tasks, all answers right. Plain agents grep for a term, then read 20 lines. The
+  mount's outlines cost more than that grep.
+- **The tuning mattered more than the tool.** "Grep first, then read only those lines"
+  cut plain agents' content by about 80% on large Rust files. A 1 KB cheat sheet in place
+  of the 19 KB skill cut the CLI's by about 45%.
 
 ## What was built
 
@@ -134,6 +134,75 @@ from round 1. The CLI questions for those rows were reworded slightly, so compar
 roughly. The CLI's 6 calls on DOC_CAP were partly this build's fault: `-f lines` needs the
 `read_lines` extension, which was not built here.
 
+### Agent A/B, round 3: tuned prompts and mixed files
+
+What round 2 wasted, found from the sizes of what each arm read (no transcripts here):
+
+- The CLI agents read the 19 KB skill (about 5k tokens) before a 5 KB file.
+- Plain agents read whole files, 82 KB for one struct.
+- Mount outlines were long. Each line carried a markdown link or a file path. For the
+  Rust book the outline was 45 KB.
+- On short files, outline then section is two reads where one would do.
+
+The tuning, the same for every task:
+
+- Plain: "Grep -n first, then Read only the lines you need. DOCX and EPUB are zip files of
+  XML." Bash allowed, no duckeye.
+- Mount: `DUCKEYEFS_COMPACT=1` (section files are `sections/NNN.md`, an outline line has no
+  link: the Rust book outline drops from 45 KB to 20 KB), and "read short files whole, grep
+  the outline or `as/md` of long ones". Read-only shell allowed (see below).
+- CLI: a 1 KB cheat sheet (`-T`, `-S`, `-s`, `-Q`, `-t md`) in place of the skill.
+
+New files: The Rust Programming Language as one EPUB (460 KB) and one DOCX (540 KB), made
+with pandoc from rust-lang/book; CPython's `argparse.py` (2,981 lines); Go's
+`net/http/server.go` (4,574 lines); and a folder mixing all of them with markdown.
+
+Content tokens are the subagent's total minus 151,840 (the do-nothing agent). Cells are
+calls / content tokens.
+
+| Task | File | Plain | Mount | CLI |
+|---|---|---|---|---|
+| Rc<T> and threads | rust-book.epub | 3 / 7,304 | 2 / 5,957 | 1 / 7,591 |
+| ownership rules | rust-book.docx | 1 / 4,807 | 1 / 5,850 | 1 / 5,922 |
+| ArgumentParser defaults | argparse.py | 2 / 4,837 | 1 / 5,648 | 1 / 5,278 |
+| DefaultMaxHeaderBytes | server.go | 2 / 5,081 | 2 / 5,152 | 1 / 4,892 |
+| which file explains `?` | mixed folder | 1 / 7,580 | 2 / 8,987 | 4 / 14,043 |
+| install flag | installation.md | 1 / 4,671 | 3 / 5,224 | 1 / 5,079 |
+| DOC_CAP | reader.rs | 1 / 5,293 | 2 / 8,059 | 6 / 10,606 |
+| AppState fields | lib.rs | 1 / 5,413 | 2 / 6,617 | 1 / 5,678 |
+| **Total** | | **11 / 44,986** | **15 / 51,494** | **16 / 59,089** |
+
+Same three tasks before and after tuning (content tokens):
+
+| Task | Plain | Mount | CLI |
+|---|---|---|---|
+| install flag | 7,044 → 4,671 | 5,322 → 5,224 | 14,119 → 5,079 |
+| DOC_CAP | 24,596 → 5,293 | 9,114 → 8,059 | 19,490 → 10,606 |
+| AppState fields | 26,891 → 5,413 | 9,144 → 6,617 | 14,613 → 5,678 |
+
+Notes on round 3:
+
+- The mount agents first had no shell. Agents here have no Grep tool, so a mount agent
+  could not search, and the folder task failed ("which file explains `?`"). The table uses
+  a rerun with a read-only shell for the epub, docx, go and folder tasks. The python task
+  is from the no-shell run.
+- The mount prompt is about 200 tokens longer than the plain one. That is in its numbers.
+- The CLI listed the 9 fields of AppState right but called them 10.
+- About 4.5k tokens of "content" is the same in every arm (the question, one tool call,
+  the answer), so the floor for a one-call task is about 4.5k.
+
+Things found in duckeye along the way, worth fixing whatever happens to the mount:
+
+1. The skill is 19 KB. A fresh agent pays about 5k tokens for it before it reads anything.
+   A short cheat sheet did the same job here.
+2. `-Q '.func#x' -t md` on code prints only the front matter (file, counts), not the code.
+3. `-s` and `-Q` on a Rust `const` drop its doc comment. The agent had to print the file
+   with line numbers to see it.
+4. DOCX output keeps Word paragraph styles as `::: {.body-text}` divs (see above).
+5. panduck refuses a whole EPUB when one chapter is not well-formed XML. Pandoc wrote such
+   an EPUB from the Rust book's raw HTML; 22 of 26 chapters failed a strict parse. Readers
+   such as e-book apps are lenient, so real-world EPUBs will hit this.
+
 ## Limits of this spike
 
 - extensions.duckdb.org and community-extensions.duckdb.org are blocked from this
@@ -143,19 +212,17 @@ roughly. The CLI's 6 calls on DOC_CAP were partly this build's fault: `-f lines`
   source (yyjson is DuckDB's own copy). webbed (HTML) and read_lines were not built.
 - The DOCX and EPUB files were made by pandoc from this repo's markdown docs, so they are
   short and cleanly styled. Real Word files will be longer and messier.
-- Nine tasks, one run each, files named in the question. `ls`-style discovery was not
-  tested. A task that does not name the file would favour the plain arm's Grep.
+- 17 tasks over three rounds, one run each. Only one task asked the agent to find the
+  file. Real sessions ask many questions per agent, which spreads the fixed costs.
 - Single-threaded FUSE session: one slow parse blocks every other request on the mount.
 
 ## Next steps
 
-1. One test could still change the verdict: a large book (hundreds of pages) where one
-   Read cannot hold the whole file. If the mount does not clearly win there, drop it.
-2. Whatever happens to the mount: strip Word paragraph styles from DOCX markdown output.
-   It costs tokens in the CLI too.
-3. If the mount is ever revived: threads (or a parse queue), a size limit per file,
-   `q/<selector>`, and moving the view builders into `duckeye-core` so the mount is a thin
-   front end over the same SQL.
+1. Stop work on the mount.
+2. Ship a short cheat-sheet form of the duckeye skill, and fix items 2 to 5 in the list
+   above. These help every agent that uses duckeye.
+3. Put "search first, then read only what you need" in agent prompts that read large
+   files. In this test it saved more than any tool did.
 
 ## Build and run
 
@@ -163,6 +230,7 @@ roughly. The CLI's 6 calls on DOC_CAP were partly this build's fault: `-f lines`
 export DUCKDB_LIB_DIR=... DUCKDB_INCLUDE_DIR=... LD_LIBRARY_PATH=...   # libduckdb 2.0 with the extensions
 cargo build --release   # libduckdb with panduck linked in, for DOCX/EPUB
 DUCKEYEFS_LOG=1 target/release/duckeyefs SOURCE MOUNTPOINT   # --show lists the F@ folders
+DUCKEYEFS_COMPACT=1 target/release/duckeyefs SOURCE MOUNTPOINT   # short outlines, sections/NNN.md
 python3 bench/measure.py MOUNTPOINT SOURCE
 umount MOUNTPOINT
 ```

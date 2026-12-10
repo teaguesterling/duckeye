@@ -149,17 +149,25 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<BTreeMap<Strin
     for (n, title, level, md) in rows {
         let file = if n == 0 {
             format!("{:0width$}-top.md", 0)
+        } else if compact() {
+            format!("{:0width$}.md", n)
         } else {
             unique(format!("{:0width$}-{}.md", n, slug(&title)), &mut used)
         };
         if n > 0 {
             let indent = "  ".repeat((level.max(1) - 1) as usize);
-            outline += &format!("{indent}- [{title}](sections/{file})\n");
+            if compact() {
+                outline += &format!("{indent}{:0width$} {title}\n", n);
+            } else {
+                outline += &format!("{indent}- [{title}](sections/{file})\n");
+            }
         }
         files.insert(format!("sections/{file}"), md.unwrap_or_default().into_bytes());
     }
     if outline.is_empty() {
         outline = "(no headings)\n".into();
+    } else if compact() {
+        outline = format!("Open sections/NNN.md for heading NNN and everything under it.\n{outline}");
     }
     files.insert("outline.md".into(), outline.into_bytes());
     let whole: Option<String> = db
@@ -179,6 +187,13 @@ fn worth_a_file(kind: &str, nest: usize) -> bool {
     }
     const HOLDERS: &[&str] = &["function", "method", "class", "struct", "impl", "trait", "interface", "mod", "namespace", "enum", "macro"];
     nest == 0 || HOLDERS.iter().any(|h| k.contains(h))
+}
+
+/// DUCKEYEFS_COMPACT=1: shorter outlines (section files are `sections/NNN.md`, and an
+/// outline line drops the link), tried after the first agent test found outlines were the
+/// biggest part of what the mount sends.
+fn compact() -> bool {
+    std::env::var_os("DUCKEYEFS_COMPACT").is_some()
 }
 
 fn build_code(db: &Connection, path: &str, lang: &str, ext: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
@@ -212,10 +227,17 @@ fn build_code(db: &Connection, path: &str, lang: &str, ext: &str) -> Result<BTre
         body.push('\n');
         files.insert(format!("functions/{file}"), body.into_bytes());
         let short = kind.replace("_definition", "").replace("_declaration", "").replace("_item", "");
-        outline += &format!("{}- {short} `{sig}` L{start}-{end} → functions/{file}\n", "  ".repeat(nest));
+        if compact() {
+            let sig: String = sig.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
+            outline += &format!("{}{qual} {short} L{start}-{end}: {sig}\n", "  ".repeat(nest));
+        } else {
+            outline += &format!("{}- {short} `{sig}` L{start}-{end} → functions/{file}\n", "  ".repeat(nest));
+        }
     }
     if outline.is_empty() {
         outline = "(no definitions)\n".into();
+    } else if compact() {
+        outline = format!("Open functions/<first word of a line>{ext} for that definition's source.\n{outline}");
     }
     files.insert("outline.md".into(), outline.into_bytes());
     Ok(files)

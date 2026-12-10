@@ -28,7 +28,7 @@ Android app, must run the same SQL as the CLI. The design is in
 | pure | `DUCKEYE_SQL_PURE` | DuckDB core only | mode is `section` or `search` (`-S`, `-s`), and in the zim `-s` corpus query |
 | blocks | `DUCKEYE_SQL_BLOCKS` | duck_block_utils | every code source (sitting_duck reader), with `pure` before it |
 | toc | `DUCKEYE_SQL_TOC` | duck_block_utils | mode is `toc` (`-T`) |
-| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only (an `.rst` plan also calls the notes group) | a markdown, HTML or panduck-read file read whole (no `-S`, `-s`, `-T`, `-Q`, `--reader`, `--sheet`, `-n`, `--json`, `-R`); the planner, see below |
+| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only (an `.rst` plan also calls the notes group, a `-T` plan the toc group) | a markdown, HTML or panduck-read file, whole, `-T` or `-S` (no `-s`, `-Q`, `--reader`, `--sheet`, `-n`, `--json`, `-R`); the planner, see below |
 
 `--reader` has no group. panduck owns reading mode: duckeye calls `doc_reader_blocks`,
 the blocks-list form of `doc_reader`, and a host calls the same panduck functions.
@@ -307,22 +307,22 @@ functions return no position column. duckeye's own macros break that tie on the 
 position. A caller must therefore pass the list through `duck_blocks_reorder` first,
 which makes `element_order` unique (measured: 10 distinct from 5).
 
-### The planner: `duckeye_run(path VARCHAR, fmt VARCHAR)`
+### The planner: `duckeye_run(path, fmt, mode := 'full', section := NULL)`
 
-Group: plan. Status: branch `sql-plan-md`, twelve readers.
+Group: plan. Status: branch `sql-plan-md`, twelve readers, three modes.
 
 The planner builds the SQL for a run as text, and `duckeye_run` runs that text with
 `query()`. Because the group only builds text, it binds with no extension loaded: the
 names it writes bind when `query()` runs, so only the chosen path's extensions must be
 loaded. Measured on DuckDB v2.0.1: a table macro `FROM query(f(args))` runs SQL that `f`
 built, when the arguments are constants. `query()` takes one `SELECT`, so `LOAD` stays
-with the caller, and `duckeye_exts(path, fmt)` names what to load.
+with the caller, and `duckeye_exts(path, fmt, mode)` names what to load.
 
 | Macro | Returns |
 |---|---|
-| `duckeye_exts(path, fmt)` | the extensions to load, base first, in `LOAD` order |
-| `duckeye_sql(path, fmt)` | the statement, or NULL when the planner does not cover the path |
-| `duckeye_run(path, fmt)` | the rows of that statement |
+| `duckeye_exts(path, fmt, mode := 'full')` | the extensions to load, base first, in `LOAD` order |
+| `duckeye_sql(path, fmt, mode := 'full', section := NULL)` | the statement, or NULL when the planner does not cover the path or mode |
+| `duckeye_run(path, fmt, mode := 'full', section := NULL)` | the rows of that statement |
 
 Covered today: a `.md`, `.markdown`, `.html`, `.htm`, `.docx`, `.odt`, `.epub`, `.org`,
 `.tex`, `.rtf`, `.textile`, `.mediawiki`, `.ipynb` or `.rst` file read whole, written as any
@@ -330,9 +330,17 @@ Covered today: a `.md`, `.markdown`, `.html`, `.htm`, `.docx`, `.odt`, `.epub`, 
 and its extensions (`duckeye_reader_exts`: markdown, webbed, panduck, or panduck and
 markdown for a notebook, whose markdown cells the markdown extension parses). An `.rst`
 statement calls `duckeye_drop_note_bodies`, so a host that plans `.rst` loads the notes
-group with the plan group. The script routes the case
+group with the plan group.
+
+The mode is the script's: `'full'` is the whole file, `'toc'` is `-T` and `'section'` is
+`-S`, with `section :=` holding the glob. A toc statement calls `duckeye_toc_text`, so a
+host that plans `-T` loads the toc group too, and ignores `fmt`. A section statement is
+`section_span_doc`'s: panduck's `doc_section_blocks` over the reordered list, so a section
+plan loads panduck whatever the reader. The empty-result messages ("no headings in",
+"no section matching") stay in the script, which tests the output as before. The script routes the case
 through `duckeye_run` only when it built the plain read itself: no `--sheet` (its
-`capture_attributes`), and no `-f` on a file whose suffix differs.
+`capture_attributes`), no `--reader`, `-Q` or `-n` (each wraps the read), and no `-f` on a
+file whose suffix differs.
 
 Measured on DuckDB v2.0.1 with duck_block_utils v4.3.0, markdown v1.11.0, webbed v2.17.0
 and panduck v0.16.0 (2026-12-10), script on `main` against this branch, stdout, stderr and
@@ -344,7 +352,12 @@ exit code compared for each of the six formats:
 - ODT, EPUB, Org, LaTeX, RTF, Textile and MediaWiki: 306 files, 12 that fail to read
   included: 1,836 of 1,836 identical.
 - Notebooks and RST: 130 files (12 `.ipynb`, 118 `.rst`): 780 of 780 identical.
+- `-T` and `-S`: 884 files of all twelve formats, 9 cases each (`-T`; `-S` on the
+  second heading in each of the six formats; a glob; a name that matches nothing):
+  7,956 of 7,956 identical. 267 files have no headings, so their cases are the same error.
 - Time: the routed run is within about 3% of the script, inside the spread between runs.
+  `-T` costs the same. `-S` through `query()` costs about 15 to 30 ms more on a medium
+  file (median 370 against 337 ms with the planner off) and nothing measurable on a 5 MB one.
 
 A failed planner run reruns duckeye with `DUCKEYE_NO_PLAN=1`, so the error is the old
 path's, byte for byte. Without the rerun DuckDB quotes `FROM duckeye_run(...)` under the

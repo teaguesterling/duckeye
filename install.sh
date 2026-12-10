@@ -22,6 +22,8 @@ Binary & Aliases:
   --no-bin         skip the binary
   --aliases        create 'de', 'dep', and 'der' symlinks (default)
   --no-aliases     skip creating aliases
+  --eyesup         also create 'eyesup', which links a folder's duckeye views through
+                   duckeyefs (eyesup -d removes the links); off by default
 
 Agent skills (auto-detected by default):
   --agy            install the Antigravity (agy) skill
@@ -45,7 +47,7 @@ EOF
 die() { printf 'install.sh: %s\n' "$1" >&2; exit "${2:-1}"; }
 
 # ---------------------------------------------------------------- defaults
-bin_mode=auto aliases=yes do_init=1 uninstall=
+bin_mode=auto aliases=yes eyesup=no do_init=1 uninstall=
 agy=auto claude=auto opencode=auto
 
 while (( $# )); do
@@ -55,6 +57,7 @@ while (( $# )); do
     --no-bin)      bin_mode=none ;;
     --aliases)     aliases=yes ;;
     --no-aliases)  aliases=no ;;
+    --eyesup)      eyesup=yes aliases=yes ;;
     --agy)         agy=yes ;;
     --no-agy)      agy=no ;;
     --claude)      claude=yes ;;
@@ -128,6 +131,10 @@ case $bin_mode in
     ;;
   none)   ;;
 esac
+# eyesup is optional; --uninstall removes it if it is there.
+if [[ -n $bin_dst && ( $eyesup == yes || -n $uninstall ) ]]; then
+  alias_dsts+=("$(dirname "$bin_dst")/eyesup")
+fi
 
 skill_labels=()
 skill_paths=()

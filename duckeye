@@ -762,6 +762,26 @@ init() {
   return $rc
 }
 
+# --mount / --unmount: duckeyefs's linked mode. duckeyefs is its own program (it needs FUSE
+# and runs on Linux only), so these only start it; duckeye itself never mounts anything.
+# Run as `eyesup`, duckeye does --mount, and `eyesup -d` does --unmount.
+fs_mount() {
+  local verb=$1 dir=${2:-.}
+  command -v duckeyefs >/dev/null 2>&1 ||
+    die "--$verb needs duckeyefs, a separate program (Linux, with FUSE); it is not on the PATH" 127
+  [[ -d $dir ]] || die "--$verb: $dir is not a folder" 66
+  if [[ $verb == mount ]]; then
+    # Read status whole first: under pipefail an early grep -q exit can fail the pipe.
+    local st; st=$(duckeyefs status 2>/dev/null) || true
+    if [[ $st != *$'\n'"server: running"* && $st != "server: running"* ]]; then
+      duckeyefs serve || return $?
+    fi
+    duckeyefs link "$dir"
+  else
+    duckeyefs unlink "$dir"
+  fi
+}
+
 update() {
   local rc=0
   printf 'updating duckdb extensions...\n'
@@ -897,6 +917,13 @@ sd_before_source() {
 invoked=${DUCKEYE_ARGV0:-$0}; invoked=${invoked##*/}; unset DUCKEYE_ARGV0
 [[ $invoked == dep && -t 1 ]] && do_page=1 || do_page=
 [[ $invoked == der ]] && mode=raw || mode=full
+if [[ $invoked == eyesup ]]; then
+  case ${1:-} in
+    -d|--down)    fs_mount unmount "${2:-.}"; exit $? ;;
+    -h|--help)    printf 'usage: eyesup [DIR]     link DIR (default .) to its duckeye views\n       eyesup -d [DIR]  remove those links\n'; exit 0 ;;
+    *)            fs_mount mount "${1:-.}"; exit $? ;;
+  esac
+fi
 arg= where= limit= fmt= color=auto out_fmt=ansi pages=
 in_file= out_file= data_fmt= columns= as_data= extract= explicit_doc= positional=()
 find_query= rank_criterion= rank_threshold= top_k= dialect= json_out= number_lines= reader= sheet= sheet_sql= html_args=
@@ -1494,6 +1521,9 @@ while (( $# )); do
     -h|--help)     usage; exit 0 ;;
     --init)        init; exit $? ;;
     --update)      update; exit $? ;;
+    --mount|--unmount)
+                   v=${1#--}; [[ $# -ge 2 && $2 != -* ]] && { fs_mount "$v" "$2"; exit $?; }
+                   fs_mount "$v" .; exit $? ;;
     -T|--toc)      setmode toc ;;
     # -r is a deprecated alias for -d. Its old spelling is unambiguous, so failing it
     # would cost users for no safety gain -- unlike -o, whose old spelling stays valid

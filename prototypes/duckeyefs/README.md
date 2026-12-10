@@ -3,6 +3,8 @@
 duckeyefs mounts a folder read-only through FUSE. Every file stays as it is. Each markdown
 or source file `F` also gets a hidden companion folder `F@/` with duckeye's views as plain
 files. The plan came from the Fleet review doc ("duckeyefs: worth one weekend spike").
+Round 11 moved the companions to the v0.1.0 layout, a hidden `.@/F/` per file; the
+examples below are the older `F@/` layout of rounds 1 to 10.
 
 ```text
 docs/installation.md@/outline.md                   headings, each with its section file
@@ -512,6 +514,95 @@ So block search and short prompts fixed what Teague asked about: no wrong answer
 the mount, fewer calls, no whole sections read. They did not make duckeye cheaper than
 grep on questions that grep can answer.
 
+### Round 11: the v0.1.0 layout (G2 gate) and a data round
+
+Teague asked to rerun the round 10 test on a build of the v0.1.0 spec
+(`docs/dev/duckeyefs-v0.1.0.md` on `spec/duckeyefs-v0.1.0`), and to add a separate round
+over data files to find duckeye features worth adding. `src/main.rs` now builds that
+layout: one hidden `.@/` folder per directory (decision D8), with `.@/F/` for file `F` and
+`.@/.@/` for the folder itself. Each holds `README.md`, `outline.tsv`, the kind folders
+(`ast/fn`, `ast/type`, `ast/var`, `ast/mod`, `doc/sec`, `doc/code`, `log/...`, `data/...`),
+`dynamic/` and `bin/` (`search`, `select`, `duckeye`, `duckdb`). Questions, keys, prompts
+and results are in `bench/round11/`.
+
+**G2: round 10's 16 questions again.** The same 16 questions and answer keys, on
+`/tmp/r10`. CLI and plain were run again in the same hour, because agent run times moved a
+lot between sessions. The mount was run with three prompts:
+
+- **A**: "Start with `.@/F/README.md`", then the main views.
+- **B**: the main views named directly, plus "each folder's README.md lists more".
+- **C**: the round 10 mount prompt with the new paths, nothing about README.md.
+
+| | Mount A | Mount B | Mount C | CLI | Plain | Round 10 mount |
+|---|---|---|---|---|---|---|
+| **Right** | 15.5/16 | 15.5/16 | 15.5/16 | 16/16 | 16/16 | 16/16 |
+| **Calls** | 27 | 27 | 24 | 25 | 28 | 22 |
+| **Content tokens** | 104,334 | 89,155 | 92,655 | 100,845 | 108,999 | 99,773 |
+| **Wall-clock, summed** | 214.2 s | 89.3 s | 68.7 s | 151.9 s | 99.2 s | 81.7 s |
+
+- **G2 does not pass as written.** The bar was "no worse than round 10's mount: 22 calls,
+  16/16". The best prompt (C) got 24 calls and 15.5/16.
+- **The half point is the same slip three times.** Every mount agent on 3.8 listed the 9
+  `AppState` fields and then said 10. CLI and plain agents said 9 this time. In round 10 a
+  CLI agent made this slip. The struct view shows 20 lines with comments between the
+  fields; a field count in the view would stop it.
+- **The extra calls are mostly from the prompt.** Telling agents to start with README.md
+  (A) costs about one call per question it is used on. With the round 10 wording (C) the
+  mount is 2 calls behind round 10, and 1 call and 8% of tokens ahead of the CLI. One run
+  per question, so a difference of 2 calls is inside the noise (B and C differ by 3).
+- **The CLI got better.** 25 calls against 29 in round 10, from `-s --blocks` and `-T
+  --tsv` (PR #85).
+- **Wall-clock is not comparable between runs.** Mount A took 214 s and Mount C 69 s with
+  the same mount; it is agent and host time, not the tool.
+
+**Data round: 12 questions over 8 data files.** The files are made up and the answers were
+checked with DuckDB and Python first: `sales.csv` (120 orders), `inventory.tsv` (a
+`units/case` column), `suppliers.csv` (Latin-1, with "Zürich"), `events.parquet`,
+`users.json` (nested `address.city`, `tags` list), `logs.jsonl` (nested `http.status`),
+`config.yaml` (a list of services), `budget.xlsx` (sheets Q1 and Q2, `Total` rows that are
+formulas with no stored value).
+
+| | Mount | CLI | Plain |
+|---|---|---|---|
+| **Right** | 12/12 | 12/12 | 12/12 |
+| **Calls** | 17 | 21 | 18 |
+| **Content tokens** | 60,226 | 69,746 | 69,201 |
+| **Wall-clock, summed** | 59.4 s | 78.9 s | 99.8 s |
+
+- **The mount did best on every measure**: 13% fewer tokens than the other two, and 11 of
+  12 questions in one or two calls (8 in one). `bin/duckdb` and `dynamic/in:COL/text:WORDS/hits` did
+  most of the work.
+- **The CLI got there by leaving duckeye** on 3 questions: Latin-1 CSV (D6), YAML (D11)
+  and XLSX (D12). The last two are this container's fault: the yaml and excel DuckDB
+  extensions cannot be downloaded here. The mount reads YAML and XLSX through a Python
+  stand-in (`tools/data_stand_in.py`) for the same reason; installing the build
+  dependency `libyaml-cpp-dev` was refused, and I did not build the extensions instead.
+- **Plain tools were slow on Parquet**: no Parquet library, so one agent read the file
+  footer by hand (D7, 32 s; D8, 17 s).
+
+**Gaps found, as candidate features** (each with the question that showed it):
+
+1. **CLI: fall back from UTF-8 for CSV** (D6). `duckeye -d suppliers.csv` stops with
+   "This file is not utf-8 encoded". The app and the mount already retry as Latin-1.
+2. **CLI: a query over the file** (D1, D7, D10). The CLI filters rows (`-w`) and columns
+   (`-c`) but cannot group or count, so agents piped its JSON into jq or Python. A
+   `--sql 'SELECT ... FROM data'` option, like the mount's `bin/duckdb`, would make these
+   one call.
+3. **Nested fields as paths** (D9, D10, D11). `data.tsv` shows a struct as
+   `{'city': Lisbon, 'zip': 96506}`, `data/col/` has `address` but not `address.city`, and
+   `dynamic/in:address.city/...` does not exist. Flattening to dotted columns
+   (`address.city`, `http.status`) in the tables, `data/col/` and `in:` would cover it.
+4. **Lists in YAML and JSON documents as rows** (D11). `config.yaml` reads as one row with
+   a `services` list. A view per top-level list (`data/list/services`) with one row per
+   item would answer "which service is on port 8443" with one read.
+5. **Spreadsheet formulas** (D12). A formula cell with no stored value reads as empty in
+   every approach, so the `Total` row is blank and agents add the column up themselves.
+   Showing the formula text (`=SUM(C2:C6)`), or marking the cell as a formula, would at
+   least say why it is empty.
+6. **Clearer error for a missing extension** (D11, D12). The CLI shows DuckDB's "Extension
+   not found"; it could say "run `duckeye --init`".
+7. **A field count in type views** (G2, 3.8). See above.
+
 ## Limits of this spike
 
 - extensions.duckdb.org and community-extensions.duckdb.org are blocked from this
@@ -527,6 +618,11 @@ grep on questions that grep can answer.
 - Single-threaded FUSE session: one slow parse blocks every other request on the mount.
 
 ## Next steps
+
+Round 11 built the v0.1.0 layout and reran round 10: G2 does not pass as written (best
+mount prompt 24 calls and 15.5/16, against 22 and 16/16), but the mount now leads on data
+files. The gap list in round 11 is the candidate feature list for duckeye; items 1 to 3
+help the CLI and the mount alike.
 
 Round 10 (block search, short prompts, rounds 3 and 5 rebuilt) got every approach to
 16/16 or near it. The mount was fastest with the fewest calls; plain tools used about 5%
@@ -573,6 +669,7 @@ cargo build --release   # libduckdb with panduck linked in, for DOCX/EPUB
 DUCKEYEFS_LOG=1 target/release/duckeyefs SOURCE MOUNTPOINT   # --show lists the F@ folders
 DUCKEYEFS_COMPACT=1 target/release/duckeyefs SOURCE MOUNTPOINT   # short outlines, sections/NNN.md
 DUCKEYEFS_NAMED=1 DUCKEYEFS_COMPACT=1 target/release/duckeyefs SOURCE MOUNTPOINT   # sec/<key>.md, ast/fn/<name>
+target/release/duckeyefs SOURCE MOUNTPOINT   # round 11 and later: the v0.1.0 .@/ layout
 python3 bench/measure.py MOUNTPOINT SOURCE
 umount MOUNTPOINT
 ```

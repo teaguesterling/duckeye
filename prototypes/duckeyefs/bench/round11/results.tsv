@@ -1,0 +1,81 @@
+q	arm	ok	calls	subtok	ms	note
+3.1	mountA	1	1	7097	13716	
+3.2	mountA	1	2	9443	14991	
+3.3	mountA	1	3	6907	15099	
+3.4	mountA	1	1	4795	11184	
+3.5	mountA	1	3	9962	16625	
+3.6	mountA	1	2	6239	12964	
+3.7	mountA	1	1	4811	10917	
+3.8	mountA	0.5	3	6027	16252	listed the 9 fields but said 10
+5.1	mountA	1	1	4826	11758	
+5.2	mountA	1	1	5674	15384	500 ms cap, plus up to 10% jitter
+5.3	mountA	1	1	5762	11560	
+5.4	mountA	1	2	6246	13261	
+5.5	mountA	1	1	6879	11389	
+5.6	mountA	1	1	7020	12592	
+5.7	mountA	1	2	5967	12894	
+5.8	mountA	1	2	6679	13662	
+3.1	cli	1	1	6889	10121	
+3.2	cli	1	2	7648	8324	
+3.3	cli	1	2	5651	12675	
+3.4	cli	1	1	4755	7919	
+3.5	cli	1	1	9917	9071	
+3.6	cli	1	2	5442	7054	
+3.7	cli	1	1	4808	7790	
+3.8	cli	1	2	7757	13094	
+5.1	cli	1	2	6447	12382	
+5.2	cli	1	2	5752	12139	500ms cap plus jitter
+5.3	cli	1	2	4825	11713	
+5.4	cli	1	1	5106	10264	
+5.5	cli	1	1	5462	6952	
+5.6	cli	1	1	9583	6322	
+5.7	cli	1	1	4554	5947	
+5.8	cli	1	3	6249	10153	
+3.1	plain	1	4	9819	11058	
+3.2	plain	1	1	8503	7443	
+3.3	plain	1	1	4920	3123	
+3.4	plain	1	1	4548	3291	
+3.5	plain	1	3	21443	14320	
+3.6	plain	1	1	4529	4692	
+3.7	plain	1	1	5050	4196	
+3.8	plain	1	2	7832	5479	
+5.1	plain	1	1	4577	3473	
+5.2	plain	1	2	5933	6482	500ms cap plus jitter
+5.3	plain	1	1	4452	3167	
+5.4	plain	1	2	4964	5019	
+5.5	plain	1	2	5642	7484	
+5.6	plain	1	3	6425	9651	
+5.7	plain	1	2	5159	5885	
+5.8	plain	1	1	5203	4453	
+3.1	mountB	1	3	6341	9360	
+3.2	mountB	1	3	8598	8920	
+3.3	mountB	1	2	5444	5717	
+3.4	mountB	1	1	4710	3777	
+3.5	mountB	1	2	7466	9466	
+3.6	mountB	1	2	6089	5603	
+3.7	mountB	1	1	4766	2984	
+3.8	mountB	0.5	2	5406	5507	listed 9 fields, said 10
+5.1	mountB	1	1	4611	3537	
+5.2	mountB	1	2	5626	6632	500ms cap plus jitter
+5.3	mountB	1	1	4950	3772	
+5.4	mountB	1	2	5137	4864	
+5.5	mountB	1	1	4911	4821	
+5.6	mountB	1	1	5026	4562	
+5.7	mountB	1	2	4921	5325	
+5.8	mountB	1	1	5153	4474	
+3.1	mountC	1	1	4977	4656	
+3.2	mountC	1	2	8061	4156	
+3.3	mountC	1	3	5220	5402	
+3.4	mountC	1	1	4637	2580	
+3.5	mountC	1	1	13152	5402	
+3.6	mountC	1	1	5166	3011	
+3.7	mountC	1	1	4721	2776	
+3.8	mountC	0.5	2	5191	5030	listed 9 fields, said 10
+5.1	mountC	1	1	4596	3573	
+5.2	mountC	1	2	5577	5636	500ms cap plus jitter
+5.3	mountC	1	1	4579	3519	
+5.4	mountC	1	1	4958	3741	
+5.5	mountC	1	2	5703	5177	
+5.6	mountC	1	1	5609	4065	
+5.7	mountC	1	2	4834	4348	
+5.8	mountC	1	2	5674	5628	

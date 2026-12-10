@@ -3373,6 +3373,19 @@ if [[ -n ${selector:-} && -n $doc && -z ${code_src:-}
   doc_select
 fi
 
+# DOCX and ODT: panduck puts each paragraph's Word or LibreOffice style name in its class
+# (panduck#182), and --sheet and -Q select on it. duck_blocks_to_md writes a class as a
+# pandoc div or heading attribute, so every paragraph of a Word file came out wrapped in
+# `::: {.body-text}` and every heading carried `{.heading-3}`: tokens for each read, and
+# nothing a markdown reader can use (the duckeyefs spike). So -t md drops the class on
+# those two formats, AFTER --sheet and -Q have used it. pandoc's own docx reader does the
+# same unless asked for +styles. -t blocks, -t html and -t pandoc keep it.
+if [[ $out_fmt == md && ( $key == *.docx || $key == *.odt ) ]]; then
+  doc="SELECT list_transform(blocks, lambda b: struct_update(b, attributes :=
+    map_from_entries(list_filter(map_entries(b.attributes), lambda e: e.key <> 'class')))) AS blocks
+  FROM ($doc)"
+fi
+
 cte="WITH doc AS MATERIALIZED ($doc)"
 
 # A section runs to the block before the next heading. INT_MAX stands in for

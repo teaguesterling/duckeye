@@ -1532,13 +1532,30 @@ has 'code view carries start_line'     '"start_line":"1"' \
 # DEFINITIONS (-Q .func, -S/-s/-T on code) come from sitting_duck's ast_to_blocks_from
 # and ast_to_blocks_list. Since sitting_duck v1.19.0 their blocks carry start_line and
 # end_line, so -n numbers a definition by its file lines. -S cuts whole source lines.
-# -Q passes only the selected rows to ast_to_blocks_from, and without the file's root
-# row the first line of the body still loses its indent: those two report "known".
-cause=sitting_duck
-broken 'definition -Q keeps the first line indent' '    def execute(self' \
+# -Q passes the file's root row to ast_to_blocks_from along with the matches, so the
+# body is cut as whole lines and its first line keeps its indent.
+has 'definition -Q keeps the first line indent' '    def execute(self' \
     $DUCKEYE -Q '.func#execute' -t text "$TMP/test_code.py"
-broken 'line numbers: definition -Q'  $'     5\t    def cancel' \
+has 'line numbers: definition -Q'  $'     5\t    def cancel' \
     $DUCKEYE -n -Q '.func#cancel' -t text "$TMP/test_code.py"
+# A definition's doc comments and decorators sit BESIDE it in the syntax tree, so its
+# own lines cut them off: -s and -Q on a Rust const printed no `///` docs (the duckeyefs
+# spike). -Q also passes the comment and annotation rows, and sitting_duck's outline
+# starts the body at them. Before that sitting_duck change these report "known".
+printf '/// The largest buffer.\npub const MAX_BUF: usize = 4096;\n\n/// Parse it.\n#[inline]\npub fn parse(s: &str) -> u32 {\n    s.parse().unwrap()\n}\n' > "$TMP/docs.rs"
+if [[ $(duckdb -noheader -list -s "LOAD sitting_duck; SELECT count(*) FROM ast_to_blocks('$TMP/docs.rs') WHERE block.element_type = 'code' AND block.content LIKE '///%';" 2>/dev/null | tail -1) == 2 ]]; then
+  check=has
+else
+  check=broken
+fi
+cause=sitting_duck
+$check '-Q on a Rust const keeps its doc comment' '/// The largest buffer.' \
+    $DUCKEYE -Q '.var#MAX_BUF' -t text "$TMP/docs.rs"
+$check '-s on a Rust const keeps its doc comment' '/// The largest buffer.' \
+    $DUCKEYE -s MAX_BUF -t text "$TMP/docs.rs"
+$check '-Q on a Rust fn keeps its docs and attribute' $'/// Parse it.\n#[inline]' \
+    $DUCKEYE -Q '.func#parse' -t text "$TMP/docs.rs"
+cause=unattributed
 # -Q on YAML and JSON (#24). Both reach the data path, which has no selector engine, so
 # the selector used to be SILENTLY IGNORED: the whole document, exit 0. They route through
 # sitting_duck like code: each match prints as its source lines, so a key prints with its

@@ -1008,7 +1008,10 @@ against the libraries, not duckeye:
   serves.
 
   Only that one writer was affected, and the reason is worth knowing — the rule has
-  two halves. **Renderers** (`text`, `ansi`) omit anything that is not body.
+  two halves. **Renderers** (`text`, `ansi`) keep metadata out of the body.
+  `-t text` omits it. The default `ansi` view shows markdown front matter above the
+  body, in its own `---` or `+++` fence and in grey, like a comment, and `-Q
+  'metadata[role=frontmatter]'` prints just its YAML or TOML.
   **Format writers** serialise metadata into the format's own metadata home: `-t md`
   writes a `---` frontmatter fence, `-t html` a non-rendering
   `<script type="application/vnd.frontmatter+yaml">` carrier. Those round-trip

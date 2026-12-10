@@ -2979,10 +2979,34 @@ ok  'md keeps frontmatter inside the fence' bash -c \
 ok  'html keeps frontmatter out of the body' bash -c \
     "$DUCKEYE -t html '$TMP/fm.md' 2>/dev/null \
      | perl -0pe 's{<script.*?</script>}{}gs' | grep -qv 'Secret Title'"
-# ansi omits it entirely, being a renderer rather than a writer -- paired with a
-# body assertion, since 'renders nothing' would also satisfy a no_leak.
-no_leak 'ansi omits metadata'          'title: Secret Title' $DUCKEYE -t ansi "$TMP/fm.md"
+# The ansi view is for a person, so it shows front matter ABOVE the body, in its own
+# --- fence and in grey, like a comment. It must stay out of body position: the
+# fence comes first, then the heading. -t text stays body only (asserted above).
+has     'ansi shows front matter in its fence' $'---\ntitle: Secret Title\nauthor: Jane\n---\n\n' \
+        $DUCKEYE -t ansi "$TMP/fm.md"
+ok      'ansi front matter comes before the body' bash -c \
+        "$DUCKEYE '$TMP/fm.md' 2>/dev/null | head -1 | grep -qx -- '---'"
+ok      'ansi front matter is grey' bash -c \
+        "$DUCKEYE --color always '$TMP/fm.md' 2>/dev/null | grep -qF $'\e[38;5;244mtitle: Secret Title'"
 has     'ansi still renders the body'  'body'                $DUCKEYE -t ansi "$TMP/fm.md"
+printf '+++\ntitle = "Toml Title"\n+++\n\n# H\n\nx\n' >"$TMP/fm-toml.md"
+has     'ansi toml front matter keeps its +++ fence' $'+++\ntitle = "Toml Title"\n+++' \
+        $DUCKEYE "$TMP/fm-toml.md"
+no_leak 'ansi without front matter adds no fence' '---' $DUCKEYE "$TMP/doc.md"
+# When -Q picks ONLY front matter, the plain view prints its YAML. Before, the
+# renderers dropped it and duckeye said "no output" for a selector that matched.
+has     '-Q front matter prints its YAML' $'title: Secret Title\nauthor: Jane' \
+        $DUCKEYE -Q 'metadata[role=frontmatter]' "$TMP/fm.md"
+has     '-Q front matter -t text prints it' 'author: Jane' $DUCKEYE -Q metadata -t text "$TMP/fm.md"
+has     '-Q front matter reads stdin'     'title: Secret Title' \
+        bash -c "cat '$TMP/fm.md' | $DUCKEYE -Q 'metadata[role=frontmatter]' -"
+no_leak '-Q front matter has no body'     'body' $DUCKEYE -Q 'metadata[role=frontmatter]' "$TMP/fm.md"
+# A selection with any body block renders as body, with the front matter as its
+# grey header, the same as the whole document.
+has     '-Q front matter plus a heading shows both' $'---\n\n' \
+        $DUCKEYE -Q 'metadata, heading' "$TMP/fm.md"
+has     '-Q front matter -t md keeps its fence' $'---\ntitle: Secret Title' \
+        $DUCKEYE -Q 'metadata[role=frontmatter]' -t md "$TMP/fm.md"
 cause='markdown reader'
 # Document metadata must stay out of RENDERER output. The control that stood here
 # checked doc.md, which has no value-kind rows at all, so it could not fail.

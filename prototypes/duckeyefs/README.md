@@ -709,7 +709,10 @@ One fresh agent each, all 16 at once, on a cold server. Results in `bench/round1
    2 s, which made it the slowest arm in round 10.
 5. **Ship a short cheat-sheet form of the duckeye skill**, and put "search first, then read
    only what you need" in agent prompts that read large files.
-6. **Still open:** a round with Read-only agents (no shell), the one case where the mount
+6. **Later (Teague's idea, not for the beta): plugins.** Let other tools add their own
+   views and `bin/` programs to a companion folder, as duckdb_mcp lets tools add their
+   own functions.
+7. **Still open:** a round with Read-only agents (no shell), the one case where the mount
    should win clearly, and repeats of each question to measure noise.
 
 The round-by-round notes that used to be here are in each round's section above.

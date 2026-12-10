@@ -1510,6 +1510,8 @@ has 'rust toc --json has lines'  '"start_line":6,"end_line":8' $DUCKEYE -T --jso
 has 'rust toc -t md has lines'   '## process(self: &self) -> bool  L6-8' $DUCKEYE -T -t md "$TMP/test_code.rs"
 has 'a copied toc line feeds -S' 'true' $DUCKEYE -S 'process(self: &self) -> bool  L6-8' "$TMP/test_code.rs"
 no_leak 'md toc has no line ranges' '  L' $DUCKEYE -T "$TMP/doc.md"
+# A document's --json keeps its old keys: the app's toc_sql matches it byte for byte.
+no_leak 'md toc --json has no line keys' 'start_line' $DUCKEYE -T --json "$TMP/doc.md"
 has 'rust section'     'true'           $DUCKEYE -S process "$TMP/test_code.rs"
 has 'shebang sniffing' 'Worker'         bash -c "printf '#!/usr/bin/env python3\nclass Worker:\n    pass\n' | $DUCKEYE -T -"
 has 'python raw AST with peek' 'def execute' $DUCKEYE -r -w "name = 'execute'" "$TMP/test_code.py"

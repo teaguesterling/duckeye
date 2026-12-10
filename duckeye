@@ -271,10 +271,16 @@ CREATE OR REPLACE MACRO duckeye_toc_text(blocks) AS TABLE
                     ORDER BY t.element_order) AS toc
   FROM duckeye_toc_lines(blocks) t HAVING count(*) > 0;
 CREATE OR REPLACE MACRO duckeye_toc_json(blocks) AS TABLE
-  SELECT to_json(list(struct_pack(title := t.title, level := t.level, indent := t.indent,
-                                  element_order := t.element_order,
-                                  start_line := t.start_line, end_line := t.end_line)
-                      ORDER BY t.element_order)) AS toc
+  -- A document's outline keeps its old keys (the app's toc_sql matches it byte for byte);
+  -- only an outline with line ranges (code) adds start_line and end_line.
+  SELECT CASE WHEN count(t.start_line) = 0
+              THEN to_json(list(struct_pack(title := t.title, level := t.level, indent := t.indent,
+                                            element_order := t.element_order)
+                                ORDER BY t.element_order))
+              ELSE to_json(list(struct_pack(title := t.title, level := t.level, indent := t.indent,
+                                            element_order := t.element_order,
+                                            start_line := t.start_line, end_line := t.end_line)
+                                ORDER BY t.element_order)) END AS toc
   FROM duckeye_toc_lines(blocks) t HAVING count(*) > 0;
 CREATE OR REPLACE MACRO duckeye_toc_blocks(blocks) AS TABLE
   SELECT list(struct_pack(kind := 'block', element_type := 'heading',

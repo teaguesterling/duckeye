@@ -375,7 +375,7 @@ on first read and rebuilt when any file under it changes.
 
 This is the many-file table. The spike's many-file wins (rounds 6 to 10) were measured
 with `--show`, because a glob such as `*.rs@/outline.tsv` saw only listed companions.
-v0.1.0 gives two ways to the same one call without `--show`: the folder table, and a glob
+v0.1.0 gives two ways to the same one call by default: the folder table, and a glob
 over `.@/`, such as `cat .@/*.rs/outline.tsv`, which works because `.@/` is listed
 (decision D8).
 

@@ -143,6 +143,9 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<BTreeMap<Strin
         .map_err(|e| e.to_string())?
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
+    if named() {
+        return build_doc_named(db, reader, path, rows);
+    }
     let width = rows.len().to_string().len().max(2);
     let mut outline = String::new();
     let mut used = HashMap::new();
@@ -177,6 +180,113 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<BTreeMap<Strin
     files.insert("as/md".into(), whole.unwrap_or_default().into_bytes());
     files.insert("search/README".into(), SEARCH_README.as_bytes().to_vec());
     Ok(files)
+}
+
+/// DUCKEYEFS_NAMED=1: views named by what they hold, so an agent can guess a path without the
+/// outline (Teague, 2026-12-10): `sec/<heading-id>.md` for documents and `ast/fn/<name>` for code.
+fn named() -> bool {
+    std::env::var_os("DUCKEYEFS_NAMED").is_some()
+}
+
+/// The `{#id}` a heading carries in the markdown duckeye renders, if any.
+fn anchor(md: &str) -> Option<String> {
+    let first = md.lines().find(|l| !l.trim().is_empty())?;
+    let i = first.find("{#")? + 2;
+    let id: String = first[i..].chars().take_while(|c| *c != '}' && !c.is_whitespace()).collect();
+    if id.is_empty() { None } else { Some(id) }
+}
+
+/// A heading's title without trailing `{...}` attributes.
+fn bare_title(t: &str) -> &str {
+    t.split(" {").next().unwrap_or(t).trim()
+}
+
+const SEC_HEAD: &str = "Read sec/<key>.md for a heading and everything under it. The key is the heading in \
+lowercase with dashes for spaces and punctuation, unless another key is shown after the arrow. Part of a key \
+works when only one heading matches; otherwise the file lists the matches.\n";
+
+fn build_doc_named(
+    db: &Connection,
+    reader: &str,
+    path: &str,
+    rows: Vec<(i64, String, i32, Option<String>)>,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut files = BTreeMap::new();
+    // Keys repeat ("Summary" heads 21 chapters of the Rust book): a repeated key gets its parent's.
+    let base = |title: &str, md: &str| anchor(md).unwrap_or_else(|| slug(bare_title(title)));
+    let mut count: HashMap<String, u32> = HashMap::new();
+    for (n, title, _, md) in &rows {
+        if *n > 0 {
+            *count.entry(base(title, md.as_deref().unwrap_or(""))).or_insert(0) += 1;
+        }
+    }
+    let mut outline = String::new();
+    let mut used = HashMap::new();
+    let mut stack: Vec<(i32, String)> = Vec::new();
+    for (n, title, level, md) in rows {
+        let md = md.unwrap_or_default();
+        if n == 0 {
+            files.insert("sec/_top.md".into(), md.into_bytes());
+            continue;
+        }
+        let b = base(&title, &md);
+        while stack.last().is_some_and(|(l, _)| *l >= level) {
+            stack.pop();
+        }
+        let key = match stack.last() {
+            Some((_, parent)) if count.get(&b).copied().unwrap_or(0) > 1 => format!("{parent}.{b}"),
+            _ => b,
+        };
+        let key = unique(key, &mut used);
+        stack.push((level, key.clone()));
+        let t = bare_title(&title);
+        let indent = "  ".repeat((level.max(1) - 1) as usize);
+        if key == slug(t) {
+            outline += &format!("{indent}{t}\n");
+        } else {
+            outline += &format!("{indent}{t} → {key}\n");
+        }
+        files.insert(format!("sec/{key}.md"), md.into_bytes());
+    }
+    outline = if outline.is_empty() { "(no headings)\n".into() } else { format!("{SEC_HEAD}{outline}") };
+    files.insert("outline.md".into(), outline.into_bytes());
+    let whole: Option<String> = db
+        .prepare_cached(&WHOLE_SQL.replace("READER", reader))
+        .and_then(|mut s| s.query_row([path], |r| r.get(0)))
+        .map_err(|e| e.to_string())?;
+    files.insert("as/md".into(), whole.unwrap_or_default().into_bytes());
+    files.insert("search/README".into(), SEARCH_README.as_bytes().to_vec());
+    Ok(files)
+}
+
+/// Go writes a method's receiver before its name: `func (c *conn) serve(...)` is `conn.serve`.
+fn go_receiver(sig: &str) -> Option<String> {
+    let inside = sig.trim_start().strip_prefix("func")?.trim_start().strip_prefix('(')?;
+    let inside = inside.split(')').next()?;
+    let ty = inside.split_whitespace().last()?.trim_start_matches('*');
+    let ty = ty.split('[').next()?;
+    if ty.is_empty() { None } else { Some(ty.to_string()) }
+}
+
+/// Which `ast/` folder a definition goes in, if any.
+fn bucket(kind: &str) -> Option<&'static str> {
+    let k = kind.to_ascii_lowercase();
+    if ["function", "method", "macro"].iter().any(|h| k.contains(h)) {
+        Some("fn")
+    } else if ["class", "struct", "type_spec", "impl", "trait", "interface", "enum", "mod", "namespace"].iter().any(|h| k.contains(h)) {
+        Some("type")
+    } else {
+        None
+    }
+}
+
+/// Source lines `a..=z` (1-based), each led by its number, as `cat -n` prints them.
+fn numbered(lines: &[&str], a: usize, z: usize) -> String {
+    let mut s = String::new();
+    for n in a..=z.min(lines.len()) {
+        s += &format!("{n:>6}\t{}\n", lines.get(n - 1).unwrap_or(&""));
+    }
+    s
 }
 
 /// Functions, methods and the things that hold them get a file; a field, an enum variant or a
@@ -221,15 +331,30 @@ fn build_code(db: &Connection, path: &str, lang: &str, ext: &str) -> Result<BTre
             continue;
         }
         stack.truncate(nest);
-        stack.push(name.replace('/', "_"));
+        let mut own = name.replace('/', "_");
+        if named() && nest == 0 {
+            if let Some(r) = go_receiver(&sig) {
+                own = format!("{r}.{own}");
+            }
+        }
+        stack.push(own);
         let qual = unique(stack.join("."), &mut used);
+        let short = kind.replace("_definition", "").replace("_declaration", "").replace("_item", "");
+        if named() {
+            let Some(bk) = bucket(&kind) else { continue };
+            let (a, z) = (start.max(1) as usize, end.max(start) as usize);
+            files.insert(format!("ast/{bk}/{qual}"), numbered(&lines, a, z).into_bytes());
+            defs += &format!("{qual}\t{start}\t{end}\t{bk}\t{short}\n");
+            let sig: String = sig.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
+            outline += &format!("{}{qual} {short} L{start}-{end}: {sig}\n", "  ".repeat(nest));
+            continue;
+        }
         let file = format!("{qual}{ext}");
         let (a, b) = ((start.max(1) - 1) as usize, (end.max(start) as usize).min(lines.len()));
         let mut body = lines.get(a..b).unwrap_or(&[]).join("\n");
         body.push('\n');
         files.insert(format!("functions/{file}"), body.into_bytes());
         defs += &format!("{qual}\t{start}\t{end}\n");
-        let short = kind.replace("_definition", "").replace("_declaration", "").replace("_item", "");
         if compact() {
             let sig: String = sig.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
             outline += &format!("{}{qual} {short} L{start}-{end}: {sig}\n", "  ".repeat(nest));
@@ -239,6 +364,12 @@ fn build_code(db: &Connection, path: &str, lang: &str, ext: &str) -> Result<BTre
     }
     if outline.is_empty() {
         outline = "(no definitions)\n".into();
+    } else if named() {
+        outline = format!(
+            "Read ast/fn/<name> (functions and methods) or ast/type/<name> (classes, structs) for that definition's \
+source with line numbers; <name>.md gives a header and the code, <name>{ext} the bare code. <name> is the first \
+word of a line; its last part alone works when only one definition matches.\n{outline}"
+        );
     } else if compact() {
         outline = format!("Open functions/<first word of a line>{ext} for that definition's source.\n{outline}");
     }
@@ -246,11 +377,12 @@ fn build_code(db: &Connection, path: &str, lang: &str, ext: &str) -> Result<BTre
     files.insert("search/README".into(), SEARCH_README.as_bytes().to_vec());
     files.insert("search/.defs".into(), defs.into_bytes());
     files.insert("search/.src".into(), text.into_bytes());
+    files.insert("search/.ext".into(), ext.as_bytes().to_vec());
     Ok(files)
 }
 
 const SEARCH_README: &str = "cat search/WORDS (words joined by +, any case) lists each line that holds all the words, \
-with the section or definition it is in. Example: cat 'search/reference+count'\n";
+with the section or definition it is in (with DUCKEYEFS_NAMED, the file to read for all of it). Example: cat 'search/reference+count'\n";
 const SEARCH_MAX: usize = 60;
 
 /// `search/<words>`: the lines that hold every word, each tagged with the section (documents)
@@ -272,7 +404,10 @@ fn search(files: &BTreeMap<String, Vec<u8>>, q: &str) -> Vec<u8> {
             .lines()
             .filter_map(|l| {
                 let mut it = l.split('\t');
-                Some((it.next()?.to_string(), it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+                let (q, a, z) = (it.next()?.to_string(), it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+                // Named mode: say where to read the whole definition.
+                let q = match it.next() { Some(bk) => format!("ast/{bk}/{q}"), None => q };
+                Some((q, a, z))
             })
             .collect();
         for (i, l) in src.lines().enumerate() {
@@ -284,8 +419,9 @@ fn search(files: &BTreeMap<String, Vec<u8>>, q: &str) -> Vec<u8> {
             }
         }
     } else {
-        for (k, v) in files.range("sections/".to_string()..) {
-            let Some(id) = k.strip_prefix("sections/") else { break };
+        let dir = if named() { "sec/" } else { "sections/" };
+        for (k, v) in files.range(dir.to_string()..) {
+            let Some(id) = k.strip_prefix(dir) else { break };
             let text = String::from_utf8_lossy(v);
             let mut lines = text.lines();
             let title = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim_start_matches('#').trim().split(" {#").next().unwrap_or("").to_string();
@@ -303,7 +439,11 @@ fn search(files: &BTreeMap<String, Vec<u8>>, q: &str) -> Vec<u8> {
                     }
                 }
                 if hit(l) {
-                    out.push(format!("{} {}: {}", id.trim_end_matches(".md"), title.chars().take(50).collect::<String>(), clip(l)));
+                    if named() {
+                        out.push(format!("sec/{id}: {}", clip(l)));
+                    } else {
+                        out.push(format!("{} {}: {}", id.trim_end_matches(".md"), title.chars().take(50).collect::<String>(), clip(l)));
+                    }
                 }
             }
         }
@@ -315,6 +455,87 @@ fn search(files: &BTreeMap<String, Vec<u8>>, q: &str) -> Vec<u8> {
         s += &format!("... {} more; add a word to narrow it\n", total - SEARCH_MAX);
     }
     s.into_bytes()
+}
+
+/// A named path that is not stored as such: `ast/fn/<name>.md` or `<name><ext>` (other forms of a
+/// stored definition), or part of a name (`ast/fn/serve` for `conn.serve`, `sec/rc` for a heading
+/// whose key holds `rc`). One match gives that file; several give a list of the paths to read.
+fn resolve(files: &BTreeMap<String, Vec<u8>>, p: &str) -> Option<Vec<u8>> {
+    const LIST_MAX: usize = 30;
+    let list = |what: &str, keys: &[&String]| -> Vec<u8> {
+        let mut s = format!("{} match {what}; read one of these:\n", keys.len());
+        for k in keys.iter().take(LIST_MAX) {
+            s += &format!("{k}\n");
+        }
+        if keys.len() > LIST_MAX {
+            s += &format!("... {} more\n", keys.len() - LIST_MAX);
+        }
+        s.into_bytes()
+    };
+    if let Some(rest) = p.strip_prefix("ast/") {
+        let (bk, name) = rest.split_once('/')?;
+        let ext = String::from_utf8_lossy(files.get("search/.ext")?).to_string();
+        let (base, form) = if let Some(b) = name.strip_suffix(".md") {
+            (b, 'm')
+        } else if let Some(b) = name.strip_suffix(ext.as_str()).filter(|_| !ext.is_empty()) {
+            (b, 'r')
+        } else {
+            (name, 'n')
+        };
+        let dir = format!("ast/{bk}/");
+        let exact = format!("{dir}{base}");
+        let key = if files.contains_key(&exact) {
+            exact
+        } else {
+            let tail = format!(".{base}");
+            let lo = base.to_lowercase();
+            let mut hits: Vec<&String> = files.range(dir.clone()..).take_while(|(k, _)| k.starts_with(&dir)).map(|(k, _)| k).filter(|k| k.ends_with(&tail)).collect();
+            if hits.is_empty() {
+                hits = files.range(dir.clone()..).take_while(|(k, _)| k.starts_with(&dir)).map(|(k, _)| k).filter(|k| {
+                    let n = k[dir.len()..].to_lowercase();
+                    n == lo || n.ends_with(&format!(".{lo}"))
+                }).collect();
+            }
+            match hits.len() {
+                0 => return None,
+                1 => hits[0].clone(),
+                _ => return Some(list(base, &hits)),
+            }
+        };
+        let num = String::from_utf8_lossy(files.get(&key)?).to_string();
+        if form == 'n' {
+            return Some(num.into_bytes());
+        }
+        let raw: String = num.lines().map(|l| l.split_once('\t').map_or("", |(_, t)| t)).collect::<Vec<_>>().join("\n") + "\n";
+        if form == 'r' {
+            return Some(raw.into_bytes());
+        }
+        let first = num.lines().next().and_then(|l| l.split('\t').next()).unwrap_or("").trim().to_string();
+        let last = num.lines().last().and_then(|l| l.split('\t').next()).unwrap_or("").trim().to_string();
+        let lang = ext.trim_start_matches('.');
+        let qual = &key[dir.len()..];
+        return Some(format!("# {qual}\n\nLines {first}-{last}.\n\n```{lang}\n{raw}```\n").into_bytes());
+    }
+    let name = p.strip_prefix("sec/")?;
+    if name.contains('/') {
+        return None;
+    }
+    let base = name.strip_suffix(".md").unwrap_or(name);
+    if let Some(b) = files.get(&format!("sec/{base}.md")) {
+        return Some(b.clone());
+    }
+    let want = slug(base);
+    let keys: Vec<&String> = files.range("sec/".to_string()..).take_while(|(k, _)| k.starts_with("sec/")).map(|(k, _)| k).collect();
+    let stem = |k: &String| k["sec/".len()..].trim_end_matches(".md").to_lowercase();
+    let mut hits: Vec<&String> = keys.iter().copied().filter(|k| { let s = stem(k); s == want || s.ends_with(&format!(".{want}")) }).collect();
+    if hits.is_empty() {
+        hits = keys.iter().copied().filter(|k| stem(k).contains(&want)).collect();
+    }
+    match hits.len() {
+        0 => None,
+        1 => files.get(hits[0]).cloned(),
+        _ => Some(list(base, &hits)),
+    }
 }
 
 struct DuckeyeFs {
@@ -380,6 +601,10 @@ impl DuckeyeFs {
         if let Some(q) = p.strip_prefix("search/") {
             if !q.contains('/') && !v.files.contains_key(p) {
                 let b = search(&v.files, q);
+                v.files.insert(p.to_string(), b);
+            }
+        } else if named() && (p.starts_with("ast/") || p.starts_with("sec/")) && !v.files.contains_key(p) {
+            if let Some(b) = resolve(&v.files, p) {
                 v.files.insert(p.to_string(), b);
             }
         }

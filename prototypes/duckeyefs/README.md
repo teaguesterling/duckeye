@@ -235,6 +235,52 @@ All 12 answers were right. What the command lists showed:
 Two more duckeye fixes from this round: let `-t` go with `-T` (or ignore it), and print line
 ranges in `-T` for code, as the mount's outline does.
 
+### Agent A/B, round 5: named paths and search (Teague's pick)
+
+Teague asked for paths an agent can guess, so it can skip the outline. `DUCKEYEFS_NAMED=1`
+gives each file:
+
+```text
+X@/sec/<key>.md        a heading and everything under it; key = the heading's {#id}, else its
+                       title in lowercase with dashes; a repeated key gets its parent's in front
+                       (getting-started.summary)
+X@/ast/fn/<name>       a function or method with line numbers; Go methods carry the receiver
+                       (conn.serve), so the 33 name clashes in server.go are gone
+X@/ast/fn/<name>.md    a header and the code;  <name>.go / .py: the bare code
+X@/ast/type/<name>     classes, structs, interfaces
+X@/search/WORDS        each hit names the file to read: "L2031 ast/fn/conn.serve: ..."
+```
+
+Part of a name works when only one thing matches (`ast/fn/serve`, `sec/refutability`).
+When several match, the file lists their paths. `.md` and `.go`/`.py` forms are made when
+first read, so `ls` shows each definition once.
+
+8 lookups that name a function or a heading but not where it is: 4 in Go and Python, 4 in
+EPUB, DOCX and markdown. One agent per question per approach, 24 agents in all.
+
+| | Right | Calls | Content tokens | Code (4) | Docs (4) |
+|---|---|---|---|---|---|
+| Plain files | 8 / 8 | 9 | 42,577 | 21,320 | 21,257 |
+| Mount, named paths | 8 / 8 | 8 | 45,986 | 21,598 | 24,388 |
+| CLI | 8 / 8 | 8 | 45,876 | 22,015 | 23,861 |
+
+- **The named paths worked.** All 8 mount agents read the right file on their first guess,
+  with no outline read. Two guessed only part of a key (`reference-counted-smart-pointer`,
+  `refutability`), and it resolved.
+- **But plain tools did as well.** When the question names the thing, one `grep -A` or
+  `sed` finds and prints it in one call. 23 of 24 agents used one call. Plain needed a
+  second call once.
+- **Plain read less on documents.** One mount agent read the whole 4.8 KB refutability
+  section. The other grepped the Rc section with 2 to 4 lines of context and got 3.7 KB.
+  The plain agent on the same question used `grep -o` on the unzipped EPUB and got 0.4 KB,
+  only the sentence it needed.
+- **The prompts were not the same length.** The mount's instructions were about 180 tokens
+  longer than plain's, and the CLI's about 90. Taking that out leaves the mount at about
+  44.6k and the CLI at about 45.1k, against plain's 42.6k. The order does not change.
+
+Named paths make the mount as good as the CLI's `-Q` and `-S`, not better. For lookups by
+name, neither beats a well-prompted grep. The 20% line is not met.
+
 ## Limits of this spike
 
 - extensions.duckdb.org and community-extensions.duckdb.org are blocked from this
@@ -244,13 +290,18 @@ ranges in `-T` for code, as the mount's outline does.
   source (yyjson is DuckDB's own copy). webbed (HTML) and read_lines were not built.
 - The DOCX and EPUB files were made by pandoc from this repo's markdown docs, so they are
   short and cleanly styled. Real Word files will be longer and messier.
-- 17 tasks over three rounds, one run each. Only one task asked the agent to find the
+- 29 tasks over five rounds, one run each. Only one task asked the agent to find the
   file. Real sessions ask many questions per agent, which spreads the fixed costs.
 - Single-threaded FUSE session: one slow parse blocks every other request on the mount.
 
 ## Next steps
 
-Round 4 does not change the verdict. On structure questions the mount beat plain tools,
+Round 5 does not change the verdict either: named paths and search with file paths worked
+as designed, and tied the CLI. Two tests are still open. In a Read-only test, agents have
+Read and Glob but no shell, so plain tools lose grep. In a composition test, the mount's
+views are piped to jq or awk. Neither has been run.
+
+Round 4 did not change the verdict. On structure questions the mount beat plain tools,
 mostly on one EPUB task, and beat the CLI by 9%, under the 20% line. The useful part of the
 mount is its outline with line ranges, and the CLI can give that with a small change.
 
@@ -267,6 +318,7 @@ export DUCKDB_LIB_DIR=... DUCKDB_INCLUDE_DIR=... LD_LIBRARY_PATH=...   # libduck
 cargo build --release   # libduckdb with panduck linked in, for DOCX/EPUB
 DUCKEYEFS_LOG=1 target/release/duckeyefs SOURCE MOUNTPOINT   # --show lists the F@ folders
 DUCKEYEFS_COMPACT=1 target/release/duckeyefs SOURCE MOUNTPOINT   # short outlines, sections/NNN.md
+DUCKEYEFS_NAMED=1 DUCKEYEFS_COMPACT=1 target/release/duckeyefs SOURCE MOUNTPOINT   # sec/<key>.md, ast/fn/<name>
 python3 bench/measure.py MOUNTPOINT SOURCE
 umount MOUNTPOINT
 ```

@@ -113,14 +113,17 @@ view       = companion ( readme | table | whole | unit | mtable | query | verb |
 
 readme     = [ model "/" ] "README.md"
 table      = "outline." tfmt                     ; outline.tsv
-whole      = model "." fmt                       ; doc.md, log.tsv
+whole      = model "." fmt                       ; doc.md, log.tsv, data.csv
 unit       = model "/" [ kind "/" ] key [ "." fmt ]
                                                  ; doc/sec/installer-options.md
                                                  ; ast/fn/conn.serve.go
                                                  ; ast/conn.serve   (short form, 4.4)
+                                                 ; data/col/email
 mtable     = model "/" mname "." tfmt            ; doc/links.tsv
            | "log/" ( "level" | "source" ) "/" value [ "." tfmt ]
                                                  ; log/level/error.tsv
+           | "data/" ( "schema" | "summary" ) "." tfmt
+                                                 ; data/schema.tsv
 query      = "dynamic/" term *( "/" term ) "/" result
                                                  ; dynamic/text:max header/hits
                                                  ; grammar in section 7.1
@@ -128,7 +131,7 @@ verb       = "bin/" ( "search" | "select" | "duckeye" | "duckdb" )
                                                  ; only with --bin
 error      = "error.txt"                         ; only when the build failed
 
-model      = "doc" | "ast" | "log"               ; v0.1.0; "data" and "transcript" reserved
+model      = "doc" | "ast" | "log" | "data"      ; v0.1.0; "transcript" reserved
 kind       = see section 4.2
 tfmt       = "tsv" | "json" | "md"
 result     = "hits" [ ".md" | ".json" ] | "units.tsv" | "error.txt"
@@ -152,6 +155,10 @@ to itself, joined with `.`.
   `FROM prices` in `bin/duckdb` name the same table.
 - A definition's name is its identifier. A method's chain starts with its type: Python
   `ArgumentParser.exit`, Rust `AppState.new`, Go `conn.serve` (the receiver type).
+- A column's key is its name as DuckDB reports it (`DESCRIBE`), and a sheet's key is its
+  name in the workbook. They do not nest, so a `.` in such a name is part of the name;
+  `/` is written `%2F` and `%` is `%25`, as in `dynamic/` (7.1). So `data/col/email` and
+  `SELECT email FROM data` in `bin/duckdb` name the same column.
 - Two units with the same chain and kind get `~2`, `~3` in source order.
 - Section numbers never appear in a key. ("Use their actual IDs or text", Teague,
   2026-12-10.)
@@ -170,6 +177,8 @@ model's own types, so a path and a query say the same thing:
 | `ast` | `type/` | classes, structs, enums, traits, interfaces, type aliases | sitting_duck `DEFINITION_CLASS` (`.class`) and type definitions (`is_type_definition`); see the known conflict in section 15 |
 | `ast` | `var/` | top-level variables and constants, and fields of types | sitting_duck `.var` (`DEFINITION_VARIABLE`) |
 | `ast` | `mod/` | modules and namespaces declared in the file | sitting_duck `.mod` (`DEFINITION_MODULE`) |
+| `data` | `col/` | columns: one file per column, its values in row order | DuckDB `DESCRIBE` (`column_name`); `duckeye_core::data::columns_sql` |
+| `data` | `sheet/` | the sheets of an `.xlsx` workbook, each a table | the workbook's sheet names (`duckeye_core::source::xlsx_sheets`), read with `read_xlsx(..., sheet := NAME)` |
 
 A kind folder that would be empty for a file is not listed. A Python file with no
 module-level constants has no `ast/var/`.
@@ -184,9 +193,15 @@ Each model folder also has fixed tables, which are not kind folders:
 | `ast/imports.tsv` | `line text` | sitting_duck `.import` (`EXTERNAL_IMPORT`) |
 | `log/level/LEVEL` | the `log.tsv` rows with that level, one file per level found | duck_hunt `level` |
 | `log/source/SOURCE` | the `log.tsv` rows with that source, one file per source found | duck_hunt `source` |
+| `data/schema.tsv` | `column type null` | DuckDB `DESCRIBE` |
+| `data/summary.tsv` | DuckDB's `SUMMARIZE` columns (`column_name column_type min max approx_unique avg std q25 q50 q75 count null_percentage`) | `duckeye -z` |
 
 `log/level/` and `log/source/` list a file for each value in the log, in lower case:
 `log/level/error`, `log/level/warn`. The bare name is TSV.
+
+In an `.xlsx` file, `data/` is the first sheet: `data.tsv`, `data/col/` and the two fixed
+tables describe it, and `data/sheet/NAME` is each sheet whole. A workbook with one sheet
+has no `sheet/` folder. Columns of the other sheets are not in v0.1.0 (section 13).
 
 ### 4.3 `README.md`: context for each model
 
@@ -195,7 +210,8 @@ Each model folder also has fixed tables, which are not kind folders:
 
 - What the file is (type, model, size, lines, when it was parsed).
 - Each folder, with its count of units and two or three real paths from this file:
-  `ast/fn/conn.serve`, `ast/type/Server`.
+  `ast/fn/conn.serve`, `ast/type/Server`. For data, the row and column counts and
+  the first five columns with their types.
 - How to get other formats: the extensions that this model takes (section 5).
 - How to query: two or three real `dynamic/` paths for this file, and with `--bin` the
   `bin/` verbs with one real example each.
@@ -248,6 +264,18 @@ of `KEY.fmt` builds them. (Listing every format would multiply each folder by ab
 | `doc` | `.md`, `.markdown`, `.rst`, `.docx`, `.odt`, `.epub` | `read_markdown_blocks`, panduck `read_<fmt>_blocks` | markdown, duck_block_utils; panduck for the last four and for the `doc/` tables |
 | `ast` | the languages sitting_duck reads (`.rs .py .go .js .ts .c .cpp .java` and others) | `duckeye_core::classes::definitions_sql` | sitting_duck |
 | `log` | `.log` | duck_hunt, `auto` then the line pattern `TIME LEVEL source: message` | duck_hunt |
+| `data` | `.csv`, `.tsv`, `.parquet`, `.pq`, `.json`, `.jsonl`, `.ndjson`, `.yaml`, `.yml`, `.xlsx` | `duckeye_core::data::load_sql`: `read_csv`, `read_parquet`, `read_json`; `read_yaml` for YAML; `read_xlsx` for workbooks | core and json, parquet; yaml; excel |
+
+Data notes:
+
+- A `.json` file whose root holds `pandoc-api-version` is a Pandoc document and gets
+  `doc`, as in the CLI.
+- `.yaml` and `.yml` move from `ast` to `data` (decision D7). sitting_duck reads YAML, but
+  it gives no `fn/` or `type/` units, so its `ast/` companion had only the outline.
+- `.toml` stays `ast` in v0.1.0. The `toml` extension has no build for DuckDB v2.0.1, so no
+  reader gives it rows. When one does, `.toml` moves to `data` in a minor version.
+- A CSV that is not UTF-8 is read again as Latin-1, as the core does today
+  (`data::needs_latin1`).
 
 A file type whose extension is missing at mount start gets no companion, and the mount's
 log says which extension was missing.
@@ -264,10 +292,18 @@ output for the same selection, so the mount and the CLI give the same bytes.
 | `ast/KIND/KEY` | code with file line numbers (`-n`) | heading, kind, line range, fenced code | n/a | n/a | one row: key, kind, start, end, text | n/a | n/a | the code, no numbers |
 | `log.FMT` (all entries) | n/a | counts by level and source | n/a | n/a | rows, JSON Lines | rows, with header | n/a | n/a |
 | `log/level/L`, `log/source/S` | TSV with header | n/a | n/a | n/a | rows, JSON Lines | TSV | n/a | n/a |
+| `data.FMT` (all rows) | n/a | markdown table (`-d -t md`) | n/a | n/a | rows, JSON Lines (`-d -t jsonl`) | rows, with header (`-d -t tsv`) | `-d -t csv` | n/a |
+| `data/col/NAME` | one value a line, TSV escapes | n/a | n/a | n/a | `{"row":N,"value":V}`, JSON Lines | `row value`, with header | n/a | n/a |
+| `data/sheet/NAME` | TSV with header | markdown table | n/a | n/a | rows, JSON Lines | TSV | CSV | n/a |
+| `data/schema.FMT`, `data/summary.FMT` | n/a | markdown table | n/a | n/a | rows, JSON Lines | rows, with header | n/a | n/a |
 | `outline.FMT` | n/a | indented list | n/a | n/a | rows, JSON Lines | rows, with header | n/a | n/a |
 | `dynamic/TERMS/hits` | hits as text | `hits.md`: hits as markdown | n/a | n/a | `hits.json`: hits, JSON Lines | `units.tsv`: one row per unit matched | n/a | n/a |
 
 `.json` on a table means JSON Lines: one object a line. `jq` reads it as a stream.
+
+`row` is the 1-based row number in the file's own order, header not counted. A
+`data.FMT` of a file near `--max-file-mb` is built on read like any view and is not kept
+in the cache if it is larger than a quarter of `--cache-mb`.
 
 v0.1.0 has no whole-file `ast.FMT`. The source file is the raw form, and `outline.tsv`
 is the table.
@@ -291,6 +327,12 @@ The same columns as `duckeye -T --tsv`, in the same order, plus `unit`:
 | `unit` | text | The path to read for it, relative to the file's companion, in the kind-folder form: `doc/sec/installer-options`, `ast/fn/conn.serve` |
 
 The CLI gets the `unit` column too, so both front ends stay the same (`duckeye-core`).
+
+For a data file the outline has one row per column: `kind` is `column`, `level` 1,
+`name` the column name, `unit` `data/col/NAME`, and `start`, `end`, `lines`,
+`words_incl_subsections` empty. A workbook adds a `sheet` row at level 1 for each sheet,
+with its columns at level 2 under the first sheet only. So `D/@/outline.tsv` answers
+"which files have a column named `email`" in one read.
 
 ### 6.2 `log.tsv` and `log.json`
 
@@ -333,11 +375,27 @@ result     = "hits" | "hits.md" | "hits.json" | "units.tsv" | "error.txt"
 |---|---|---|
 | `text:WORDS` | blocks that hold every word, case ignored; space or `+` between words. In a document a block is a paragraph, list item, table or code fence; in code it is a line | `dynamic/text:max header/hits` |
 | `sel:SELECTOR` | each match of a duckeye CSS selector (`duckeye -Q`). A term that starts with `.`, `#` or `[` is a selector with no `sel:` | `dynamic/.fn:async/hits`, `dynamic/sel:code[language=sh]/hits` |
-| `kind:K` | units in one kind folder (4.2): `fn`, `type`, `var`, `mod`, `sec`, `code`, `table` | `dynamic/kind:fn/text:timeout/hits` |
+| `kind:K` | units in one kind folder (4.2): `fn`, `type`, `var`, `mod`, `sec`, `code`, `table`, `col`, `sheet` | `dynamic/kind:fn/text:timeout/hits` |
 | `name:GLOB` | units whose key matches the glob (`*`, `?`), case ignored | `dynamic/kind:fn/name:serve*/units.tsv` |
 | `in:KEY` | only inside the unit `KEY`, resolved as in 4.4 | `dynamic/in:installation/text:sudo/hits` |
 | `lines:A-B` | units or blocks that overlap source lines A to B | `dynamic/lines:100-140/units.tsv` |
 | `level:L`, `source:S` | log entries with that level or source | `dynamic/level:error/text:timeout/hits` |
+
+On a data file, a block is a row, and the terms mean:
+
+| Term | On data |
+|---|---|
+| `text:WORDS` | rows where the row's values, as text and joined, hold every word, case ignored |
+| `kind:col`, `kind:sheet` | with `name:`, which columns or sheets go in `units.tsv` |
+| `name:GLOB` | columns (or sheets) whose name matches |
+| `in:KEY` | only the column `KEY`, or only the sheet `KEY`: `dynamic/in:email/text:example.com/hits` |
+| `lines:A-B` | rows A to B, by `row` number |
+| `sel:`, `level:`, `source:` | not for data: `error.txt` says so and names `bin/duckdb` |
+
+A data `hits` file is TSV: a `row` column, then the row's columns, one header line. Its
+`hits.md` is a markdown table and `hits.json` is JSON Lines. `units.tsv` has one row per
+column that holds a match. v0.1.0 has no comparison term (`=`, `<`); filters beyond
+`text:` and `in:` go through `bin/duckdb` (section 13).
 
 Rules:
 
@@ -407,6 +465,9 @@ that companion; it runs as the caller, not as the mount.
   `fn`, `type`, `var`, `mod`, `imports`, `outline`.
 - For a log, views `log` (the `log.tsv` rows), `entries` (duck_hunt's own rows) and
   `outline`.
+- For data, views `data` (the file's rows, the same `FROM` as `duckeye -d`), `schema`,
+  `outline`, and for a workbook one view per sheet, named by the sheet (as
+  `duckeye_core::source::alias_sql` names them today).
 
 Then `USE f`, so `FROM prices` or `FROM fn WHERE name LIKE 'serve%'` works with no
 prefix. Extra arguments go to `duckdb`, so `bin/duckdb -c 'FROM outline'` runs one query.
@@ -449,6 +510,7 @@ v0.1.0. Targets are p95 unless the row says otherwise.
 | First build of a 500-page EPUB | 1.4 s | under 3 s |
 | `grep -r` over the mount, companions hidden, against the source | 15 ms against 5 ms | under 4 times the source |
 | Folder `outline.tsv`, 47 files, cold | 1.2 s (CLI `-T --tsv`) | under 2 s |
+| `data.tsv` of a 10 MB CSV, cold, to the last byte | not measured | under 1 s |
 | Memory after all views of 64 files are built | 199 MB | under `--cache-mb` (256 MB) |
 | Changed file to new view | 1 s | 1 s |
 
@@ -475,11 +537,13 @@ v0.1.0. Targets are p95 unless the row says otherwise.
 Tests in the repo:
 
 - **T1 Golden views.** For each fixture under `fixtures/` (markdown with code blocks and a
-  table, Rust, Python, Go, DOCX, EPUB, a log), the expected bytes of every view in section
+  table, Rust, Python, Go, DOCX, EPUB, a log, a CSV, a Parquet file, JSON Lines, a YAML
+  list of records, an `.xlsx` with two sheets, a Latin-1 CSV), the expected bytes of every view in section
   5 and of each `README.md`. Run by `test.sh`.
 - **T2 CLI parity.** For each fixture, `outline.tsv` equals `duckeye -T --tsv`, `log.tsv`
   equals `duckeye -f log --tsv`, `dynamic/text:W/hits` equals `duckeye -s W --blocks`, and each
-  `doc.FMT` equals `duckeye -t FMT`.
+  `doc.FMT` equals `duckeye -t FMT`. For data, each `data.FMT` equals `duckeye -d -t FMT`
+  and `data/summary.tsv` equals `duckeye -z -t tsv`.
 - **T3 Resolution.** Exact, suffix, part, ambiguous and missing keys, `~2` duplicates, the
   `Response.json` case, kind folder against short form, and a unit named `README`.
   Query terms: each field, term order, `%2F` and `%25`, a bare word (error), a bad selector
@@ -493,7 +557,8 @@ Tests in the repo:
   more than 10 ms.
 - **T7 Performance.** Section 10 targets, scripted from `bench/measure.py`.
 - **T8 Verbs.** `bin/search W` equals `dynamic/text:W/hits`; `bin/duckdb -c 'FROM outline'` equals `outline.tsv` for each fixture;
-  `doc/table/KEY.tsv` equals `bin/duckdb -c 'FROM KEY'`; a missing `duckdb` gives exit 127.
+  `doc/table/KEY.tsv` equals `bin/duckdb -c 'FROM KEY'`; `data.tsv` equals
+  `bin/duckdb -c 'FROM data'`; a missing `duckdb` gives exit 127.
 
 Gates before the beta is published (decision D3):
 
@@ -501,7 +566,8 @@ Gates before the beta is published (decision D3):
   kind folders, `dynamic/`, `bin/` verbs, `README.md`. Pass: calls and right answers no worse than
   round 10's mount (22 calls, 16/16).
 - **G3 CLI parity changes merged:** `unit` column in `-T --tsv`, stack lines joined in
-  `-f log --tsv`, `-s --blocks`.
+  `-f log --tsv`, `-s --blocks`, and `duckeye-core` opens `.yaml` and `.yml` as data with
+  `read_yaml` (today `reader.rs` gives them sitting_duck's `yaml` language).
 - **G4** T1 to T8 pass in CI on Linux.
 - **G5** Teague says yes to publishing.
 
@@ -512,7 +578,11 @@ G1 is not used again.)
 
 | Item | Why not in v0.1.0 |
 |---|---|
-| `data` model (CSV, Parquet, JSON, XLSX) | `duckeye -d` and plain tools already read these; no spike test |
+| `data/key/` for config files (`data/key/server.port` in a YAML or JSON object) | Needs the CLI's `-Q '#key'` in `duckeye-core`; `cat` of the file answers today |
+| `.toml` as `data` | The `toml` extension has no build for DuckDB v2.0.1 |
+| A comparison term in `dynamic/` (`col:NAME=VALUE`, `<`, `>`) | No spike test; `bin/duckdb` does it; a grammar for values needs a choice of types |
+| `col/` and `schema.tsv` for sheets after the first | One folder per sheet doubles the tree; `bin/duckdb` has every sheet |
+| `.zip`, `.git`, `.duckdb`, `.sqlite` | Each holds many tables or files; the CLI reads them, but a layout needs its own decision |
 | `transcript` model | Name reserved; no reader or test yet |
 | Whole-file `ast.FMT` | The source is the raw form; no task in the spike needed it |
 | More `ast` kind folders (`call/`, `try/`, `loop/` ...) | sitting_duck has the classes, but a folder of every call is large and no task needed one; `bin/select .call` covers it |
@@ -553,6 +623,11 @@ Decided:
   ("Maybe we can move those to a /dynamic/ or something like /proc", Teague.) Name
   `dynamic/` chosen by Teague, 2026-12-10, over `query/` and `q/`.
 - **D6 `type/` stays.** Teague chose `type/` over `class/`, 2026-12-10.
+- **D7 A `data` model.** "Add a data/ model too" (Teague, 2026-12-10). For CSV, TSV,
+  Parquet, JSON, YAML and XLSX: kind folders `col/` and `sheet/`, tables `schema.tsv` and
+  `summary.tsv`, the same readers as `duckeye -d`. Choices made in writing it, open to
+  change: YAML moves from `ast` to `data`; TOML stays `ast` until its extension builds;
+  `dynamic/` gets no new field for data.
 
 Known conflict, kept on purpose:
 

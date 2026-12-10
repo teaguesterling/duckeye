@@ -88,5 +88,5 @@ The old socket, `DUCKEYE_LLM_API` and `DUCKEYE_TIINY_HOST` settings are gone. Wi
 |---|---|
 | `0` | Success |
 | `1` | General error (no section match, unreadable file, SQL error) |
-| `2` | Unsupported format, or a needed extension does not load or is too old (for example `-f log` with panduck v0.15.0) |
+| `2` | Unsupported format, or a needed extension does not load or is too old (for example `-f log` without duck_hunt) |
 | `64` | Command line usage error (invalid flag or argument) |

@@ -9,7 +9,7 @@ description: >-
   YAML, TOML, XLSX, ZIP, git logs). Also activate when querying code by CSS
   selectors (-Q), or when the user mentions duckeye, dep, der, sitting_duck, or
   duck_block_utils.
-version: 0.27.0
+version: 0.28.0
 ---
 
 # duckeye — Terminal Document & Source AST Reader
@@ -41,7 +41,17 @@ cat FILE | duckeye -                # read from stdin (sniffs format, shebangs, 
 duckeye -f html page.txt            # override format detection
 duckeye -d -D FILE                  # -D undoes an earlier -d (e.g. set by der)
 duckeye -V                          # print duckeye's version, then exit
+duckeye -f log:pytest_text ci.log   # a log as blocks (-f log alone finds the format)
+duckeye -d -f log ci.log -w "severity = 'error'"   # the event table, filtered
+duckeye -f transcript s.jsonl       # a session transcript: speakers and tool calls
+duckeye -t unparse -Q '.func' app.py   # source code rebuilt and formatted (-t unparse:black)
 ```
+
+`-f FAMILY:SUB` names a reader family: `ast:LANG`, `log[:FORMAT]`, `transcript[:RUNTIME]`, `doc:FMT`, `data:FMT`.
+`-f log` needs `duck_hunt` (`duckeye --update` installs it). `-f transcript` needs
+`quackie_stack`, which is not on the community registry; build it from its repository.
+`-t unparse` is for source code only. A run on a file needs no writable temp folder; stdin and code files
+with no suffix still use one.
 
 ### Navigating & AST CSS Selectors
 
@@ -54,7 +64,7 @@ duckeye -Q '.class#Calculator' FILE # extract specific class & methods
 duckeye -Q '.func:async' FILE       # extract async functions
 duckeye -Q '.func[name^=test_]' FILE # extract test functions
 duckeye -T 'src/**/*.py'            # glob outline across multiple source files
-# Known issue (v0.27.0): use one file at a time; a glob mixes the outlines.
+# Known issue (v0.28.0): use one file at a time; a glob mixes the outlines.
 duckeye -d 'data/*.parquet'         # aggregate raw data over multiple files
 ```
 

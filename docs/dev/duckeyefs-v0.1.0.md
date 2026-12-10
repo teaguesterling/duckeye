@@ -13,7 +13,8 @@ and the app. It runs the same SQL as the CLI. It adds no data model of its own.
 
 The design comes from the duckeyefs spike (branch `spike/duckeyefs`,
 `prototypes/duckeyefs/README.md`, rounds 1 to 10). The layout page that compares the
-spike's layout with this one is published as an artifact, linked from the task.
+spike's layout with this one: https://claude.ai/artifact/Kqp6rGGhUyCc82QunUzGvn (private to
+Teague).
 
 ## 1. Why ship it, and for whom
 

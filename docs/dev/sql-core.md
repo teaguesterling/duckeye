@@ -28,7 +28,7 @@ Android app, must run the same SQL as the CLI. The design is in
 | pure | `DUCKEYE_SQL_PURE` | DuckDB core only | mode is `section` or `search` (`-S`, `-s`), and in the zim `-s` corpus query |
 | blocks | `DUCKEYE_SQL_BLOCKS` | duck_block_utils | every code source (sitting_duck reader), with `pure` before it |
 | toc | `DUCKEYE_SQL_TOC` | duck_block_utils | mode is `toc` (`-T`) |
-| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only (an `.rst` plan also calls the notes group, a `-T` plan the toc group) | a markdown, HTML or panduck-read file, whole, `-T` or `-S`, with or without `-Q`, `--reader` and `--sheet` (no `-s`, `-n`, `--json`, `-R`); the planner, see below |
+| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only (an `.rst` plan also calls the notes group, a `-T` plan the toc group, a `-n` plan the blocks group) | a markdown, HTML or panduck-read file, whole, `-T` or `-S`, with or without `-Q`, `--reader` and `--sheet`; one source code file, whole, `-T` or `-S`, with or without `-n` (no `-s`, `--json`, `-R`, `-Q` on code); the planner, see below |
 
 `--reader` has no group. panduck owns reading mode: duckeye calls `doc_reader_blocks`,
 the blocks-list form of `doc_reader`, and a host calls the same panduck functions.
@@ -307,9 +307,9 @@ functions return no position column. duckeye's own macros break that tie on the 
 position. A caller must therefore pass the list through `duck_blocks_reorder` first,
 which makes `element_order` unique (measured: 10 distinct from 5).
 
-### The planner: `duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false, sheet := NULL)`
+### The planner: `duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false, sheet := NULL, number := false)`
 
-Group: plan. Status: branch `sql-plan-md`, twelve readers, three modes, `-Q`, `--reader`, `--sheet`.
+Group: plan. Status: branch `sql-plan-md`, twelve document readers and source code, three modes, `-Q`, `--reader`, `--sheet`, `-n`.
 
 The planner builds the SQL for a run as text, and `duckeye_run` runs that text with
 `query()`. Because the group only builds text, it binds with no extension loaded: the
@@ -321,8 +321,8 @@ with the caller, and `duckeye_exts(path, fmt, mode, selector, reader, sheet)` na
 | Macro | Returns |
 |---|---|
 | `duckeye_exts(path, fmt, mode := 'full', selector := NULL, reader := false, sheet := NULL)` | the extensions to load, base first, in `LOAD` order |
-| `duckeye_sql(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false, sheet := NULL)` | the statement, or NULL when the planner does not cover the path or mode |
-| `duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false, sheet := NULL)` | the rows of that statement |
+| `duckeye_sql(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false, sheet := NULL, number := false)` | the statement, or NULL when the planner does not cover the path or mode |
+| `duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false, sheet := NULL, number := false)` | the rows of that statement |
 | `duckeye_reader_sql(doc_sql)` | `--reader`'s narrowing of the blocks that `doc_sql` returns |
 | `duckeye_sheet_sql(doc_sql, sheet)` | `--sheet`: dmb's `dcs_apply` over the blocks that `doc_sql` returns, with the sheet file's text |
 | `duckeye_select_sql(doc_sql, selector, path)` | a `-Q` selection over the blocks that `doc_sql` returns, as one `SELECT` |
@@ -352,8 +352,26 @@ host that plans `-T` loads the toc group too, and ignores `fmt`. A section state
 plan loads panduck whatever the reader. The empty-result messages ("no headings in",
 "no section matching") stay in the script, which tests the output as before. The script routes the case
 through `duckeye_run` only when it built the plain read itself, or that read wrapped by
-`--reader` or `--sheet` as the planner wraps it: no `-n` (it wraps the read), and no `-f` on
-a file whose suffix differs.
+`--reader`, `--sheet` or `-n` as the planner wraps it, and no `-f` on a file whose suffix
+differs.
+
+Source code is the thirteenth reader, `'code'`: one file whose suffix is one of the script's
+code suffixes (`.py`, `.rs`, `.go`, `.c`, `.js`, `.ts`, `.java`, `.sh`, `.sql`, `.css` and
+the others in its code arm). The whole file is sitting_duck's `ast_to_blocks_list` in style
+`'source'`: the file's bytes in whole-line code blocks, with a heading for each definition.
+`-T` and `-S` read the definitions outline, `ast_to_blocks_list` with no style. The script
+also creates `__ast` and `__sel` tables for a code file; no planned statement reads them, so
+the planner leaves them out. The script plans a code file only by its own suffix, not a glob
+and not with `-f`. It plans the whole file only when it would use style `'source'` itself:
+not an empty file, and not a sitting_duck before v1.20.0. `-Q` on code stays on the script, because sitting_duck applies it inside
+the read. When style `'source'` fails on bytes DuckDB cannot decode, the planned run fails,
+and the rerun without the planner takes the script's own fallback.
+
+`number := true` is `-n`: each code block that carries `start_line` gets its file line
+numbers, after a section and before a selection, as the script does. A code block without
+`start_line` fails with the script's message. A `-n` plan calls `duckeye_number_lines`, so
+a host that plans `-n` loads the blocks group too. The script refuses `-n` on a document
+and with `-T` before it plans anything.
 
 `reader := true` is `--reader`: panduck's `doc_reader_blocks` chooses which blocks stay,
 and the read is narrowed before a section, a selector or an outline, as the script does.
@@ -414,6 +432,16 @@ exit code compared for each of the six formats:
   549 are the same error. Time is within 1% (medians of 11 runs: 1,347 against 1,349 ms on
   100 KB, 3.54 against 3.53 s on 5 MB). Four `duckdb` starts of about 280 ms each make
   most of that time.
+- Source code and `-n`: 160 code files in 31 languages (up to 6 per suffix, plus an empty
+  file, a file with undecodable bytes, an upper-case suffix and a file with no final
+  newline), 14 cases each (six formats, `-n` as text and md, `-T`, `-S`, `-n -S`, a missing
+  section, `-n -T`, `-n -Q .func`): 2,240 of 2,240 identical. 1,766 print output; 474 are
+  the same error.
+- Source code time (medians of 9 runs): a planned run costs about 25 to 40 ms more than the
+  script on a whole file (for example 348 against 307 ms for `-n` on a 3 KB file). Creating
+  the plan group's 30 macros takes about 20 ms of that, and `query()` about 6 ms. `-T` on a
+  255 KB file is about 300 ms faster (846 against 1,149 ms), because the planner does not
+  build the `__ast` table that the script parses the file for.
 - Time: the routed run is within about 3% of the script, inside the spread between runs.
   `-T` costs the same. `-S` through `query()` costs about 15 to 30 ms more on a medium
   file (median 370 against 337 ms with the planner off) and nothing measurable on a 5 MB one.

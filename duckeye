@@ -399,14 +399,17 @@ EOF
 # outline (-T, mode 'toc') and one section (-S, mode 'section', with section := the
 # glob). full and section write any -t format; toc ignores fmt. An rst statement calls
 # duckeye_drop_note_bodies and a toc statement calls duckeye_toc_text, so a host that
-# plans those loads the notes or toc group too. This is the first path of the script
+# plans those loads the notes or toc group too. One source code file (reader 'code') is
+# sitting_duck's ast_to_blocks_list: style 'source' whole, the definitions outline for -T
+# and -S. number := true is -n (duckeye_number_pre); a -n plan loads the blocks group.
+# This is the first path of the script
 # moved into SQL (Teague, 2026-12-09: "SQL macros"; 2026-12-10: "TOC and section modes",
-# "-Q as one SELECT", "Do --reader next", "Do --sheet next").
+# "-Q as one SELECT", "Do --reader next", "Do --sheet next", "Do -n next").
 #   duckeye_exts(path, fmt, mode, selector, reader, sheet)  the extensions, in LOAD order
-#   duckeye_sql(path, fmt, mode, section, selector, reader, sheet)  the statement; NULL when
+#   duckeye_sql(path, fmt, mode, section, selector, reader, sheet, number)  the statement; NULL when
 #                                                    the planner does not cover the path
-#   duckeye_run(path, fmt, mode, section, selector, reader, sheet)  runs it
-# Each wrap (reader, sheet, section, selector) is a _pre and a _post macro, '' when off,
+#   duckeye_run(path, fmt, mode, section, selector, reader, sheet, number)  runs it
+# Each wrap (reader, sheet, section, number, selector) is a _pre and a _post macro, '' when off,
 # joined around the read by duckeye_plan_doc_sql. A macro copies an argument into each place
 # it names it, so CASE WHEN x THEN wrap(inner) ELSE inner END doubled the read at each level:
 # binding duckeye_sql took 76 ms that way and 7 ms this way (MEASURED, v2.0.1).
@@ -437,10 +440,12 @@ CREATE OR REPLACE MACRO duckeye_reader(path) AS CASE
   WHEN lower(path) LIKE '%.textile' THEN 'textile'
   WHEN lower(path) LIKE '%.mediawiki' THEN 'mediawiki'
   WHEN lower(path) LIKE '%.ipynb' THEN 'ipynb'
-  WHEN lower(path) LIKE '%.rst' THEN 'rst' END;
+  WHEN lower(path) LIKE '%.rst' THEN 'rst'
+  WHEN regexp_matches(lower(path), '\.(py|pyi|pyw|rs|go|c|h|cpp|hpp|cc|cxx|c\+\+|hh|hxx|js|jsx|mjs|cjs|ts|tsx|java|kt|kts|cs|swift|rb|ruby|php|php3|php4|php5|phtml|lua|r|sh|bash|zsh|zig|dart|sql|gql|graphql|tf|tfvars|hcl|css)$') THEN 'code' END;
 CREATE OR REPLACE MACRO duckeye_reader_exts(reader) AS CASE
   WHEN reader = 'markdown' THEN ['markdown'] WHEN reader = 'html' THEN ['webbed']
-  WHEN reader = 'ipynb' THEN ['panduck', 'markdown'] WHEN reader IS NOT NULL THEN ['panduck'] END;
+  WHEN reader = 'ipynb' THEN ['panduck', 'markdown'] WHEN reader = 'code' THEN ['sitting_duck']
+  WHEN reader IS NOT NULL THEN ['panduck'] END;
 CREATE OR REPLACE MACRO duckeye_doc_sql(path) AS CASE duckeye_reader(path)
   WHEN 'ipynb' THEN 'SELECT list(b) AS blocks FROM read_panduck_doc(''' || duckeye_sqlq(path)
                     || ''', expand_embedded := true) b'
@@ -575,7 +580,12 @@ CREATE OR REPLACE MACRO duckeye_reader_post(reader) AS CASE WHEN reader THEN '))
               lambda b, i: struct_update(b, element_order := i::INTEGER)) FROM __read))' ELSE '' END;
 CREATE OR REPLACE MACRO duckeye_reader_sql(doc_sql) AS
   duckeye_reader_pre(true) || doc_sql || duckeye_reader_post(true);
-CREATE OR REPLACE MACRO duckeye_base_sql(path, sheet) AS CASE
+CREATE OR REPLACE MACRO duckeye_code_sql(path, mode) AS CASE WHEN mode = 'full' THEN
+    'SELECT blocks FROM ast_to_blocks_list(''' || duckeye_sqlq(path)
+    || ''', style := ''source'', include_metadata := false)'
+  ELSE 'SELECT flatten(list(blocks)) AS blocks FROM ast_to_blocks_list(''' || duckeye_sqlq(path) || ''')' END;
+CREATE OR REPLACE MACRO duckeye_base_sql(path, mode, sheet) AS CASE
+  WHEN duckeye_reader(path) = 'code' THEN duckeye_code_sql(path, mode)
   WHEN sheet IS NOT NULL AND duckeye_reader(path) = 'html' THEN
     'SELECT list(b) AS blocks FROM read_html_blocks(''' || duckeye_sqlq(path)
     || ''', capture_attributes := ''classes'') b'
@@ -586,21 +596,27 @@ CREATE OR REPLACE MACRO duckeye_sheet_pre(sheet) AS CASE WHEN sheet IS NULL THEN
 CREATE OR REPLACE MACRO duckeye_sheet_post(sheet) AS CASE WHEN sheet IS NULL THEN '' ELSE ')' END;
 CREATE OR REPLACE MACRO duckeye_sheet_sql(doc_sql, sheet) AS
   duckeye_sheet_pre(sheet) || doc_sql || duckeye_sheet_post(sheet);
-CREATE OR REPLACE MACRO duckeye_plan_doc_sql(path, mode, section, selector, reader, sheet) AS
-  duckeye_select_pre(selector) || duckeye_section_pre(mode) || duckeye_sheet_pre(sheet)
-  || duckeye_reader_pre(reader) || duckeye_base_sql(path, sheet) || duckeye_reader_post(reader)
+CREATE OR REPLACE MACRO duckeye_number_pre(number) AS CASE WHEN number THEN 'SELECT CASE
+  WHEN len(list_filter(blocks, lambda b: b.element_type = ''code'' AND b.attributes[''start_line''] IS NULL)) > 0
+  THEN error(''-n: line numbers for definitions (-Q .func/.class, -S/-s on code) need sitting_duck''''s ast_to_blocks to carry start_line (teaguesterling/duckeye#14)'')
+  ELSE duckeye_number_lines(blocks) END AS blocks FROM (' ELSE '' END;
+CREATE OR REPLACE MACRO duckeye_number_post(number) AS CASE WHEN number THEN ')' ELSE '' END;
+CREATE OR REPLACE MACRO duckeye_plan_doc_sql(path, mode, section, selector, reader, sheet, number) AS
+  duckeye_select_pre(selector) || duckeye_number_pre(number) || duckeye_section_pre(mode)
+  || duckeye_sheet_pre(sheet)
+  || duckeye_reader_pre(reader) || duckeye_base_sql(path, mode, sheet) || duckeye_reader_post(reader)
   || duckeye_sheet_post(sheet) || duckeye_section_post(mode, section)
-  || duckeye_select_post(selector, path);
+  || duckeye_number_post(number) || duckeye_select_post(selector, path);
 CREATE OR REPLACE MACRO duckeye_sql(path, fmt, mode := 'full', section := NULL, selector := NULL,
-    reader := false, sheet := NULL) AS
+    reader := false, sheet := NULL, number := false) AS
   CASE WHEN mode IN ('full', 'section', 'toc') THEN 'WITH doc AS MATERIALIZED (' END
-  || duckeye_plan_doc_sql(path, mode, section, selector, reader, sheet) || ') '
+  || duckeye_plan_doc_sql(path, mode, section, selector, reader, sheet, number) || ') '
   || CASE WHEN mode = 'toc' THEN 'SELECT toc FROM doc, duckeye_toc_text(doc.blocks)'
      ELSE 'SELECT ' || duckeye_emit_sql(fmt, 'blocks') || ' FROM doc WHERE blocks IS NOT NULL' END;
 CREATE OR REPLACE MACRO duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL,
-    reader := false, sheet := NULL) AS TABLE
+    reader := false, sheet := NULL, number := false) AS TABLE
   FROM query(duckeye_sql(path, fmt, mode := mode, section := section, selector := selector,
-                         reader := reader, sheet := sheet));
+                         reader := reader, sheet := sheet, number := number));
 EOF
 
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
@@ -3285,8 +3301,10 @@ FROM (SELECT *, count(*) OVER () AS n FROM __ast WHERE depth = 0)"
         src_doc=$doc
       fi
     else
-      premacro+="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src'$ast_lang_arg, peek := 'full');
+      # The planner leaves these tables out: no statement of -T or -S reads them.
+      src_ast_pre="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src'$ast_lang_arg, peek := 'full');
 CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
+      premacro+=$src_ast_pre
       doc="SELECT flatten(list(blocks)) AS blocks FROM ast_to_blocks_list('$src'${ast_lang:+, language := '$(q "$ast_lang")'})"
     fi ;;
   .family)
@@ -3566,12 +3584,16 @@ esac
 # block without one comes from sitting_duck's ast_to_blocks before v1.19.0 (definitions:
 # -Q .func, -S/-s on code), and numbering it from 1 would print WRONG numbers -- so refuse
 # it, loudly. From v1.19.0 those blocks carry start_line and this never fires.
-if [[ -n $number_lines ]]; then
-  [[ -n ${code_src:-} ]] || die "-n numbers source code lines; '$f' is not source code" 64
-  doc="SELECT CASE
+# duckeye_number_pre and duckeye_number_post (group "plan") build the same wrap.
+number_doc() {
+  printf '%s' "SELECT CASE
   WHEN len(list_filter(blocks, lambda b: b.element_type = 'code' AND b.attributes['start_line'] IS NULL)) > 0
   THEN error('-n: line numbers for definitions (-Q .func/.class, -S/-s on code) need sitting_duck''s ast_to_blocks to carry start_line (teaguesterling/duckeye#14)')
-  ELSE duckeye_number_lines(blocks) END AS blocks FROM ($doc)"
+  ELSE duckeye_number_lines(blocks) END AS blocks FROM ($1)"
+}
+if [[ -n $number_lines ]]; then
+  [[ -n ${code_src:-} ]] || die "-n numbers source code lines; '$f' is not source code" 64
+  doc=$(number_doc "$doc")
 fi
 
 #
@@ -3634,14 +3656,14 @@ else
 fi
 
 # The planner (group "plan") covers a markdown, HTML or panduck-read file, whole, -T or -S, with or without -Q,
-# --reader and --sheet: when
+# --reader and --sheet, and one source code file, whole, -T or -S, with or without -n: when
 # nothing above wrapped the reader arm's doc, the statement comes from duckeye_run()
 # instead of being built here. The bytes must not change (scripts/parity.sh).
 # An RST read carries the notes group (duckeye_drop_note_bodies), which its planned
 # statement calls too, so that premacro is kept and the plan group follows it. -T and -S
 # set their own group first (toc; pure, which the section statement does not call but
-# keeps). The read must reach the statement unwrapped: $doc is $plan_doc, or for -S
-# exactly section_span_doc of it, so -n stays on the script.
+# keeps). The read must reach the statement as the planner wraps it: $doc is $plan_doc,
+# with -S's section_span_doc and then -n's number_doc around it when given.
 # -Q compares what the read was before doc_select wrapped it, and the planner builds the
 # selection itself (duckeye_select_sql).
 r_doc=$doc r_pre=$premacro
@@ -3662,11 +3684,27 @@ case $mode in
   section) plan_pre=$DUCKEYE_SQL_PURE ;;
   *)       plan_pre=unplanned ;;
 esac
+# The read as the planner wraps it: -S's span, then -n's numbers (duckeye_number_pre).
+# Only source code takes -n.
+p_doc=$plan_doc
+[[ $mode == section ]] && p_doc=$(section_span_doc "$plan_doc")
+[[ -n $number_lines ]] && p_doc=$(number_doc "$p_doc")
+# A code file, one by its own suffix: the planner reads it with ast_to_blocks_list, the
+# whole file in style 'source' (src_doc), -T and -S as definitions. Its __ast and __sel
+# tables are left out: no planned statement reads them. The blocks group stays for -n.
+p_code=
+if [[ -n ${code_src:-} && -z ${selector:-} && -z $ast_lang && -z $norm && -z $data_ast &&
+      $src == "$(q "$f")" && $f != *[*?]* &&
+      $r_pre == "$plan_pre$DUCKEYE_SQL_PURE$DUCKEYE_SQL_BLOCKS$src_ast_pre" ]] &&
+   { [[ $mode == full && -n $src_doc && $plan_read == "$src_doc" ]] ||
+     [[ $mode != full && $plan_read == "SELECT flatten(list(blocks)) AS blocks FROM ast_to_blocks_list('$src')" ]]; }; then
+  p_code=1 r_pre=${r_pre%"$src_ast_pre"}
+fi
 if [[ -z ${DUCKEYE_NO_PLAN:-} && $plan_pre != unplanned && -z $json_out && -z $rank_criterion &&
       -z $md_text && -z $nosfx && -n $p_ok &&
-      ( ( $mode != section && $r_doc == "$plan_doc" ) ||
-        ( $mode == section && $r_doc == "$(section_span_doc "$plan_doc")" ) ) &&
-      ( ( $r_pre == "$plan_pre" &&
+      $r_doc == "$p_doc" &&
+      ( ( -n $p_code && $r_pre == "$plan_pre$DUCKEYE_SQL_PURE$DUCKEYE_SQL_BLOCKS" ) ||
+        ( $r_pre == "$plan_pre" &&
           ( $p_read == "SELECT list(b) AS blocks FROM read_markdown_blocks('$src') b" ||
             $p_read == "SELECT list(b) AS blocks FROM read_html_blocks('$src'$html_args) b" ||
             $p_read == "SELECT list(b) AS blocks FROM read_panduck_doc('$src', expand_embedded := true) b" ||
@@ -3689,6 +3727,7 @@ if [[ -z ${DUCKEYE_NO_PLAN:-} && $plan_pre != unplanned && -z $json_out && -z $r
   [[ -n $q_render ]] && plan_args+=", selector := '$(q "$selector")'"
   [[ -n $reader ]] && plan_args+=", reader := true"
   [[ -n $sheet ]] && plan_args+=", sheet := '$(q "$sheet_src")'"
+  [[ -n $number_lines ]] && plan_args+=", number := true"
   sql="FROM duckeye_run('$(q "$f")', '$out_fmt'$plan_args);"
 fi
 

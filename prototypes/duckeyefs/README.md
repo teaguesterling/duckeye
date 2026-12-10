@@ -465,6 +465,53 @@ The useful product is the table, not the mount: `-T --tsv` and `-f log --tsv` in
 give agents the same one-pipeline answers. The mount adds nothing on these tasks that the
 CLI does not.
 
+### Agent A/B, round 10: block search and short prompts, rounds 3 and 5 again (Teague's pick)
+
+Teague asked to improve the search-first and lookup-by-name cases, then rerun rounds 3
+and 5. Two changes:
+
+- **Search returns the block, not the section.** The mount's `bin/search WORDS` prints
+  each block (paragraph, list, code fence) that holds all the words, with its section file
+  and line range: `sec/installer-options.md L3-21:` and then the block. On code it prints
+  each line with its definition and range: `L1033 ast/fn/Server.maxHeaderBytes (L1029-1034)`.
+  The CLI got the same as `duckeye -s 'WORDS' --blocks FILE...`: each matching block with
+  its heading (`§ Ownership Rules: ...`), or each code line with its definition and range,
+  over many files in one DuckDB process (about 1 s for the 10 files).
+- **Short prompts.** Each approach got about 60 words: what its tools do, nothing more.
+  The CLI prompt no longer says to add `-t md`.
+
+The round 3 and round 5 questions and prompts were not saved word for word, so I rebuilt
+them: 8 search-first questions (the file is not named) and 8 lookups by name, over the
+same files (the round 3 mixed folder, plus `installation.md`, `reader.rs` and the app's
+`lib.rs`). I checked every answer by hand first. Compare the three approaches inside this
+round, not with the old rounds. One agent per question for each approach, 48 in all, run
+16 at a time.
+
+| | Mount | CLI | Plain |
+|---|---|---|---|
+| **Round 3 questions right** | 8/8 | 7.5/8 | 8/8 |
+| **Round 5 questions right** | 8/8 | 8/8 | 8/8 |
+| **Calls** | 22 | 29 | 28 |
+| **Wall-clock, summed** | 81.7 s | 133.2 s | 90.3 s |
+| **Content tokens** | 99,773 | 98,685 | 94,522 |
+
+- **Every approach now answers these questions.** The one miss: a CLI agent listed the 9
+  `AppState` fields and then called them 10.
+- **The mount is fastest and uses the fewest calls**: 1.4 calls per question, and 12 of 16
+  questions in one call. The block search gave the answer and its place in one read.
+- **The CLI is slowest.** Its calls are about as many as plain tools, and each `duckeye`
+  run starts DuckDB and loads extensions (about 1 to 2 s each).
+- **Plain tools used the fewest tokens, by about 5%.** These questions all have a word to
+  grep for, which is where plain tools are strongest. The token differences are small
+  next to the prompt and system cost every agent pays.
+- **Where the places differ:** for DOCX and EPUB, plain agents gave line numbers in the
+  unzipped XML ("paragraph 1734 of word/document.xml"). Mount agents gave the section
+  file and its lines, and CLI agents the heading. Only the last two help a person find it.
+
+So block search and short prompts fixed what Teague asked about: no wrong answers from
+the mount, fewer calls, no whole sections read. They did not make duckeye cheaper than
+grep on questions that grep can answer.
+
 ## Limits of this spike
 
 - extensions.duckdb.org and community-extensions.duckdb.org are blocked from this
@@ -475,11 +522,16 @@ CLI does not.
   Teague's pick.
 - The DOCX and EPUB files were made by pandoc from this repo's markdown docs, so they are
   short and cleanly styled. Real Word files will be longer and messier.
-- 55 tasks over nine rounds, one run each. Only one task asked the agent to find the
+- 55 tasks over nine rounds and 16 questions in round 10, one run each. Only one task asked the agent to find the
   file. Real sessions ask many questions per agent, which spreads the fixed costs.
 - Single-threaded FUSE session: one slow parse blocks every other request on the mount.
 
 ## Next steps
+
+Round 10 (block search, short prompts, rounds 3 and 5 rebuilt) got every approach to
+16/16 or near it. The mount was fastest with the fewest calls; plain tools used about 5%
+fewer tokens. Keep `-s --blocks` in the CLI; its per-call start-up time is the next cost
+to cut.
 
 Round 9 (a duck_hunt log reader in the CLI, `-f log --tsv FILE...`) closed the last gap: on
 all four many-file questions the CLI and the mount both used one call each and got every

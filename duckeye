@@ -424,6 +424,8 @@ Options:
   -T --tsv FILE...       one outline table over many files, for awk and sort:
                          file kind level name start end lines
                          words_incl_subsections (--jsonl: one JSON object a row)
+  -s WORDS --blocks FILE...  only the matching paragraph or code line, with its
+                         heading, or its definition and line range
   -f log --tsv FILE...   one log table over many files, one row per entry:
                          file line time level source message (duck_hunt;
                          -f log:FORMAT picks a duck_hunt format)
@@ -1346,6 +1348,74 @@ toc_table() {
   duckdb -no-agent -cmd ".mode $mode" -cmd ".nullvalue ''" -c "SET autoload_known_extensions=false; $(duckeye_load_sql markdown duck_block_utils sitting_duck panduck $DUCKEYE_EXTS) $sql;" ||
     die 'the outline table query failed' 1
 }
+# -s WORDS --blocks FILE...: search that returns the matching block, not the section
+# (duckeyefs spike, round 10). Documents: each paragraph, list item or code block whose text
+# holds all the words (any case), with the heading it sits under; -S 'HEADING' FILE prints the
+# whole section. Code: each line that holds them, with its innermost definition and that
+# definition's line range. One duckdb process for all FILEs; at most 60 hits.
+search_blocks() {
+  local words=$1; shift
+  local f q base ext lang reader parts=() w cond='' lw
+  (( $# )) || die '-s --blocks needs at least one FILE' 64
+  for w in $words; do
+    lw=${w,,}; lw=${lw//\'/\'\'}; lw=${lw//\\/\\\\}; lw=${lw//%/\\%}; lw=${lw//_/\\_}
+    cond+=" AND lower(txt) LIKE '%$lw%' ESCAPE '\\'"
+  done
+  [[ -n $cond ]] || die '-s needs search text' 64
+  for f in "$@"; do
+    [[ -f $f ]] || die "no such file: $f" 66
+    q=${f//\'/\'\'}; base=${f##*/}; base=${base//\'/\'\'}; ext=${f##*.}; ext=${ext,,}
+    reader= lang=
+    case $ext in
+      md|markdown) reader=read_markdown_blocks ;;
+      docx) reader=read_docx_blocks ;; odt) reader=read_odt_blocks ;;
+      epub) reader=read_epub_blocks ;; rst) reader=read_rst_blocks ;;
+      rs) lang=rust ;; go) lang=go ;; py) lang=python ;; js|mjs) lang=javascript ;;
+      ts) lang=typescript ;; c|h) lang=c ;; cc|cpp|hpp) lang=cpp ;; java) lang=java ;;
+      rb) lang=ruby ;; sh|bash) lang=bash ;;
+      *) reader=read_text ;;
+    esac
+    if [[ $reader == read_text ]]; then
+      parts+=("(WITH l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$q'))
+ SELECT '$base' AS file, n AS o, 'L' || n || ': ' || left(trim(txt), 200) AS hit FROM l WHERE true$cond)")
+    elif [[ -n $reader ]]; then
+      parts+=("(WITH r AS MATERIALIZED (SELECT * FROM $reader('$q')),
+ b AS (SELECT *, sum(CASE WHEN kind = 'block' THEN 1 ELSE 0 END) OVER (ORDER BY element_order) AS bid FROM r),
+ g AS (SELECT bid, min(element_order) AS o, arg_min(element_type, element_order) AS et,
+        coalesce(first(content ORDER BY element_order), string_agg(content, '' ORDER BY element_order) FILTER (WHERE kind = 'inline'), '') AS txt FROM b GROUP BY bid),
+ h AS (SELECT *, last_value(CASE WHEN et = 'heading' THEN txt END IGNORE NULLS) OVER (ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS sec FROM g)
+ SELECT '$base' AS file, o, '§ ' || coalesce(sec, '(before the first heading)') || ': ' ||
+   CASE WHEN length(txt) > 600 THEN left(txt, 600) || ' ...' ELSE txt END AS hit
+ FROM h WHERE et NOT IN ('heading', 'section', 'div', 'list') AND trim(txt) <> ''$cond)")
+    else
+      parts+=("(WITH a AS (SELECT * FROM read_ast('$q', '$lang')),
+ d AS (SELECT name, replace(replace(replace(type, '_definition', ''), '_declaration', ''), '_item', '') AS kind, start_line, end_line FROM a
+       WHERE is_definition(semantic_type) AND is_construct(flags) AND coalesce(name, '') <> '' AND depth > 0
+         AND semantic_type_to_string(semantic_type) <> 'DEFINITION_VARIABLE'),
+ l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$q')),
+ m AS (SELECT * FROM l WHERE true$cond)
+ SELECT '$base' AS file, m.n AS o, 'L' || m.n || ' ' ||
+   coalesce((SELECT arg_min(d.kind || ' ' || d.name || ' (L' || d.start_line || '-' || d.end_line || ')', d.end_line - d.start_line)
+             FROM d WHERE d.start_line <= m.n AND m.n <= d.end_line), '(top level)') || ': ' || left(trim(m.txt), 200) AS hit FROM m)")
+    fi
+  done
+  local IFS=$'\n' sql first=1 p
+  sql="SELECT file, hit FROM ("
+  for p in "${parts[@]}"; do (( first )) || sql+=" UNION ALL "; sql+="SELECT * FROM $p"; first=0; done
+  sql+=") ORDER BY file, o"
+  duckdb -no-agent -noheader -list -c "SET autoload_known_extensions=false; $(duckeye_load_sql markdown duck_block_utils sitting_duck panduck $DUCKEYE_EXTS)
+    CREATE TEMP TABLE r AS $sql; SELECT CASE WHEN (SELECT count(DISTINCT file) FROM r) > 1 THEN file || ' ' ELSE '' END || hit FROM r LIMIT 60;
+    SELECT CASE WHEN count(*) = 0 THEN 'no matches' WHEN count(*) > 60 THEN '... ' || (count(*) - 60) || ' more; add a word to narrow it' END FROM r WHERE true HAVING count(*) = 0 OR count(*) > 60;" ||
+    die 'the search query failed' 1
+}
+if [[ " $* " == *" --blocks "* ]]; then
+  _words=; _files=(); _next=0
+  for _a in "$@"; do
+    if (( _next )); then _words=$_a; _next=0; continue; fi
+    case $_a in -s|--search) _next=1 ;; --blocks) ;; -*) die "$_a does not apply to -s --blocks" 64 ;; *) _files+=("$_a") ;; esac
+  done
+  search_blocks "$_words" "${_files[@]}"; exit $?
+fi
 # -f log[:FORMAT] --tsv / --jsonl FILE...: one log table over many files (duckeyefs spike,
 # round 9). One row per entry, through duck_hunt's read_duck_hunt_log, in one duckdb process:
 #   file line time level source message

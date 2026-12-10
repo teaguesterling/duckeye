@@ -442,8 +442,8 @@ fn to_layout2(files: &mut BTreeMap<String, Vec<u8>>, abs: &str, code: bool) {
     let q = abs.replace('\'', "'\\''");
     files.insert(
         "bin/search".into(),
-        "#!/bin/sh\n# bin/search WORDS...: each line that holds all the words (any case), tagged with the\n\
-# section or definition it is in and the file to read for all of it.\n\
+        "#!/bin/sh\n# bin/search WORDS...: documents: each block holding all the words (any case), with its\n\
+# section file and line range; code and logs: each line, with its definition and range.\n\
 [ $# -gt 0 ] || { echo 'usage: bin/search WORDS...' >&2; exit 64; }\n\
 exec cat \"$(dirname \"$0\")/../search/$*\"\n"
             .to_string()
@@ -556,9 +556,11 @@ word of a line; its last part alone works when only one definition matches.\n{ou
     Ok(files)
 }
 
-const SEARCH_README: &str = "cat search/WORDS (words joined by +, any case) lists each line that holds all the words, \
-with the section or definition it is in (with DUCKEYEFS_NAMED, the file to read for all of it). Example: cat 'search/reference+count'\n";
+const SEARCH_README: &str = "cat search/WORDS (words joined by +, any case): in a document, each paragraph or block that holds all \
+the words, with its section file and line range there; in code or a log, each line that holds them, with its definition and \
+that definition's line range. Example: cat 'search/reference+count'\n";
 const SEARCH_MAX: usize = 60;
+const BLOCK_MAX: usize = 600;
 
 /// `search/<words>`: the lines that hold every word, each tagged with the section (documents)
 /// or the innermost definition (code) it sits in, so one read finds and places the matches.
@@ -593,7 +595,7 @@ fn search(files: &BTreeMap<String, Vec<u8>>, q: &str) -> Vec<u8> {
                     out.push(format!("L{n}: {}", clip(l)));
                     continue;
                 }
-                let at = inner.map(|(q, _, _)| q.as_str()).unwrap_or("(top level)");
+                let at = inner.map(|(q, a, z)| format!("{q} (L{a}-{z})")).unwrap_or_else(|| "(top level)".into());
                 out.push(format!("L{n} {at}: {}", clip(l)));
             }
         }
@@ -602,28 +604,41 @@ fn search(files: &BTreeMap<String, Vec<u8>>, q: &str) -> Vec<u8> {
         for (k, v) in files.range(dir.to_string()..) {
             let Some(id) = k.strip_prefix(dir) else { break };
             let text = String::from_utf8_lossy(v);
-            let mut lines = text.lines();
             let title = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim_start_matches('#').trim().split(" {#").next().unwrap_or("").to_string();
-            let mut fence = false;
-            let mut first = true;
-            for l in lines.by_ref() {
-                if l.trim_start().starts_with("```") {
-                    fence = !fence;
-                }
+            // Blocks of the section's own body (up to its first subheading): runs of
+            // non-blank lines, a fenced code block kept whole. Each match is the block alone,
+            // with its line range in the section file, so `sed -n` or the file gives the rest.
+            let lines: Vec<&str> = text.lines().collect();
+            let mut blocks: Vec<(usize, usize)> = Vec::new();
+            let (mut fence, mut seen_head, mut cur): (bool, bool, Option<usize>) = (false, false, None);
+            for (i, l) in lines.iter().enumerate() {
+                let is_fence = l.trim_start().starts_with("```");
                 if !fence && l.starts_with('#') {
-                    if first {
-                        first = false;
-                    } else {
-                        break;
-                    }
+                    if let Some(a) = cur.take() { blocks.push((a, i - 1)); }
+                    if seen_head { break; }
+                    seen_head = true;
+                    blocks.push((i, i));
+                    continue;
                 }
-                if hit(l) {
-                    if named() {
-                        out.push(format!("sec/{id}: {}", clip(l)));
-                    } else {
-                        out.push(format!("{} {}: {}", id.trim_end_matches(".md"), title.chars().take(50).collect::<String>(), clip(l)));
-                    }
+                if is_fence { fence = !fence; }
+                if !fence && !is_fence && l.trim().is_empty() {
+                    if let Some(a) = cur.take() { blocks.push((a, i - 1)); }
+                } else if cur.is_none() {
+                    cur = Some(i);
                 }
+            }
+            if let Some(a) = cur { blocks.push((a, lines.len() - 1)); }
+            for (a, z) in blocks {
+                let body = lines[a..=z].join("\n");
+                if !hit(&body) { continue; }
+                let flat: String = lines[a..=z].iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n  ");
+                let mut t: String = flat.chars().take(BLOCK_MAX).collect();
+                if flat.chars().count() > BLOCK_MAX { t += " ..."; }
+                if a != z { t = format!("\n  {t}"); }
+                let at = if named() { format!("sec/{id}") } else { format!("{} {}", id.trim_end_matches(".md"), title.chars().take(50).collect::<String>()) };
+                let range = if a == z { format!("L{}", a + 1) } else { format!("L{}-{}", a + 1, z + 1) };
+                let t = if a != z { t } else { format!(" {t}") };
+                out.push(format!("{at} {range}:{t}"));
             }
         }
     }

@@ -281,6 +281,55 @@ EPUB, DOCX and markdown. One agent per question per approach, 24 agents in all.
 Named paths make the mount as good as the CLI's `-Q` and `-S`, not better. For lookups by
 name, neither beats a well-prompted grep. The 20% line is not met.
 
+### Agent A/B, round 6: composition with .json and .tsv views (Teague's pick)
+
+Teague's idea: views in `.json` and `.tsv` make jq and awk useful at once, and composing
+them should cut tokens and time. New views on the mount (`DUCKEYEFS_NAMED=1`):
+
+- `X@/outline.tsv` and `X@/outline.json` for documents (key, level, title, words, path) and
+  code (name, kind, start, end, lines, path). The .json has one object per line.
+- A plain-text log reader for `X.log`: `X@/outline.md` (counts by level and source) and
+  `X@/as/tsv`, `X@/as/json` (line, time, level, source, message, with stack lines joined
+  to their entry).
+
+Four tasks, each run once with the mount, the CLI and plain tools (12 agents). T1 and T2
+span several files, where one glob pipeline should win. The CLI has no log reader in this
+build (duck_hunt is not built), so its T3 and T4 agents used plain tools on the log.
+
+| Task | Mount | CLI | Plain |
+|---|---|---|---|
+| T1 five longest functions, argparse.py + server.go | 1 call, 5.4 s | 2 calls, 19.7 s | 1 call, 12.5 s |
+| T2 headings per level, 2 .md + 2 .docx | 1 call, 5.4 s | 1 call, 6.7 s | 1 call, 6.6 s |
+| T3 ERROR entries per hour, app.log | 1 call, 5.4 s | 2 calls, 9.5 s | 2 calls, 11.7 s |
+| T4 source with most WARN+ERROR, app.log | 1 call, 4.9 s | 2 calls, 6.5 s | 2 calls, 5.5 s |
+| **Right answers** | 4 of 4 | 4 of 4 | 4 of 4 |
+| **Calls** | 4 | 7 | 6 |
+| **Wall-clock, summed** | 21.1 s | 42.4 s | 36.4 s |
+| **Total billed tokens** | 629,789 | 631,442 | 631,677 |
+| **Content tokens** (billed minus a do-nothing agent) | 22,429 | 24,082 | 24,317 |
+
+- **Time and calls: the mount won.** Every mount agent answered in one pipeline, with no
+  look at the file first. The others spent a call on `head` to learn the format, or (CLI
+  T1) on a sample of the JSON. Summed time was half the CLI's and 58% of plain's.
+- **Tokens: the mount won, but by less than 20%.** Content tokens were 7% under the CLI and
+  8% under plain. The mount's prompt was about 135 tokens longer than plain's; taking that
+  out makes it about 10% under plain. Total billed tokens differ by 0.3%, because each
+  agent's fixed overhead (about 152k) is far larger than the work.
+- **Plain got T1 right with a fragile script.** Its one call was a 600-character awk that
+  guessed function ends from Python indentation and Go closing braces. It matched here.
+  The mount's T1 was `awk` over two `outline.tsv` files and needed no guess.
+- **The log trap caught no one.** `grep -c ' ERROR '` counts 270, because 43
+  "Caused by: ERROR 1205" stack lines also hold the word. All agents split fields with awk
+  and got 227. The CLI and plain agents checked for this with extra calls; the mount
+  agents did not need to, because stack lines are joined to their entry.
+- **One run each, run at the same time.** Times are noisy, and 12 agents ran at once. The
+  call counts and the T1 script are the firmer evidence.
+
+Composition makes the mount faster and simpler, which supports Teague's idea. It does not
+reach the 20% token line on these tasks, because the tasks are small next to the fixed
+cost of an agent. The saving should grow with the number of files a glob covers, which
+these tasks did not test (2 to 4 files each).
+
 ## Limits of this spike
 
 - extensions.duckdb.org and community-extensions.duckdb.org are blocked from this
@@ -290,16 +339,19 @@ name, neither beats a well-prompted grep. The 20% line is not met.
   source (yyjson is DuckDB's own copy). webbed (HTML) and read_lines were not built.
 - The DOCX and EPUB files were made by pandoc from this repo's markdown docs, so they are
   short and cleanly styled. Real Word files will be longer and messier.
-- 29 tasks over five rounds, one run each. Only one task asked the agent to find the
+- 33 tasks over six rounds, one run each. Only one task asked the agent to find the
   file. Real sessions ask many questions per agent, which spreads the fixed costs.
 - Single-threaded FUSE session: one slow parse blocks every other request on the mount.
 
 ## Next steps
 
+Round 6 is the first round where the mount clearly won on time and calls: 4 calls in
+21 s, against 7 in 42 s for the CLI and 6 in 36 s for plain tools, all answers right. On
+tokens it was 7 to 10% better, still under the 20% line. A test with globs over many files
+(10 or more) is the next one that could reach it. A Read-only test (no shell) is also open.
+
 Round 5 does not change the verdict either: named paths and search with file paths worked
-as designed, and tied the CLI. Two tests are still open. In a Read-only test, agents have
-Read and Glob but no shell, so plain tools lose grep. In a composition test, the mount's
-views are piped to jq or awk. Neither has been run.
+as designed, and tied the CLI.
 
 Round 4 did not change the verdict. On structure questions the mount beat plain tools,
 mostly on one EPUB task, and beat the CLI by 9%, under the 20% line. The useful part of the

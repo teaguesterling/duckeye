@@ -44,10 +44,15 @@ enum Kind {
     /// A document, read into blocks by this table function (markdown, or panduck's readers).
     Doc(&'static str),
     Code(&'static str),
+    /// A log: one entry per line that starts with a time and a level; other lines continue it.
+    Log,
 }
 
 fn kind_of(name: &str) -> Option<Kind> {
     let l = name.to_ascii_lowercase();
+    if l.ends_with(".log") {
+        return Some(Kind::Log);
+    }
     for (ext, reader) in DOC_READERS {
         if l.ends_with(ext) {
             return Some(Kind::Doc(reader));
@@ -223,6 +228,7 @@ fn build_doc_named(
     let mut outline = String::new();
     let mut used = HashMap::new();
     let mut stack: Vec<(i32, String)> = Vec::new();
+    let mut table: Vec<Vec<Cell>> = Vec::new();
     for (n, title, level, md) in rows {
         let md = md.unwrap_or_default();
         if n == 0 {
@@ -246,8 +252,16 @@ fn build_doc_named(
         } else {
             outline += &format!("{indent}{t} → {key}\n");
         }
+        table.push(vec![
+            Cell::S(key.clone()),
+            Cell::N(level as i64),
+            Cell::S(t.to_string()),
+            Cell::N(md.split_whitespace().count() as i64),
+            Cell::S(format!("sec/{key}.md")),
+        ]);
         files.insert(format!("sec/{key}.md"), md.into_bytes());
     }
+    put_table(&mut files, "outline", &["key", "level", "title", "words", "path"], &table);
     outline = if outline.is_empty() { "(no headings)\n".into() } else { format!("{SEC_HEAD}{outline}") };
     files.insert("outline.md".into(), outline.into_bytes());
     let whole: Option<String> = db
@@ -256,6 +270,109 @@ fn build_doc_named(
         .map_err(|e| e.to_string())?;
     files.insert("as/md".into(), whole.unwrap_or_default().into_bytes());
     files.insert("search/README".into(), SEARCH_README.as_bytes().to_vec());
+    Ok(files)
+}
+
+/// One cell of a `.tsv` / `.json` view.
+enum Cell {
+    S(String),
+    N(i64),
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o += "\\\"",
+            '\\' => o += "\\\\",
+            '\n' => o += "\\n",
+            '\t' => o += "\\t",
+            '\r' => o += "\\r",
+            c if (c as u32) < 0x20 => o += &format!("\\u{:04x}", c as u32),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// The same rows as `<name>.tsv` (a header line, then tab-separated rows) and `<name>.json`
+/// (one JSON object per line), so awk and jq work on a view with no parsing (Teague,
+/// 2026-12-10: "converting to .json means jq becomes useful, .tsv means awk").
+fn put_table(files: &mut BTreeMap<String, Vec<u8>>, name: &str, cols: &[&str], rows: &[Vec<Cell>]) {
+    let mut tsv = cols.join("\t") + "\n";
+    let mut json = String::new();
+    for r in rows {
+        let cells: Vec<String> = r
+            .iter()
+            .map(|c| match c {
+                Cell::S(s) => s.replace(['\t', '\n', '\r'], " "),
+                Cell::N(n) => n.to_string(),
+            })
+            .collect();
+        tsv += &(cells.join("\t") + "\n");
+        let fields: Vec<String> = cols
+            .iter()
+            .zip(r)
+            .map(|(k, c)| match c {
+                Cell::S(s) => format!("{}:{}", json_str(k), json_str(s)),
+                Cell::N(n) => format!("{}:{n}", json_str(k)),
+            })
+            .collect();
+        json += &format!("{{{}}}\n", fields.join(","));
+    }
+    files.insert(format!("{name}.tsv"), tsv.into_bytes());
+    files.insert(format!("{name}.json"), json.into_bytes());
+}
+
+const LEVELS: [&str; 8] = ["TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "WARNING", "ERROR", "FATAL"];
+
+/// A log: an entry starts with a line `<time> <LEVEL> <source>: <message>`; a line that does
+/// not (a stack trace) belongs to the entry above it. This spike parses that one shape itself,
+/// because duck_hunt (duckeye's log reader) is not built in this container.
+fn build_log(path: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    let mut by_level: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, l) in text.lines().enumerate() {
+        let mut it = l.splitn(4, ' ');
+        let (t, lv) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+        if t.starts_with(|c: char| c.is_ascii_digit()) && LEVELS.contains(&lv) {
+            let src = it.next().unwrap_or("").trim_end_matches(':').to_string();
+            let msg = it.next().unwrap_or("").to_string();
+            *by_level.entry(lv.to_string()).or_insert(0) += 1;
+            *by_source.entry(src.clone()).or_insert(0) += 1;
+            rows.push(vec![Cell::N(i as i64 + 1), Cell::S(t.to_string()), Cell::S(lv.to_string()), Cell::S(src), Cell::S(msg)]);
+        } else if let Some(Cell::S(m)) = rows.last_mut().and_then(|r| r.get_mut(4)) {
+            m.push_str(" | ");
+            m.push_str(l.trim());
+        }
+    }
+    let mut files = BTreeMap::new();
+    let first = rows.first().and_then(|r| if let Cell::S(t) = &r[1] { Some(t.clone()) } else { None }).unwrap_or_default();
+    let last = rows.last().and_then(|r| if let Cell::S(t) = &r[1] { Some(t.clone()) } else { None }).unwrap_or_default();
+    let mut outline = format!(
+        "{} entries from {first} to {last}. as/tsv and as/json have one entry per row: line, time, level, source, \
+message (a stack trace is joined to its entry with \" | \").\nlevels:",
+        rows.len()
+    );
+    for (k, v) in &by_level {
+        outline += &format!(" {k} {v}");
+    }
+    outline += "\nsources:";
+    for (k, v) in &by_source {
+        outline += &format!(" {k} {v}");
+    }
+    outline.push('\n');
+    files.insert("outline.md".into(), outline.into_bytes());
+    let mut t = BTreeMap::new();
+    put_table(&mut t, "as", &["line", "time", "level", "source", "message"], &rows);
+    for (k, v) in t {
+        files.insert(k.replacen("as.", "as/", 1), v);
+    }
+    files.insert("search/README".into(), SEARCH_README.as_bytes().to_vec());
+    files.insert("search/.src".into(), text.into_bytes());
     Ok(files)
 }
 
@@ -325,6 +442,7 @@ fn build_code(db: &Connection, path: &str, lang: &str, ext: &str) -> Result<BTre
     let mut used = HashMap::new();
     let mut stack: Vec<String> = Vec::new();
     let mut defs = String::new();
+    let mut table: Vec<Vec<Cell>> = Vec::new();
     for (name, kind, sig, start, end, nest) in rows {
         let nest = nest.max(0) as usize;
         if !worth_a_file(&kind, nest) {
@@ -345,6 +463,14 @@ fn build_code(db: &Connection, path: &str, lang: &str, ext: &str) -> Result<BTre
             let (a, z) = (start.max(1) as usize, end.max(start) as usize);
             files.insert(format!("ast/{bk}/{qual}"), numbered(&lines, a, z).into_bytes());
             defs += &format!("{qual}\t{start}\t{end}\t{bk}\t{short}\n");
+            table.push(vec![
+                Cell::S(qual.clone()),
+                Cell::S(short.clone()),
+                Cell::N(start),
+                Cell::N(end),
+                Cell::N(end - start + 1),
+                Cell::S(format!("ast/{bk}/{qual}")),
+            ]);
             let sig: String = sig.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
             outline += &format!("{}{qual} {short} L{start}-{end}: {sig}\n", "  ".repeat(nest));
             continue;
@@ -378,6 +504,9 @@ word of a line; its last part alone works when only one definition matches.\n{ou
     files.insert("search/.defs".into(), defs.into_bytes());
     files.insert("search/.src".into(), text.into_bytes());
     files.insert("search/.ext".into(), ext.as_bytes().to_vec());
+    if named() {
+        put_table(&mut files, "outline", &["name", "kind", "start", "end", "lines", "path"], &table);
+    }
     Ok(files)
 }
 
@@ -414,6 +543,10 @@ fn search(files: &BTreeMap<String, Vec<u8>>, q: &str) -> Vec<u8> {
             let n = i + 1;
             if hit(l) {
                 let inner = defs.iter().filter(|(_, a, z)| *a <= n && n <= *z).min_by_key(|(_, a, z)| z - a);
+                if defs.is_empty() {
+                    out.push(format!("L{n}: {}", clip(l)));
+                    continue;
+                }
                 let at = inner.map(|(q, _, _)| q.as_str()).unwrap_or("(top level)");
                 out.push(format!("L{n} {at}: {}", clip(l)));
             }
@@ -584,6 +717,7 @@ impl DuckeyeFs {
                     let ext = rel.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
                     build_code(&self.db, &p, lang, &ext)
                 }
+                Kind::Log => build_log(&p),
             };
             let files = built.unwrap_or_else(|e| BTreeMap::from([("error.txt".to_string(), format!("{e}\n").into_bytes())]));
             if self.log {

@@ -821,6 +821,15 @@ else fail=$((fail+1)); printf '  FAIL %s\n' 'c3: kept: a code suffix wins over i
 # Schemes and data modes name their own route; they were not asked at b3ad001 either.
 no_leak 'c3: kept: zim:// does not ask panduck' 'panduck_sniff_format' sent_any 'zim://c3.zim/A'
 no_leak 'c3: kept: git:// does not ask panduck' 'panduck_sniff_format' sent_any "git://$TMP/c3repo/x.md"
+# Only a git:// path has an @REF revision. Elsewhere @ is part of the name: a duckeyefs
+# mount path book.epub@/sections/1.md is markdown, and -d read it as an EPUB.
+mkdir -p "$TMP/at/book.epub@/sections" "$TMP/at/data.csv@"
+printf '# Rc and Arc\n\nbody\n' >"$TMP/at/book.epub@/sections/1.md"
+printf '# Read me\n' >"$TMP/at/data.csv@/r.md"
+has     '@ in a path: -d reads the last name'   '"content":"Rc and Arc"' $DUCKEYE -d "$TMP/at/book.epub@/sections/1.md"
+no_leak '@ in a path: -d asks no epub reader'   'read_epub_blocks' sent_any -d "$TMP/at/book.epub@/sections/1.md"
+has     '@ in a path: a view reads it too'      'Rc and Arc' $DUCKEYE "$TMP/at/book.epub@/sections/1.md"
+has     '@ in a path: a .md under data.csv@ is a document' 'Read me' $DUCKEYE -T "$TMP/at/data.csv@/r.md"
 no_leak 'c3: kept: -d does not ask panduck' 'panduck_sniff_format' sent_any -d "$TMP/c3.tab"
 # .txt is panduck's text, which duckeye reads as markdown. It was an unsupported extension.
 cp "$TMP/doc.md" "$TMP/notes.txt"

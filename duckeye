@@ -1644,6 +1644,12 @@ case $norm in
     fi ;;
 esac
 
+# strip_ref PATH: PATH without a git://...@REF revision, for picking a reader by suffix.
+# Only a git:// path has a revision. Anywhere else @ is part of the name: a duckeyefs
+# mount path `book.epub@/sections/349.md` is markdown, and cutting at the @ read it as
+# an EPUB (duckeyefs spike, round 4).
+strip_ref() { if [[ $1 == git://* ]]; then printf '%s' "${1%@*}"; else printf '%s' "$1"; fi; }
+
 # With no -f, panduck names the format from the name and the first bytes. Not asked:
 # zim:// and git://, which name a route by scheme; a glob; -d, -z, -Z, which read data
 # by suffix, where txt means csv; and the kept rows below, which the suffix table routes.
@@ -1659,7 +1665,7 @@ esac
 if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
       $mode != raw && $mode != summary && $mode != profile &&
       ( $f == *://* || ( $f != *\** && $f != *\?* ) ) ]]; then
-  case $(lower "${f%@*}") in
+  case $(lower "$(strip_ref "$f")") in
     *.py|*.pyi|*.pyw|*.rs|*.go|*.c|*.h|*.cpp|*.hpp|*.cc|*.cxx|*.c++|*.hh|*.hxx|\
     *.js|*.jsx|*.mjs|*.cjs|*.ts|*.tsx|*.java|*.kt|*.kts|*.cs|*.swift|*.rb|*.ruby|\
     *.php|*.php3|*.php4|*.php5|*.phtml|*.lua|*.r|*.sh|*.bash|*.zsh|*.zig|*.dart|\
@@ -1742,7 +1748,7 @@ elif [[ -n $fam_fmt ]]; then
   fi
 fi
 
-f_no_ref="${f%@*}"
+f_no_ref=$(strip_ref "$f")
 key=$(lower "$f_no_ref")
 [[ -n $norm ]] && key=".$norm"
 

@@ -36,7 +36,7 @@ MOUNTS=()
 unmount() { if [ "$(id -u)" = 0 ]; then umount "$1"; else fusermount -u "$1" 2>/dev/null || fusermount3 -u "$1"; fi; }
 cleanup() {
   for m in "${MOUNTS[@]}"; do unmount "$m" 2>/dev/null; done
-  pkill -f "duckeyefs serve" -U "$(id -u)" 2>/dev/null
+  [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -76,6 +76,7 @@ mount_fs() { # SRC MNT [options...]: mount in the foreground, in the background
 }
 serve() {
   DUCKEYEFS_TEST_ALLOW_ROOT=$ROOTOK "$B" serve --foreground "$@" 2>>"$T/serve.err" &
+  SERVER_PID=$!
   for _ in $(seq 100); do mountpoint -q "$SERVER" && return 0; sleep 0.05; done
   echo "server did not come up" >&2; return 1
 }

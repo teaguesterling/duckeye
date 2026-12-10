@@ -20,7 +20,8 @@ The table is the product, not the mount. Over 11 rounds, plain grep tied every t
 questions that give a word to search for. The mount and the CLI won where an agent needed a
 table: outlines with line ranges, log entries and data files. Where the mount won, the same
 table went into the CLI (`-T --tsv`, `-f log --tsv`, `-s --blocks`, PR #85), and the CLI then
-tied it. The v0.1.0 mount layout passed the G2 gate (round 11c: 16/16 in 19 calls, bar 22).
+tied it. The v0.1.0 layout passed the G2 gate as a mount (round 11c: 16/16 in 19 calls, bar 22) and
+in linked mode in a real folder (round 11d: 16/16 in 21 calls).
 
 - **The mechanics work and are fast.** A warm `cat` of a view takes 1 to 1.3 ms. The kill
   line was 100 ms. DOCX and EPUB work through panduck with the same SQL as markdown, and a
@@ -660,6 +661,25 @@ mount, one fresh agent each. Results in `bench/round11/results-rerun2.tsv`.
   call, against 3 to 5 s in 11b, so the machine was busier. 3.5 read a 12.7k search result in one call
   where 11b read less over three.
 
+#### Round 11d: G2 in linked mode
+
+The spec (decision D9) put linked mode in the beta, so G2 had to pass again on it. The 16
+files were copied to a real folder, `/tmp/g2l`, and `duckeyefs link /tmp/g2l` wrote one `.@`
+link to the per-user server. The prompt was MOUNT-D with `/tmp/g2l` in place of `/tmp/m12`.
+One fresh agent each, all 16 at once, on a cold server. Results in `bench/round11/results-linked.tsv`.
+
+| Arm | Right | Calls | Content tokens | Time, summed |
+|---|---|---|---|---|
+| Round 10 mount (the bar) | 16 / 16 | 22 | 99,773 | 81.7 s |
+| Round 11c mount D, key fix | 16 / 16 | 19 | 118,277 | 122.4 s |
+| **Round 11d linked, real folder** | **16 / 16** | **21** | **110,709** | **160.0 s** |
+
+- **G2 passes in linked mode:** 16 of 16 right in 21 calls, against 22. The agents read the
+  same paths through a link in a real folder; none had trouble with the link.
+- **Calls are counted from the tool-use count**, as in 11c. The agents' own CALLS lines
+  counted their final reply as well, one more each.
+- 3.1, 3.2, 3.3, 3.5 and 5.2 took 2 calls; the rest took 1.
+
 ## Limits of this spike
 
 - extensions.duckdb.org and community-extensions.duckdb.org are blocked from this
@@ -678,7 +698,7 @@ mount, one fresh agent each. Results in `bench/round11/results-rerun2.tsv`.
 
 1. **Review and merge PR #85** (CLI `-T --tsv`, `-s --blocks`, `-f log --tsv`). These give
    agents with a shell most of what the mount gave, with no mount. Teague's review.
-2. **Beta publish of the v0.1.0 mount.** G2 passed (round 11c). It also waits on G3 (the
+2. **Beta publish of the v0.1.0 mount and linked mode.** G2 passed in both (rounds 11c and 11d). It also waits on G3 (the
    parity PRs merged), G4 (CI) and Teague's yes.
 3. **Data-round features**, in the order that helps the CLI and the mount alike:
    Latin-1 retry for CSV in the CLI, a `--sql` query over the file, nested fields as dotted

@@ -424,6 +424,9 @@ Options:
   -T --tsv FILE...       one outline table over many files, for awk and sort:
                          file kind level name start end lines
                          words_incl_subsections (--jsonl: one JSON object a row)
+  -f log --tsv FILE...   one log table over many files, one row per entry:
+                         file line time level source message (duck_hunt;
+                         -f log:FORMAT picks a duck_hunt format)
   -S, --section NAME     print only the section whose heading matches NAME,
                          through to the next heading of the same or higher
                          level (so a chapter carries its subsections)
@@ -1343,6 +1346,53 @@ toc_table() {
   duckdb -no-agent -cmd ".mode $mode" -cmd ".nullvalue ''" -c "SET autoload_known_extensions=false; $(duckeye_load_sql markdown duck_block_utils sitting_duck panduck $DUCKEYE_EXTS) $sql;" ||
     die 'the outline table query failed' 1
 }
+# -f log[:FORMAT] --tsv / --jsonl FILE...: one log table over many files (duckeyefs spike,
+# round 9). One row per entry, through duck_hunt's read_duck_hunt_log, in one duckdb process:
+#   file line time level source message
+# FORMAT is any duck_hunt format; with none, duck_hunt's 'auto', and where that finds nothing,
+# a plain "TIME LEVEL source: message" line pattern. Lines that do not start an entry (stack
+# frames, "Caused by" lines) are not rows: line is the entry's first line in the file.
+log_table() {
+  local out=$1 fmt=$2; shift 2
+  local f q base parts=() gen
+  (( $# )) || die '-f log --tsv needs at least one FILE' 64
+  gen="regexp:^(?P<started_at>\\S+)\\s+(?P<severity>[A-Z]+)\\s+(?P<category>[A-Za-z0-9_.-]+):\\s+(?P<message>.*)\$"
+  for f in "$@"; do
+    [[ -f $f ]] || die "no such file: $f" 66
+    q=${f//\'/\'\'}; base=${f##*/}; base=${base//\'/\'\'}
+    if [[ -n $fmt ]]; then
+      parts+=("SELECT '$base' AS file, * FROM read_duck_hunt_log('$q', '${fmt//\'/\'\'}')")
+    else
+      parts+=("(WITH a AS (SELECT * FROM read_duck_hunt_log('$q', 'auto')),
+ g AS (SELECT * FROM read_duck_hunt_log('$q', '$gen'))
+ SELECT '$base' AS file, * FROM a UNION ALL SELECT '$base', * FROM g WHERE NOT EXISTS (SELECT 1 FROM a))")
+    fi
+  done
+  local IFS=$'\n' sql first=1 p
+  sql="SELECT file, log_line_start AS line,
+  nullif(regexp_extract(log_content, '^\\[?([0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.,]+Z?)', 1), '') AS time,
+  coalesce(nullif(regexp_extract(log_content, '^\\S+\\s+(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|FATAL|CRITICAL)\\b', 1), ''), upper(status)) AS level,
+  coalesce(nullif(category, ''), nullif(tool_name, '')) AS source, message FROM ("
+  for p in "${parts[@]}"; do (( first )) || sql+=" UNION ALL "; sql+="$p"; first=0; done
+  sql+=") ORDER BY file, line"
+  local mode=tabs; [[ $out == jsonl ]] && mode=jsonlines
+  duckdb -no-agent -cmd ".mode $mode" -cmd ".nullvalue ''" -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt) $sql;" ||
+    die 'the log table query failed' 1
+}
+_lfmt=; _islog=0; _prev=
+for _a in "$@"; do
+  if [[ $_prev == -f || $_prev == --format ]]; then case $_a in log) _islog=1 ;; log:*) _islog=1; _lfmt=${_a#log:} ;; esac; fi
+  _prev=$_a
+done
+if (( _islog )) && [[ " $* " == *" --tsv "* || " $* " == *" --jsonl "* ]]; then
+  _out=tsv; [[ " $* " == *" --jsonl "* ]] && _out=jsonl
+  _files=(); _skip=0
+  for _a in "$@"; do
+    if (( _skip )); then _skip=0; continue; fi
+    case $_a in -f|--format) _skip=1 ;; --tsv|--jsonl) ;; -*) die "$_a does not apply to -f log --tsv" 64 ;; *) _files+=("$_a") ;; esac
+  done
+  log_table "$_out" "$_lfmt" "${_files[@]}"; exit $?
+fi
 if [[ " $* " == *" -T "* || " $* " == *" --toc "* ]] && [[ " $* " == *" --tsv "* || " $* " == *" --jsonl "* ]]; then
   _fmt=tsv; [[ " $* " == *" --jsonl "* ]] && _fmt=jsonl
   _files=(); for _a in "$@"; do case $_a in -T|--toc|--tsv|--jsonl) ;; -*) die "$_a does not apply to -T --tsv" 64 ;; *) _files+=("$_a") ;; esac; done

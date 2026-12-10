@@ -432,20 +432,58 @@ Round 8 says the table is what matters, not where it comes from. With `-T --tsv`
 equals the mount on documents and code. A `--log` reader in the CLI (duck_hunt) would
 likely close the last gap.
 
+### Agent A/B, round 9: a log reader in the CLI (Teague's pick)
+
+Round 8 left the mount ahead only on logs, because the CLI had no log reader. So I built
+duck_hunt (commit ce4c47a, from source, statically linked into the same DuckDB build) and
+added `duckeye -f log --tsv FILE...` (or `--jsonl`): one table over many logs, one row per
+entry, `file line time level source message`, in one DuckDB process (about 1 s for the 12
+logs). `-f log:FORMAT` picks any duck_hunt format. With none, it tries duck_hunt's `auto`,
+and where that finds nothing (as for these logs), a plain `TIME LEVEL source: message` line
+pattern. Then the two log questions again, one agent per question for each approach.
+
+| Task | Mount | CLI | Plain |
+|---|---|---|---|
+| M3 three days with most ERROR, 12 logs | right, 1 call, 4.6 s | right, 1 call, 5.7 s | right, 2 calls, 8.4 s |
+| M4 source with highest ERROR share, 12 logs | right, 1 call, 4.9 s | right, 1 call, 6.0 s | right, 2 calls, 11.9 s |
+| **Calls** | 2 | 2 | 4 |
+| **Wall-clock, summed** | 9.6 s | 11.7 s | 20.4 s |
+| **Content tokens** | 10,607 | 10,273 | 11,721 |
+
+- **The CLI now ties the mount on logs.** Same calls, 3% fewer tokens, about 1 s slower in
+  total. Each CLI agent wrote one pipeline, like the mount agents.
+- **With rounds 8 and 9 together, the gap is gone.** On all four many-file questions the
+  mount and the CLI both used one call per question and got every answer right.
+- **Plain tools were right this time.** Both plain agents looked at the format first, so
+  they took 2 calls each. In round 8 the plain M3 agent used grep and got it wrong. One
+  run each, so this is noise in how carefully a plain agent checks.
+- One difference stays: the mount's `log.tsv` joins stack-trace lines to their entry, and
+  the CLI's table drops them (duck_hunt's line pattern skips lines that do not match). It
+  did not matter for these questions.
+
+The useful product is the table, not the mount: `-T --tsv` and `-f log --tsv` in the CLI
+give agents the same one-pipeline answers. The mount adds nothing on these tasks that the
+CLI does not.
+
 ## Limits of this spike
 
 - extensions.duckdb.org and community-extensions.duckdb.org are blocked from this
   container, so DuckDB and three extensions were built from source. cmark-gfm 0.29.0.gfm.13
   (the markdown extension's dependency) was built from source into the container for that.
 - panduck was built later, on Teague's yes, with pugixml 1.14 and minizip-ng 4.0.7 from
-  source (yyjson is DuckDB's own copy). webbed (HTML) and read_lines were not built.
+  source (yyjson is DuckDB's own copy). webbed (HTML) and read_lines were not built. duck_hunt (commit ce4c47a) was built for round 9 on
+  Teague's pick.
 - The DOCX and EPUB files were made by pandoc from this repo's markdown docs, so they are
   short and cleanly styled. Real Word files will be longer and messier.
-- 49 tasks over eight rounds, one run each. Only one task asked the agent to find the
+- 55 tasks over nine rounds, one run each. Only one task asked the agent to find the
   file. Real sessions ask many questions per agent, which spreads the fixed costs.
 - Single-threaded FUSE session: one slow parse blocks every other request on the mount.
 
 ## Next steps
+
+Round 9 (a duck_hunt log reader in the CLI, `-f log --tsv FILE...`) closed the last gap: on
+all four many-file questions the CLI and the mount both used one call each and got every
+answer right. Ship the two tables in the CLI; the mount is not needed for them.
 
 Round 8 (new layout, and a many-file `-T --tsv` table in the CLI) puts the CLI level with
 the mount on documents and code: 1 call each, the same answers, about the same tokens and

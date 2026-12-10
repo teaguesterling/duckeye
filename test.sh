@@ -3770,6 +3770,33 @@ refuses64 'unparse: markdown is not code'            'code only'  $DUCKEYE -t un
 refuses64 'unparse: -d is not code'                  'code only'  $DUCKEYE -t unparse -d "$TMP/min.py"
 refuses64 'unparse: a data file is not code'         'code only'  $DUCKEYE -t unparse "$TMP/cols.csv"
 
+echo 'many-file tables: -T --tsv, -s --blocks, -f log --tsv'
+# One table or one hit list over many files, in one duckdb run, for awk and sort. Measured
+# in the duckeyefs spike (prototypes/duckeyefs on spike/duckeyefs, rounds 8 to 10).
+mkdir -p "$TMP/mt"
+printf '# Alpha\n\nkumquat one.\n\n## Beta\n\nplain text here.\n\nkumquat and fig together.\n' > "$TMP/mt/a.md"
+printf 'def outer():\n    x = 1\n    return x\n\nclass K:\n    def m(self):\n        return "fig"\n' > "$TMP/mt/b.py"
+printf '2026-11-07T10:00:00 INFO api: started\n2026-11-07T10:00:01 ERROR db: kumquat failed\n' > "$TMP/mt/c.log"
+has '-T --tsv: a header row'                 $'file\tkind\tlevel\tname\tstart\tend\tlines\twords_incl_subsections' \
+    $DUCKEYE -T --tsv "$TMP/mt/a.md" "$TMP/mt/b.py"
+has '-T --tsv: a heading row with its words' $'a.md\theading\t2\tBeta\t\t\t\t10' $DUCKEYE -T --tsv "$TMP/mt/a.md" "$TMP/mt/b.py"
+has '-T --tsv: a method row with its lines'  $'b.py\tfunction\t2\tm\t6\t7\t2' $DUCKEYE -T --tsv "$TMP/mt/a.md" "$TMP/mt/b.py"
+has '-T --jsonl: one object a row'           '{"file":"b.py","kind":"class"' $DUCKEYE -T --jsonl "$TMP/mt/b.py"
+refuses64 '-T --tsv: another option is refused' '-S' $DUCKEYE -T --tsv -S Alpha "$TMP/mt/a.md"
+has '-s --blocks: the block and its heading' '§ Beta: kumquat and fig together.' $DUCKEYE -s kumquat --blocks "$TMP/mt/a.md"
+ok  '-s --blocks: only the matching block, not the section' bash -c \
+    "out=\$($DUCKEYE -s fig --blocks '$TMP/mt/a.md'); [[ \$out == *'fig together'* && \$out != *'plain text'* ]]"
+has '-s --blocks: a code line with its definition and range' 'L7 function m (L6-7): return "fig"' \
+    $DUCKEYE -s fig --blocks "$TMP/mt/b.py"
+has '-s --blocks: many files put the file first' 'b.py L7 function m' $DUCKEYE -s fig --blocks "$TMP/mt/a.md" "$TMP/mt/b.py"
+ok  '-s --blocks: every word must be in the block' bash -c \
+    "out=\$($DUCKEYE -s 'kumquat fig' --blocks '$TMP/mt/a.md'); [[ \$out == *Beta* && \$out != *Alpha* ]]"
+exits_with '-s --blocks: no match is exit 1 on stderr' 1 "no block matching 'zzqx'" $DUCKEYE -s zzqx --blocks "$TMP/mt/a.md"
+families has '-f log --tsv: one row per entry'  $'c.log\t2\t2026-11-07T10:00:01\tERROR\tdb\tkumquat failed' \
+    $DUCKEYE -f log --tsv "$TMP/mt/c.log"
+families has '-f log --jsonl: one object a row' '"level":"ERROR"' $DUCKEYE -f log --jsonl "$TMP/mt/c.log"
+exits_with '-f log --tsv with no duck_hunt installed' 2 'needs duck_hunt' env HOME="$TMP/home-bare" $DUCKEYE -f log --tsv "$TMP/mt/c.log"
+
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then
   printf ', %d known-broken upstream' "$known"

@@ -339,7 +339,7 @@ seed). Four tasks, one agent per task for each approach, 12 agents.
 | Task | Mount | CLI | Plain |
 |---|---|---|---|
 | M1 five longest functions, 22 .rs | right, 1 call, 7.7 s | right, 3 calls, 84.6 s | **wrong**, 1 call, 11.6 s |
-| M2 three longest ## sections, 25 .md | order right, **word counts 1.5 to 2.3x too high**, 1 call, 11.2 s | **wrong**, 1 call, 67.4 s | right, 1 call, 7.4 s |
+| M2 three longest ## sections, 25 .md | order right, **word counts 1.6 to 2.3x too high**, 1 call, 11.2 s | **wrong**, 1 call, 67.4 s | right, 1 call, 7.4 s |
 | M3 three days with most ERROR, 12 logs | right, 1 call, 5.6 s | right, 2 calls, 9.5 s | right, 2 calls, 8.3 s |
 | M4 source with highest ERROR share, 12 logs | right, 1 call, 5.8 s | right, 3 calls, 12.9 s | right, 3 calls, 13.6 s |
 | **Right answers** | 3.5 of 4 | 3 of 4 | 3 of 4 |
@@ -357,7 +357,7 @@ seed). Four tasks, one agent per task for each approach, 12 agents.
   `lines` column needed no guess. The CLI's M1 was right but took 85 s, one process per
   file.
 - **The mount's M2 miss was my naming.** `words` already includes subsections. The agent
-  assumed it did not, added the subsections again, and got 1.5 to 2.3 times the real
+  assumed it did not, added the subsections again, and got 1.6 to 2.3 times the real
   counts. The order happened to stay right. A column name like `words_total` would have
   stopped this.
 - **The CLI's M2 miss:** `-S 'Design'` matched the document's title, "Android App Design",

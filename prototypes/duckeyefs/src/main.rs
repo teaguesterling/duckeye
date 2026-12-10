@@ -1,8 +1,16 @@
 //! duckeyefs, v0.1.0 layout prototype (spec: docs/dev/duckeyefs-v0.1.0.md on branch
-//! spec/duckeyefs-v0.1.0). Mounts a folder read-only. Real files pass through. Each folder
-//! `P` gets one hidden folder `P/.@/`, with a companion folder `P/.@/NAME/` for each supported
-//! file and each subfolder; the mount root's own companion is `.@/.@/`. A companion lists
-//! nothing at its top (unless `--show`), and answers reads by name:
+//! spec/duckeyefs-v0.1.0). Two modes:
+//!
+//! - Mount mode, `duckeyefs SOURCE MOUNTPOINT`: a read-only mount of SOURCE. Real files pass
+//!   through. Each folder `P` has a `.@` link to `../.__duckeye/KEY`, the companions of P's
+//!   entries; `.__duckeye/` at the root answers lookups and is not listed. The root's own
+//!   companion is `.@/.@/`.
+//! - Linked mode, `duckeyefs serve` and `duckeyefs link SRC`: one server per user at
+//!   `$XDG_RUNTIME_DIR/duckeyefs` answers companion paths by absolute path, and `link` writes
+//!   a real `.@` link in each folder of SRC to that folder's companions. The real files are
+//!   not touched.
+//!
+//! In both, a companion answers reads by name:
 //!
 //! ```text
 //! .@/server.go/README.md               what is here, with real paths
@@ -15,10 +23,12 @@
 //! .@/docs/outline.tsv                  a folder table: every file under docs/
 //! ```
 //!
-//! Prototype limits, against the spec: single-threaded (builds block the FUSE thread); the
-//! `sel:` term runs the duckeye CLI; YAML and XLSX are read through a Python stand-in, because
-//! this container has no `yaml` or `excel` DuckDB extension; the log reader is the spike's own
-//! line parser, not duck_hunt; a subset of the formats in section 5.
+//! `find`, `grep -r`, `rg` and `tar` do not follow the `.@` links, so they see one link per
+//! folder and build nothing. Each request runs on its own thread, and a file's views are built
+//! outside the lock. Prototype limits, against the spec: the `sel:` term runs the duckeye CLI;
+//! YAML and XLSX are read through a Python stand-in, because this container has no `yaml` or
+//! `excel` DuckDB extension; the log reader is the spike's own line parser, not duck_hunt; a
+//! subset of the formats in section 5. Tests: `./test.sh` (T1 to T9).
 
 use duckdb::Connection;
 use fuser::{
@@ -1798,10 +1808,16 @@ fn render_result(parts: &[(&Comp, String, Res)]) -> BTreeMap<&'static str, Vec<u
 enum Node {
     /// A real file or folder, by its path under the source ("" is the root).
     Real(PathBuf),
-    /// `DIR/.@/`.
+    /// `DIR/.@` in mount mode: a symbolic link to `.__duckeye/KEY`.
+    Link(PathBuf),
+    /// `.__duckeye/` at the mount root, in mount mode: it answers keys and lists nothing.
+    Store,
+    /// The companions of the entries of `DIR`: `.__duckeye/KEY/` in mount mode, `DIR/.@/` in the server.
     Dot(PathBuf),
     /// A path inside the companion of a file or folder ("" is the companion itself).
     View(PathBuf, String),
+    /// The server root's `README.md`.
+    Readme,
 }
 
 enum Ent {
@@ -1809,17 +1825,49 @@ enum Ent {
     Dir,
 }
 
-struct DuckeyeFs {
-    src: PathBuf,
+const STORE: &str = ".__duckeye";
+
+#[derive(Clone)]
+struct Cfg {
+    /// Linked mode: the server answers absolute paths, and `mnt` is its own mount point.
+    serve: bool,
+    mnt: PathBuf,
     show: bool,
     bin: bool,
-    log: bool,
     cli: String,
     duckdb: String,
+    log: Option<PathBuf>,
+    log_stderr: bool,
+    max_file: u64,
+    cache: u64,
+}
+
+fn log_line(cfg: &Cfg, msg: &str) {
+    if cfg.log_stderr {
+        eprintln!("duckeyefs: {msg}");
+    }
+    if let Some(p) = &cfg.log {
+        use std::io::Write;
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+}
+
+struct Core {
+    src: PathBuf,
+    cfg: Cfg,
+    /// A real `.__duckeye` at the mount root turns the companions off.
+    off: bool,
     db: Connection,
     inos: HashMap<Node, u64>,
     nodes: Vec<Node>,
     comps: HashMap<PathBuf, Comp>,
+    /// Last use of each companion, for `--cache-mb`.
+    used: HashMap<PathBuf, u64>,
+    tick: u64,
+    /// Files whose companion a thread is building now.
+    building: std::collections::HashSet<PathBuf>,
     uid: u32,
     gid: u32,
 }
@@ -1828,7 +1876,82 @@ fn stamp_of(md: &fs::Metadata) -> (i64, u64) {
     (md.mtime() * 1_000_000_000 + md.mtime_nsec(), md.len())
 }
 
-impl DuckeyeFs {
+fn comp_bytes(c: &Comp) -> u64 {
+    c.files.iter().chain(c.hidden.iter()).map(|(k, v)| (k.len() + v.len()) as u64).sum()
+}
+
+/// The key of folder `rel` in `.__duckeye/`: `%2F` and the path, with `%` as `%25` and `/` as `%2F`.
+fn store_key(rel: &Path) -> String {
+    let p = rel.to_string_lossy();
+    format!("%2F{}", p.replace('%', "%25").replace('/', "%2F"))
+}
+
+fn store_unkey(key: &str) -> Option<PathBuf> {
+    let k = key.strip_prefix("%2F")?;
+    let (mut out, mut i) = (String::new(), 0);
+    let b = k.as_bytes();
+    while i < b.len() {
+        if k[i..].starts_with("%2F") {
+            out.push('/');
+            i += 3;
+        } else if k[i..].starts_with("%25") {
+            out.push('%');
+            i += 3;
+        } else if b[i] == b'%' {
+            return None;
+        } else {
+            let ch = k[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if out.starts_with('/') || out.split('/').any(|s| s == ".." || s == "." || (s.is_empty() && !out.is_empty())) {
+        return None;
+    }
+    Some(PathBuf::from(out))
+}
+
+/// The views of one file, built outside the file system's lock.
+fn build_file(db: &Connection, cfg: &Cfg, rel: &Path, abs: &Path, md: &fs::Metadata) -> Option<Comp> {
+    let name = rel.file_name()?.to_string_lossy().to_string();
+    let model = model_of(&name)?;
+    let t = Instant::now();
+    let p = abs.to_string_lossy().to_string();
+    let built = if md.len() > cfg.max_file {
+        Err(format!("the file is {} MB, more than --max-file-mb {}", md.len() >> 20, cfg.max_file >> 20))
+    } else {
+        match model {
+            Model::Doc(r) => build_doc(db, r, &p),
+            Model::Ast(l) => build_ast(db, &p, l),
+            Model::Log => build_log(&p),
+            Model::Data(d) => build_data(db, d, &p),
+        }
+    };
+    let st = stamp_of(md);
+    let mut c = match built {
+        Ok(c) => c,
+        Err(e) => {
+            log_line(cfg, &format!("error in {}: {}", rel.display(), e.lines().next().unwrap_or("")));
+            let mut c = Comp::new(model_name(model), &p);
+            c.files.insert("error.txt".into(), format!("{e}\n").into_bytes());
+            c.files.insert("README.md".into(), format!("# .@/{name}/\n\nduckeye could not read this file: see error.txt.\n").into_bytes());
+            c.stamp = st;
+            return Some(c);
+        }
+    };
+    c.stamp = st;
+    let ext = Path::new(&name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    readmes(&mut c, &name, cfg.bin, &ext);
+    c.files.insert("dynamic/README.md".into(), DYNAMIC_README.as_bytes().to_vec());
+    if cfg.bin {
+        let lang = if let Model::Ast(l) = model { Some(l) } else { None };
+        verbs(&mut c, &cfg.cli, &cfg.duckdb, &[p.clone()], lang);
+    }
+    log_line(cfg, &format!("built {} views of {} in {:.1} ms", c.files.len() + c.hidden.len(), rel.display(), t.elapsed().as_secs_f64() * 1e3));
+    Some(c)
+}
+
+impl Core {
     fn ino(&mut self, n: Node) -> u64 {
         if let Some(i) = self.inos.get(&n) {
             return *i;
@@ -1844,11 +1967,70 @@ impl DuckeyeFs {
     fn abs(&self, rel: &Path) -> PathBuf {
         self.src.join(rel)
     }
+    /// The server refuses its own mount point, `/proc`, `/sys` and `/dev`.
+    fn refused(&self, rel: &Path) -> bool {
+        if !self.cfg.serve {
+            return false;
+        }
+        let a = self.abs(rel);
+        a.starts_with(&self.cfg.mnt) || ["/proc", "/sys", "/dev"].iter().any(|d| a.starts_with(d))
+    }
+    /// A real folder, not a link to one.
+    fn real_dir(&self, rel: &Path) -> bool {
+        !self.refused(rel) && fs::symlink_metadata(self.abs(rel)).is_ok_and(|m| m.is_dir())
+    }
+    /// Whether folder `dir` gets a `.@`: companions are on and it has no real `.@`.
+    fn dot_here(&self, dir: &Path) -> bool {
+        !self.off && fs::symlink_metadata(self.abs(&dir.join(DOT))).is_err()
+    }
+
+    /// Files under `rel` (or `rel` itself) whose companion is missing or out of date.
+    fn stale(&self, rel: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        if self.abs(rel).is_dir() {
+            self.walk(rel, &mut files);
+        } else {
+            files.push(rel.to_path_buf());
+        }
+        files
+            .into_iter()
+            .filter(|f| match fs::metadata(self.abs(f)) {
+                Ok(md) => model_of(&f.file_name().unwrap_or_default().to_string_lossy()).is_some() && !self.comps.get(f).is_some_and(|c| c.stamp == stamp_of(&md)),
+                Err(_) => false,
+            })
+            .collect()
+    }
+
+    fn touch(&mut self, rel: &Path) {
+        self.tick += 1;
+        self.used.insert(rel.to_path_buf(), self.tick);
+    }
+
+    fn insert(&mut self, rel: PathBuf, c: Comp) {
+        self.touch(&rel);
+        self.comps.insert(rel.clone(), c);
+        let mut total: u64 = self.comps.values().map(comp_bytes).sum();
+        if total <= self.cfg.cache {
+            return;
+        }
+        let mut order: Vec<(u64, PathBuf)> = self.used.iter().filter(|(p, _)| **p != rel).map(|(p, t)| (*t, p.clone())).collect();
+        order.sort();
+        for (_, p) in order {
+            if total <= self.cfg.cache {
+                break;
+            }
+            if let Some(c) = self.comps.remove(&p) {
+                total -= comp_bytes(&c);
+                log_line(&self.cfg, &format!("dropped {} from the cache", p.display()));
+            }
+            self.used.remove(&p);
+        }
+    }
 
     /// Files under `dir` (relative to the source root) that have a model; names starting with `.` left out.
     fn walk(&self, dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = fs::read_dir(self.abs(dir)) else { return };
-        let mut names: Vec<(String, bool)> = rd.flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path().is_dir())).collect();
+        let mut names: Vec<(String, bool)> = rd.flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.file_type().is_ok_and(|t| t.is_dir()))).collect();
         names.sort();
         for (n, d) in names {
             if n.starts_with('.') {
@@ -1889,54 +2071,26 @@ impl DuckeyeFs {
                 }
             }
             if self.comps.get(rel).is_some_and(|c| c.stamp == st) {
+                self.touch(rel);
                 return true;
             }
             let t = Instant::now();
             let c = self.build_folder(rel, &kids, st);
-            if self.log {
-                eprintln!("duckeyefs: built folder {} ({} files) in {:.1} ms", rel.display(), kids.len(), t.elapsed().as_secs_f64() * 1e3);
-            }
-            self.comps.insert(rel.to_path_buf(), c);
+            log_line(&self.cfg, &format!("built folder {} ({} files) in {:.1} ms", rel.display(), kids.len(), t.elapsed().as_secs_f64() * 1e3));
+            self.insert(rel.to_path_buf(), c);
             return true;
         }
-        let st = stamp_of(&md);
-        if self.comps.get(rel).is_some_and(|c| c.stamp == st) {
+        if self.comps.get(rel).is_some_and(|c| c.stamp == stamp_of(&md)) {
+            self.touch(rel);
             return true;
         }
-        let Some(name) = rel.file_name().map(|n| n.to_string_lossy().to_string()) else { return false };
-        let Some(model) = model_of(&name) else { return false };
-        let t = Instant::now();
-        let p = abs.to_string_lossy().to_string();
-        let built = match model {
-            Model::Doc(r) => build_doc(&self.db, r, &p),
-            Model::Ast(l) => build_ast(&self.db, &p, l),
-            Model::Log => build_log(&p),
-            Model::Data(d) => build_data(&self.db, d, &p),
-        };
-        let mut c = match built {
-            Ok(c) => c,
-            Err(e) => {
-                let mut c = Comp::new(model_name(model), &p);
-                c.files.insert("error.txt".into(), format!("{e}\n").into_bytes());
-                c.files.insert("README.md".into(), format!("# .@/{name}/\n\nduckeye could not read this file: see error.txt.\n").into_bytes());
-                c.stamp = st;
-                self.comps.insert(rel.to_path_buf(), c);
-                return true;
+        match build_file(&self.db, &self.cfg, rel, &abs, &md) {
+            Some(c) => {
+                self.insert(rel.to_path_buf(), c);
+                true
             }
-        };
-        c.stamp = st;
-        let ext = Path::new(&name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        readmes(&mut c, &name, self.bin, &ext);
-        c.files.insert("dynamic/README.md".into(), DYNAMIC_README.as_bytes().to_vec());
-        if self.bin {
-            let lang = if let Model::Ast(l) = model { Some(l) } else { None };
-            verbs(&mut c, &self.cli, &self.duckdb, &[p.clone()], lang);
+            None => false,
         }
-        if self.log {
-            eprintln!("duckeyefs: built {} views of {} in {:.1} ms", c.files.len() + c.hidden.len(), rel.display(), t.elapsed().as_secs_f64() * 1e3);
-        }
-        self.comps.insert(rel.to_path_buf(), c);
-        true
     }
 
     fn build_folder(&self, rel: &Path, kids: &[PathBuf], st: (i64, u64)) -> Comp {
@@ -1967,7 +2121,7 @@ impl DuckeyeFs {
             c.files.insert("log.tsv".into(), render_tsv(&cols, &logs).into_bytes());
             c.hidden.insert("log.json".into(), render_jsonl(&cols, &logs).into_bytes());
         }
-        let name = if rel.as_os_str().is_empty() { "the mount root".to_string() } else { format!("`{}`", rel.display()) };
+        let name = format!("`{}`", self.abs(rel).components().collect::<PathBuf>().display());
         let mut s = format!("# Folder companion of {name}\n\nTables and queries over every file under this folder that duckeye reads ({} files, recursive).\n\n", kids.len());
         for (m, n) in &models {
             s += &format!("- {m}: {n} files\n");
@@ -1985,15 +2139,15 @@ and `unit` is relative to that file's companion.\n";
             "- `dynamic/TERMS/hits`: a query over every file; each header starts with the file. See `dynamic/README.md`.\n\n\
 Each file's own views are in the `.@/` of its folder: for example `{ex_path}` holds its `README.md`, `outline.tsv` and the rest.\n"
         );
-        if self.bin {
+        if self.cfg.bin {
             s += "\n## Verbs\n\n- `bin/search WORDS...`: `dynamic/text:WORDS/hits` over every file.\n- `bin/select SELECTOR`: over every code file and document.\n\
 - `bin/duckeye ARGS...`: the CLI on every file.\n";
         }
         c.files.insert("README.md".into(), s.into_bytes());
         c.files.insert("dynamic/README.md".into(), DYNAMIC_README.as_bytes().to_vec());
-        if self.bin {
+        if self.cfg.bin {
             let files: Vec<String> = kids.iter().map(|k| self.abs(k).to_string_lossy().to_string()).collect();
-            verbs(&mut c, &self.cli, &self.duckdb, &files, None);
+            verbs(&mut c, &self.cfg.cli, &self.cfg.duckdb, &files, None);
         }
         c
     }
@@ -2093,12 +2247,12 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
                         }
                         let f = k.strip_prefix(rel).unwrap_or(k).to_string_lossy().to_string();
                         // A term a model does not take skips that file.
-                        if let Ok(r) = run_terms(kc, &t, &self.cli) {
+                        if let Ok(r) = run_terms(kc, &t, &self.cfg.cli) {
                             parts.push((kc, f, r));
                         }
                     }
                 } else {
-                    match run_terms(c, &t, &self.cli) {
+                    match run_terms(c, &t, &self.cfg.cli) {
                         Ok(r) => parts.push((c, String::new(), r)),
                         Err(e) => err = Some(e),
                     }
@@ -2118,7 +2272,13 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
     }
 
     fn attr_real(&self, ino: u64, md: &fs::Metadata) -> FileAttr {
-        let kind = if md.is_dir() { FileType::Directory } else { FileType::RegularFile };
+        let kind = if md.file_type().is_symlink() {
+            FileType::Symlink
+        } else if md.is_dir() {
+            FileType::Directory
+        } else {
+            FileType::RegularFile
+        };
         FileAttr {
             ino,
             size: md.len(),
@@ -2128,7 +2288,7 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
             ctime: md.modified().unwrap_or(UNIX_EPOCH),
             crtime: md.modified().unwrap_or(UNIX_EPOCH),
             kind,
-            perm: (md.mode() & 0o555) as u16,
+            perm: if md.file_type().is_symlink() { 0o777 } else { (md.mode() & 0o555) as u16 },
             nlink: 1,
             uid: md.uid(),
             gid: md.gid(),
@@ -2157,9 +2317,36 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
         }
     }
 
+    fn attr_link(&self, ino: u64, len: usize, mtime: SystemTime) -> FileAttr {
+        let mut a = self.attr_view(ino, false, len as u64, mtime, false);
+        a.kind = FileType::Symlink;
+        a.perm = 0o777;
+        a
+    }
+
+    /// Where `DIR/.@` points in mount mode: up to the root, then `.__duckeye/KEY`.
+    fn link_target(&self, dir: &Path) -> String {
+        let up = "../".repeat(dir.components().count());
+        format!("{up}{STORE}/{}", store_key(dir))
+    }
+
     fn attr_of(&mut self, ino: u64, n: &Node) -> Option<FileAttr> {
         match n {
-            Node::Real(rel) => fs::metadata(self.abs(rel)).ok().map(|md| self.attr_real(ino, &md)),
+            Node::Real(rel) => {
+                if self.refused(rel) {
+                    return None;
+                }
+                fs::symlink_metadata(self.abs(rel)).ok().map(|md| self.attr_real(ino, &md))
+            }
+            Node::Link(dir) => {
+                let m = fs::metadata(self.abs(dir)).ok()?.modified().ok()?;
+                Some(self.attr_link(ino, self.link_target(dir).len(), m))
+            }
+            Node::Store => {
+                let m = fs::metadata(&self.src).ok()?.modified().ok()?;
+                Some(self.attr_view(ino, true, 0, m, false))
+            }
+            Node::Readme => Some(self.attr_view(ino, false, SERVE_README.len() as u64, UNIX_EPOCH, false)),
             Node::Dot(dir) => {
                 let m = fs::metadata(self.abs(dir)).ok()?.modified().ok()?;
                 Some(self.attr_view(ino, true, 0, m, false))
@@ -2173,92 +2360,139 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
             }
         }
     }
-}
 
-impl Filesystem for DuckeyeFs {
-    fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let Some(pn) = self.node(parent) else { return reply.error(libc::ENOENT) };
-        let name = name.to_string_lossy().to_string();
+    fn do_lookup(&mut self, parent: u64, name: &str) -> Result<FileAttr, i32> {
+        let pn = self.node(parent).ok_or(libc::ENOENT)?;
         let child = match pn {
             Node::Real(dir) => {
-                if name == DOT && !self.abs(&dir.join(DOT)).exists() && self.abs(&dir).is_dir() {
-                    Node::Dot(dir)
+                if self.cfg.serve {
+                    if dir.as_os_str().is_empty() && name == "README.md" {
+                        Node::Readme
+                    } else if name == DOT {
+                        if !self.real_dir(&dir) {
+                            return Err(libc::ENOENT);
+                        }
+                        Node::Dot(dir)
+                    } else {
+                        // The server answers folders only, and never a real file.
+                        let c = dir.join(name);
+                        if !self.real_dir(&c) {
+                            return Err(libc::ENOENT);
+                        }
+                        Node::Real(c)
+                    }
+                } else if name == DOT && self.dot_here(&dir) && self.real_dir(&dir) {
+                    Node::Link(dir)
+                } else if name == STORE && dir.as_os_str().is_empty() && !self.off {
+                    Node::Store
                 } else {
-                    Node::Real(dir.join(&name))
+                    Node::Real(dir.join(name))
                 }
+            }
+            Node::Store => {
+                let p = store_unkey(name).ok_or(libc::ENOENT)?;
+                if !self.real_dir(&p) || !self.dot_here(&p) {
+                    return Err(libc::ENOENT);
+                }
+                Node::Dot(p)
             }
             Node::Dot(dir) => {
-                if name == DOT && dir.as_os_str().is_empty() {
-                    Node::View(PathBuf::new(), String::new())
-                } else if name.starts_with('.') || !self.has_comp(&dir.join(&name)) {
-                    return reply.error(libc::ENOENT);
+                // `.@/.@/` is the folder's own companion: at the root in mount mode, in every folder in the server.
+                if name == DOT && (dir.as_os_str().is_empty() || self.cfg.serve) {
+                    Node::View(dir, String::new())
+                } else if name.starts_with('.') || !self.has_comp(&dir.join(name)) {
+                    return Err(libc::ENOENT);
                 } else {
-                    Node::View(dir.join(&name), String::new())
+                    Node::View(dir.join(name), String::new())
                 }
             }
-            Node::View(rel, p) => Node::View(rel, if p.is_empty() { name } else { format!("{p}/{name}") }),
+            Node::View(rel, p) => Node::View(rel, if p.is_empty() { name.to_string() } else { format!("{p}/{name}") }),
+            Node::Link(_) | Node::Readme => return Err(libc::ENOTDIR),
         };
         let ino = self.ino(child.clone());
-        match self.attr_of(ino, &child) {
-            Some(a) => reply.entry(&TTL, &a, 0),
-            None => reply.error(libc::ENOENT),
+        self.attr_of(ino, &child).ok_or(libc::ENOENT)
+    }
+
+    fn do_getattr(&mut self, ino: u64) -> Result<FileAttr, i32> {
+        let n = self.node(ino).ok_or(libc::ENOENT)?;
+        self.attr_of(ino, &n).ok_or(libc::ENOENT)
+    }
+
+    fn do_readlink(&mut self, ino: u64) -> Result<Vec<u8>, i32> {
+        match self.node(ino).ok_or(libc::ENOENT)? {
+            Node::Link(dir) => Ok(self.link_target(&dir).into_bytes()),
+            Node::Real(rel) if !self.cfg.serve => {
+                use std::os::unix::ffi::OsStrExt;
+                fs::read_link(self.abs(&rel)).map(|t| t.as_os_str().as_bytes().to_vec()).map_err(|e| e.raw_os_error().unwrap_or(libc::EINVAL))
+            }
+            _ => Err(libc::EINVAL),
         }
     }
 
-    fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
-        let Some(n) = self.node(ino) else { return reply.error(libc::ENOENT) };
-        match self.attr_of(ino, &n) {
-            Some(a) => reply.attr(&TTL, &a),
-            None => reply.error(libc::ENOENT),
-        }
-    }
-
-    fn read(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, size: u32, _flags: i32, _lock: Option<u64>, reply: ReplyData) {
-        let Some(n) = self.node(ino) else { return reply.error(libc::ENOENT) };
+    fn do_read(&mut self, ino: u64, offset: i64, size: u32) -> Result<Vec<u8>, i32> {
+        let n = self.node(ino).ok_or(libc::ENOENT)?;
+        let slice = |b: &[u8]| {
+            let a = (offset as usize).min(b.len());
+            let z = (a + size as usize).min(b.len());
+            b[a..z].to_vec()
+        };
         match n {
-            Node::Real(rel) => {
+            Node::Real(rel) if !self.cfg.serve => {
                 let mut buf = vec![0u8; size as usize];
                 match fs::File::open(self.abs(&rel)).and_then(|f| f.read_at(&mut buf, offset as u64)) {
-                    Ok(k) => reply.data(&buf[..k]),
-                    Err(e) => reply.error(e.raw_os_error().unwrap_or(libc::EIO)),
+                    Ok(k) => Ok(buf[..k].to_vec()),
+                    Err(e) => Err(e.raw_os_error().unwrap_or(libc::EIO)),
                 }
             }
+            Node::Readme => Ok(slice(SERVE_README.as_bytes())),
             Node::View(rel, p) => {
                 if !matches!(self.entry(&rel, &p), Some(Ent::File(..))) {
-                    return reply.error(libc::ENOENT);
+                    return Err(libc::ENOENT);
                 }
-                let Some(c) = self.comps.get(&rel) else { return reply.error(libc::ENOENT) };
-                match c.files.get(&p).or_else(|| c.hidden.get(&p)) {
-                    Some(b) => {
-                        let a = (offset as usize).min(b.len());
-                        let z = (a + size as usize).min(b.len());
-                        reply.data(&b[a..z])
-                    }
-                    None => reply.error(libc::ENOENT),
-                }
+                let c = self.comps.get(&rel).ok_or(libc::ENOENT)?;
+                c.files.get(&p).or_else(|| c.hidden.get(&p)).map(|b| slice(b)).ok_or(libc::ENOENT)
             }
-            Node::Dot(_) => reply.error(libc::EISDIR),
+            _ => Err(libc::EISDIR),
         }
     }
 
-    fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
-        let Some(n) = self.node(ino) else { return reply.error(libc::ENOENT) };
+    fn do_readdir(&mut self, ino: u64) -> Result<Vec<(u64, FileType, String)>, i32> {
+        let n = self.node(ino).ok_or(libc::ENOENT)?;
         let mut entries: Vec<(Node, FileType, String)> = Vec::new();
         match &n {
-            Node::Real(dir) => {
-                let Ok(rd) = fs::read_dir(self.abs(dir)) else { return reply.error(libc::ENOTDIR) };
-                let mut names: Vec<(String, bool)> = rd.flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path().is_dir())).collect();
-                names.sort();
-                if !names.iter().any(|(n, _)| n == DOT) {
+            Node::Real(dir) if self.cfg.serve => {
+                // The server lists no real names, so no walk of it goes through the file system.
+                if dir.as_os_str().is_empty() {
+                    entries.push((Node::Readme, FileType::RegularFile, "README.md".into()));
+                } else {
                     entries.push((Node::Dot(dir.clone()), FileType::Directory, DOT.into()));
                 }
-                for (name, is_dir) in names {
-                    let kind = if is_dir { FileType::Directory } else { FileType::RegularFile };
+            }
+            Node::Real(dir) => {
+                let rd = fs::read_dir(self.abs(dir)).map_err(|_| libc::ENOTDIR)?;
+                let mut names: Vec<(String, FileType)> = rd
+                    .flatten()
+                    .map(|e| {
+                        let t = e.file_type().ok();
+                        let k = match t {
+                            Some(t) if t.is_symlink() => FileType::Symlink,
+                            Some(t) if t.is_dir() => FileType::Directory,
+                            _ => FileType::RegularFile,
+                        };
+                        (e.file_name().to_string_lossy().to_string(), k)
+                    })
+                    .collect();
+                names.sort_by(|a, b| a.0.cmp(&b.0));
+                if self.dot_here(dir) {
+                    entries.push((Node::Link(dir.clone()), FileType::Symlink, DOT.into()));
+                }
+                for (name, kind) in names {
                     entries.push((Node::Real(dir.join(&name)), kind, name));
                 }
             }
+            Node::Store | Node::Link(_) | Node::Readme => {}
             Node::Dot(dir) => {
-                let Ok(rd) = fs::read_dir(self.abs(dir)) else { return reply.error(libc::ENOTDIR) };
+                let rd = fs::read_dir(self.abs(dir)).map_err(|_| libc::ENOTDIR)?;
                 let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
                 names.sort();
                 for name in names {
@@ -2268,7 +2502,7 @@ impl Filesystem for DuckeyeFs {
                 }
             }
             Node::View(rel, p) => {
-                let list: Vec<(String, bool)> = if p.is_empty() && !self.show {
+                let list: Vec<(String, bool)> = if p.is_empty() && !self.cfg.show {
                     Vec::new()
                 } else if let Some(q) = p.strip_prefix("dynamic/") {
                     let parts: Vec<&str> = q.split('/').collect();
@@ -2278,7 +2512,7 @@ impl Filesystem for DuckeyeFs {
                     }
                 } else {
                     if !self.ensure(rel) {
-                        return reply.error(libc::ENOENT);
+                        return Err(libc::ENOENT);
                     }
                     self.comps.get(rel).map(|c| c.children(p)).unwrap_or_default()
                 };
@@ -2293,12 +2527,128 @@ impl Filesystem for DuckeyeFs {
         for (node, kind, name) in entries {
             all.push((self.ino(node), kind, name));
         }
-        for (i, (ino, kind, name)) in all.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(ino, (i + 1) as i64, kind, &name) {
-                break;
+        Ok(all)
+    }
+}
+
+const SERVE_README: &str = "# duckeyefs companion server\n\n\
+This folder serves duckeye's views by absolute path: `ABS/PATH/.@/NAME/...`. \
+It lists nothing below this file, so no walk goes through it.\n\n\
+Run `duckeyefs link SRC` to put a `.@` link in each folder of SRC, then read `SRC/.@/NAME/README.md`.\n";
+
+/// The file system: each request runs on its own thread. A file's views are built outside
+/// the lock, so a long build does not hold up a read of views that are already built.
+struct Fs {
+    core: std::sync::Arc<std::sync::Mutex<Core>>,
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Child,
+    Attr,
+    List,
+}
+
+/// The companion that a request on `ino` may build, if any.
+fn build_target(core: &Core, ino: u64, op: Op) -> Option<PathBuf> {
+    match (core.node(ino)?, op) {
+        (Node::View(rel, _), Op::Child) => Some(rel),
+        (Node::View(rel, p), Op::Attr) if !p.is_empty() => Some(rel),
+        (Node::View(rel, p), Op::List) if !p.is_empty() || core.cfg.show => Some(rel),
+        _ => None,
+    }
+}
+
+/// Build what `rel` needs without the lock. Two threads never build the same file at once.
+fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
+    loop {
+        let (todo, db, cfg, src) = {
+            let mut c = core.lock().unwrap();
+            let stale = c.stale(rel);
+            if stale.is_empty() {
+                return;
+            }
+            if stale.iter().all(|f| c.building.contains(f)) {
+                drop(c);
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let todo: Vec<PathBuf> = stale.into_iter().filter(|f| !c.building.contains(f)).collect();
+            for f in &todo {
+                c.building.insert(f.clone());
+            }
+            let Ok(db) = c.db.try_clone() else { return };
+            (todo, db, c.cfg.clone(), c.src.clone())
+        };
+        for f in todo {
+            let abs = src.join(&f);
+            let built = fs::metadata(&abs).ok().and_then(|md| build_file(&db, &cfg, &f, &abs, &md));
+            let mut c = core.lock().unwrap();
+            c.building.remove(&f);
+            if let Some(comp) = built {
+                c.insert(f, comp);
             }
         }
-        reply.ok()
+    }
+}
+
+impl Fs {
+    /// Run `f` on a thread of its own, after building what the request on `ino` needs.
+    fn run<F: FnOnce(&mut Core) + Send + 'static>(&self, ino: u64, op: Op, f: F) {
+        let core = self.core.clone();
+        std::thread::spawn(move || {
+            let target = build_target(&core.lock().unwrap(), ino, op);
+            if let Some(t) = target {
+                prebuild(&core, &t);
+            }
+            let mut c = core.lock().unwrap();
+            f(&mut c);
+        });
+    }
+}
+
+impl Filesystem for Fs {
+    fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let name = name.to_string_lossy().to_string();
+        self.run(parent, Op::Child, move |c| match c.do_lookup(parent, &name) {
+            Ok(a) => reply.entry(&TTL, &a, 0),
+            Err(e) => reply.error(e),
+        });
+    }
+
+    fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        self.run(ino, Op::Attr, move |c| match c.do_getattr(ino) {
+            Ok(a) => reply.attr(&TTL, &a),
+            Err(e) => reply.error(e),
+        });
+    }
+
+    fn readlink(&mut self, _req: &Request, ino: u64, reply: ReplyData) {
+        self.run(ino, Op::Attr, move |c| match c.do_readlink(ino) {
+            Ok(b) => reply.data(&b),
+            Err(e) => reply.error(e),
+        });
+    }
+
+    fn read(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, size: u32, _flags: i32, _lock: Option<u64>, reply: ReplyData) {
+        self.run(ino, Op::Attr, move |c| match c.do_read(ino, offset, size) {
+            Ok(b) => reply.data(&b),
+            Err(e) => reply.error(e),
+        });
+    }
+
+    fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
+        self.run(ino, Op::List, move |c| match c.do_readdir(ino) {
+            Ok(all) => {
+                for (i, (ino, kind, name)) in all.into_iter().enumerate().skip(offset as usize) {
+                    if reply.add(ino, (i + 1) as i64, kind, &name) {
+                        break;
+                    }
+                }
+                reply.ok()
+            }
+            Err(e) => reply.error(e),
+        });
     }
 }
 
@@ -2310,42 +2660,375 @@ fn on_path(prog: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(last).is_file()))
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let show = args.iter().any(|a| a == "--show");
-    let bin = !args.iter().any(|a| a == "--no-bin");
-    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
-    if pos.len() != 2 {
-        eprintln!("usage: duckeyefs [--show] [--no-bin] SOURCE MOUNTPOINT\n  DUCKEYEFS_LOG=1 prints each build's time");
-        std::process::exit(2);
+struct Opts {
+    foreground: bool,
+    log: Option<PathBuf>,
+    cache_mb: u64,
+    max_file_mb: u64,
+    bin: bool,
+    hide: bool,
+    all: bool,
+    git_exclude: bool,
+    pos: Vec<String>,
+}
+
+const USAGE: &str = "usage:
+  duckeyefs [--hide] [--bin|--no-bin] [--cache-mb N] [--max-file-mb N] [--log FILE] [--foreground] SOURCE MOUNTPOINT
+  duckeyefs serve [--foreground] [--log FILE] [--cache-mb N] [--max-file-mb N] [--bin|--no-bin] [--hide]
+  duckeyefs link [--all] [--no-git-exclude] SRC
+  duckeyefs unlink SRC
+  duckeyefs status";
+
+fn fail(msg: &str) -> ! {
+    eprintln!("duckeyefs: {msg}");
+    std::process::exit(2);
+}
+
+fn parse(args: &[String]) -> Opts {
+    let mut o = Opts { foreground: false, log: None, cache_mb: 256, max_file_mb: 64, bin: true, hide: false, all: false, git_exclude: true, pos: Vec::new() };
+    let mut it = args.iter();
+    let num = |v: Option<&String>, what: &str| -> u64 { v.and_then(|s| s.parse().ok()).unwrap_or_else(|| fail(&format!("{what} needs a number"))) };
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--foreground" => o.foreground = true,
+            "--log" => o.log = Some(PathBuf::from(it.next().unwrap_or_else(|| fail("--log needs a file")))),
+            "--cache-mb" => o.cache_mb = num(it.next(), "--cache-mb"),
+            "--max-file-mb" => o.max_file_mb = num(it.next(), "--max-file-mb"),
+            "--bin" => o.bin = true,
+            "--no-bin" => o.bin = false,
+            "--hide" => o.hide = true,
+            "--all" => o.all = true,
+            "--no-git-exclude" => o.git_exclude = false,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            s if s.starts_with('-') => fail(&format!("unknown option {s}\n{USAGE}")),
+            _ => o.pos.push(a.clone()),
+        }
     }
-    let src = fs::canonicalize(pos[0]).expect("source folder");
-    let db = Connection::open_in_memory().expect("duckdb");
+    o
+}
+
+/// The server's mount point: `$XDG_RUNTIME_DIR/duckeyefs`.
+fn server_mnt() -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(d) if !d.is_empty() => PathBuf::from(d).join("duckeyefs"),
+        _ => fail("XDG_RUNTIME_DIR is not set"),
+    }
+}
+
+fn mounted(p: &Path) -> bool {
+    let want = p.to_string_lossy().to_string();
+    fs::read_to_string("/proc/self/mountinfo").is_ok_and(|s| {
+        s.lines().any(|l| l.split(' ').nth(4).is_some_and(|m| m.replace("\\040", " ").replace("\\134", "\\") == want))
+    })
+}
+
+/// Start again with `--foreground` in a new session, and wait for the mount.
+fn detach(mnt: &Path, log: &Option<PathBuf>, what: &str) {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().unwrap_or_else(|_| fail("cannot find my own program"));
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    args.push("--foreground".into());
+    let err = match log {
+        Some(p) => fs::OpenOptions::new().create(true).append(true).open(p).map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()),
+        None => std::process::Stdio::null(),
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(&args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(err);
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap_or_else(|e| fail(&format!("cannot start: {e}")));
+    for _ in 0..100 {
+        if mounted(mnt) {
+            println!("duckeyefs: {what} {}", mnt.display());
+            return;
+        }
+        if let Ok(Some(s)) = child.try_wait() {
+            fail(&format!("the server stopped ({s}); run with --foreground to see why"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fail("the mount did not come up in 5 s");
+}
+
+fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
+    let db = Connection::open_in_memory().unwrap_or_else(|e| fail(&format!("duckdb: {e}")));
     for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "json", "parquet"] {
         let _ = db.execute_batch(&format!("LOAD {e};"));
     }
     let cli = std::env::var("DUCKEYEFS_CLI").unwrap_or_else(|_| "duckeye".into());
     let duckdb = std::env::var("DUCKEYEFS_DUCKDB").unwrap_or_else(|_| "duckdb".into());
     for (what, p) in [("duckeye", &cli), ("duckdb", &duckdb)] {
-        if !on_path(p) {
+        if o.bin && !on_path(p) {
             eprintln!("duckeyefs: {what} is not on the PATH; bin/{what} will fail");
         }
     }
-    let mut fs = DuckeyeFs {
-        src,
-        show,
-        bin,
-        log: std::env::var_os("DUCKEYEFS_LOG").is_some(),
+    let off = !serve && fs::symlink_metadata(src.join(STORE)).is_ok();
+    if off {
+        eprintln!("duckeyefs: {} has a real {STORE}, so there are no companions", src.display());
+    }
+    let cfg = Cfg {
+        serve,
+        mnt,
+        show: !o.hide,
+        bin: o.bin,
         cli,
         duckdb,
+        log: o.log.clone(),
+        log_stderr: std::env::var_os("DUCKEYEFS_LOG").is_some(),
+        max_file: o.max_file_mb << 20,
+        cache: o.cache_mb << 20,
+    };
+    let mut core = Core {
+        src,
+        cfg,
+        off,
         db,
         inos: HashMap::new(),
         nodes: Vec::new(),
         comps: HashMap::new(),
+        used: HashMap::new(),
+        tick: 0,
+        building: Default::default(),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
     };
-    fs.ino(Node::Real(PathBuf::new()));
+    core.ino(Node::Real(PathBuf::new()));
+    core
+}
+
+fn run_fs(core: Core, mnt: &Path) {
     let opts = [MountOption::RO, MountOption::FSName("duckeyefs".into()), MountOption::Subtype("duckeyefs".into())];
-    fuser::mount2(fs, pos[1], &opts).expect("mount");
+    let fs = Fs { core: std::sync::Arc::new(std::sync::Mutex::new(core)) };
+    if let Err(e) = fuser::mount2(fs, mnt, &opts) {
+        fail(&format!("mount at {}: {e}", mnt.display()));
+    }
+}
+
+fn cmd_mount(o: Opts) {
+    if o.pos.len() != 2 {
+        fail(USAGE);
+    }
+    let src = fs::canonicalize(&o.pos[0]).unwrap_or_else(|e| fail(&format!("{}: {e}", o.pos[0])));
+    let mnt = PathBuf::from(&o.pos[1]);
+    if !o.foreground {
+        let m = fs::canonicalize(&mnt).unwrap_or(mnt.clone());
+        return detach(&m, &o.log, "mounted at");
+    }
+    let core = make_core(src, &o, false, PathBuf::new());
+    run_fs(core, &mnt);
+}
+
+fn cmd_serve(o: Opts) {
+    if !o.pos.is_empty() {
+        fail(USAGE);
+    }
+    if unsafe { libc::getuid() } == 0 {
+        if std::env::var_os("DUCKEYEFS_TEST_ALLOW_ROOT").is_none() {
+            fail("serve refuses to run as root: as root it would show any user's files. Run it as yourself.");
+        }
+        eprintln!("duckeyefs: running as root for a test (DUCKEYEFS_TEST_ALLOW_ROOT)");
+    }
+    let mnt = server_mnt();
+    if mounted(&mnt) {
+        fail(&format!("a server already runs at {}", mnt.display()));
+    }
+    fs::create_dir_all(&mnt).unwrap_or_else(|e| fail(&format!("{}: {e}", mnt.display())));
+    if !o.foreground {
+        return detach(&mnt, &o.log, "serving at");
+    }
+    let core = make_core(PathBuf::from("/"), &o, true, mnt.clone());
+    run_fs(core, &mnt);
+}
+
+/// The folders under `root` to link: no links followed, no `.git`, and (unless `all`) none that Git ignores.
+fn link_dirs(root: &Path, all: bool, mnt: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let mut ignored: std::collections::HashSet<PathBuf> = Default::default();
+    if !all {
+        if let Ok(out) = Command::new("git").arg("-C").arg(root).args(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]).output() {
+            if out.status.success() {
+                for p in out.stdout.split(|b| *b == 0).filter(|p| p.ends_with(b"/")) {
+                    let s = String::from_utf8_lossy(&p[..p.len() - 1]).to_string();
+                    ignored.insert(root.join(s));
+                }
+            }
+        }
+    }
+    let (mut dirs, mut errs, mut todo) = (Vec::new(), Vec::new(), vec![root.to_path_buf()]);
+    while let Some(d) = todo.pop() {
+        if d.starts_with(mnt) || ["/proc", "/sys", "/dev"].iter().any(|x| d.starts_with(x)) {
+            continue;
+        }
+        match fs::read_dir(&d) {
+            Ok(rd) => {
+                for e in rd.flatten() {
+                    let n = e.file_name();
+                    if n == ".git" || n == DOT {
+                        continue;
+                    }
+                    if e.file_type().is_ok_and(|t| t.is_dir()) && !ignored.contains(&e.path()) {
+                        todo.push(e.path());
+                    }
+                }
+            }
+            Err(e) => errs.push(format!("cannot read {}: {e}", d.display())),
+        }
+        dirs.push(d);
+    }
+    dirs.sort();
+    (dirs, errs)
+}
+
+fn state_file() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
+    base.join("duckeyefs/linked")
+}
+
+fn linked_roots() -> Vec<String> {
+    fs::read_to_string(state_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(String::from).collect()).unwrap_or_default()
+}
+
+fn save_roots(roots: &[String]) {
+    let f = state_file();
+    if let Some(p) = f.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let _ = fs::write(f, roots.iter().map(|r| format!("{r}\n")).collect::<String>());
+}
+
+/// Whether `dir/.@` is a link to the server.
+fn our_link(dir: &Path, mnt: &Path) -> bool {
+    fs::symlink_metadata(dir.join(DOT)).is_ok_and(|m| m.file_type().is_symlink()) && fs::read_link(dir.join(DOT)).is_ok_and(|t| t.starts_with(mnt))
+}
+
+fn cmd_link(o: Opts) {
+    if o.pos.len() != 1 {
+        fail(USAGE);
+    }
+    let mnt = server_mnt();
+    let root = fs::canonicalize(&o.pos[0]).unwrap_or_else(|e| fail(&format!("{}: {e}", o.pos[0])));
+    if root.starts_with(&mnt) {
+        fail("SRC is inside the server's own mount point");
+    }
+    let (dirs, errs) = link_dirs(&root, o.all, &mnt);
+    for e in &errs {
+        eprintln!("duckeyefs: {e}");
+    }
+    let (mut made, mut had, mut kept, mut failed) = (0, 0, 0, 0);
+    for d in &dirs {
+        let l = d.join(DOT);
+        if fs::symlink_metadata(&l).is_ok() {
+            if our_link(d, &mnt) {
+                had += 1;
+            } else {
+                kept += 1;
+                eprintln!("duckeyefs: kept {}: it is not a duckeyefs link", l.display());
+            }
+            continue;
+        }
+        let target = mnt.join(d.strip_prefix("/").unwrap_or(d)).join(DOT);
+        match std::os::unix::fs::symlink(&target, &l) {
+            Ok(()) => made += 1,
+            Err(e) => {
+                failed += 1;
+                eprintln!("duckeyefs: cannot write {}: {e}", l.display());
+            }
+        }
+    }
+    println!("duckeyefs: linked {made} folders under {} ({had} already linked, {kept} kept, {failed} not writable)", root.display());
+    if o.git_exclude {
+        let inside = Command::new("git").arg("-C").arg(&root).args(["rev-parse", "--is-inside-work-tree"]).output().is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"true"));
+        if inside {
+            if let Ok(out) = Command::new("git").arg("-C").arg(&root).args(["rev-parse", "--git-path", "info/exclude"]).output() {
+                let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+                let p = if p.is_absolute() { p } else { root.join(p) };
+                let cur = fs::read_to_string(&p).unwrap_or_default();
+                if !cur.lines().any(|l| l.trim() == DOT) {
+                    if let Some(parent) = p.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let sep = if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" };
+                    match fs::write(&p, format!("{cur}{sep}{DOT}\n")) {
+                        Ok(()) => println!("duckeyefs: added {DOT} to {}", p.display()),
+                        Err(e) => eprintln!("duckeyefs: cannot add {DOT} to {}: {e}", p.display()),
+                    }
+                }
+            }
+        }
+    }
+    let r = root.to_string_lossy().to_string();
+    let mut roots = linked_roots();
+    if !roots.contains(&r) {
+        roots.push(r);
+        save_roots(&roots);
+    }
+    if !mounted(&mnt) {
+        println!("duckeyefs: the server is not running, so the links point at nothing until `duckeyefs serve`");
+    }
+}
+
+fn cmd_unlink(o: Opts) {
+    if o.pos.len() != 1 {
+        fail(USAGE);
+    }
+    let mnt = server_mnt();
+    let root = fs::canonicalize(&o.pos[0]).unwrap_or_else(|e| fail(&format!("{}: {e}", o.pos[0])));
+    let (dirs, _) = link_dirs(&root, true, &mnt);
+    let mut n = 0;
+    for d in &dirs {
+        if our_link(d, &mnt) {
+            match fs::remove_file(d.join(DOT)) {
+                Ok(()) => n += 1,
+                Err(e) => eprintln!("duckeyefs: cannot remove {}: {e}", d.join(DOT).display()),
+            }
+        }
+    }
+    let r = root.to_string_lossy().to_string();
+    let roots: Vec<String> = linked_roots().into_iter().filter(|x| *x != r).collect();
+    save_roots(&roots);
+    println!("duckeyefs: removed {n} links under {}", root.display());
+}
+
+fn cmd_status() {
+    let mnt = server_mnt();
+    if mounted(&mnt) {
+        println!("server: running at {}", mnt.display());
+    } else {
+        println!("server: not running ({} is not mounted); start it with `duckeyefs serve`", mnt.display());
+    }
+    let roots = linked_roots();
+    if roots.is_empty() {
+        println!("linked folders: none");
+    }
+    for r in roots {
+        let root = PathBuf::from(&r);
+        if !root.is_dir() {
+            println!("linked: {r} (missing)");
+            continue;
+        }
+        let (dirs, _) = link_dirs(&root, true, &mnt);
+        let n = dirs.iter().filter(|d| our_link(d, &mnt)).count();
+        println!("linked: {r} ({n} folders with a link)");
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("serve") => cmd_serve(parse(&args[1..])),
+        Some("link") => cmd_link(parse(&args[1..])),
+        Some("unlink") => cmd_unlink(parse(&args[1..])),
+        Some("status") => cmd_status(),
+        _ => cmd_mount(parse(&args)),
+    }
 }

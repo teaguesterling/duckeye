@@ -28,7 +28,7 @@ Android app, must run the same SQL as the CLI. The design is in
 | pure | `DUCKEYE_SQL_PURE` | DuckDB core only | mode is `section` or `search` (`-S`, `-s`), and in the zim `-s` corpus query |
 | blocks | `DUCKEYE_SQL_BLOCKS` | duck_block_utils | every code source (sitting_duck reader), with `pure` before it |
 | toc | `DUCKEYE_SQL_TOC` | duck_block_utils | mode is `toc` (`-T`) |
-| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only | a markdown file read whole (no `-S`, `-s`, `-T`, `-Q`, `--reader`, `--sheet`, `-n`, `--json`, `-R`); the planner, see below |
+| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only | a markdown, HTML or DOCX file read whole (no `-S`, `-s`, `-T`, `-Q`, `--reader`, `--sheet`, `-n`, `--json`, `-R`); the planner, see below |
 
 `--reader` has no group. panduck owns reading mode: duckeye calls `doc_reader_blocks`,
 the blocks-list form of `doc_reader`, and a host calls the same panduck functions.
@@ -309,7 +309,7 @@ which makes `element_order` unique (measured: 10 distinct from 5).
 
 ### The planner: `duckeye_run(path VARCHAR, fmt VARCHAR)`
 
-Group: plan. Status: branch `sql-plan-md`, first path only.
+Group: plan. Status: branch `sql-plan-md`, three readers.
 
 The planner builds the SQL for a run as text, and `duckeye_run` runs that text with
 `query()`. Because the group only builds text, it binds with no extension loaded: the
@@ -324,5 +324,19 @@ with the caller, and `duckeye_exts(path, fmt)` names what to load.
 | `duckeye_sql(path, fmt)` | the statement, or NULL when the planner does not cover the path |
 | `duckeye_run(path, fmt)` | the rows of that statement |
 
-Covered today: a `.md` or `.markdown` file read whole, written as any `-t` format but
-`unparse`. The script routes that case through `duckeye_run`; the bytes do not change.
+Covered today: a `.md`, `.markdown`, `.html`, `.htm` or `.docx` file read whole, written
+as any `-t` format but `unparse`. The suffix picks the reader (`duckeye_reader`) and its
+extension (`duckeye_reader_ext`: markdown, webbed, panduck). The script routes the case
+through `duckeye_run` only when it built the plain read itself: no `--sheet` (its
+`capture_attributes`), and no `-f` on a file whose suffix differs.
+
+Measured on DuckDB v2.0.1 with duck_block_utils v4.3.0, markdown v1.11.0, webbed v2.17.0
+and panduck v0.16.0 (2026-12-10), script on `main` against this branch, stdout, stderr and
+exit code compared for each of the six formats:
+
+- Markdown: 337 files, 1 KB to 5 MB: 2,022 of 2,022 identical.
+- HTML and DOCX: 111 paths: 642 identical, 24 different. The 24 are two malformed DOCX
+  fixtures (panduck `test/fixtures/malformed`, each checked out twice). The error text and
+  exit code are the same; the line of SQL that DuckDB quotes under the error is
+  `FROM duckeye_run(...)` in place of the statement.
+- Time: the routed run is within about 3% of the script, inside the spread between runs.

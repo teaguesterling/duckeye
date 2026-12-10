@@ -394,7 +394,7 @@ EOF
 # bind only when query() runs, so only the extensions of the chosen path must be loaded.
 # MEASURED on v2.0.1: a table macro FROM query(f(args)) runs SQL that f built, when the
 # arguments are constants; query() takes one SELECT, so LOAD stays outside.
-# Scope today: a markdown file, read whole, written as any -t format. This is the first
+# Scope today: a markdown, HTML or DOCX file, read whole, written as any -t format. This is the first
 # path of the script moved into SQL (Teague, 2026-12-09: "SQL macros").
 #   duckeye_exts(path, fmt)  the extensions the run needs, in LOAD order (base first)
 #   duckeye_sql(path, fmt)   the statement; NULL when the planner does not cover the path
@@ -402,10 +402,14 @@ EOF
 IFS= read -r -d '' DUCKEYE_SQL_PLAN <<'EOF' || :
 CREATE OR REPLACE MACRO duckeye_sqlq(s) AS replace(s, '''', '''''');
 CREATE OR REPLACE MACRO duckeye_reader(path) AS CASE
-  WHEN path LIKE '%.md' OR path LIKE '%.markdown' THEN 'markdown' END;
-CREATE OR REPLACE MACRO duckeye_doc_sql(path) AS CASE duckeye_reader(path)
-  WHEN 'markdown' THEN 'SELECT list(b) AS blocks FROM read_markdown_blocks('''
-                       || duckeye_sqlq(path) || ''') b' END;
+  WHEN lower(path) LIKE '%.md' OR lower(path) LIKE '%.markdown' THEN 'markdown'
+  WHEN lower(path) LIKE '%.html' OR lower(path) LIKE '%.htm' THEN 'html'
+  WHEN lower(path) LIKE '%.docx' THEN 'docx' END;
+CREATE OR REPLACE MACRO duckeye_reader_ext(reader) AS CASE reader
+  WHEN 'markdown' THEN 'markdown' WHEN 'html' THEN 'webbed' WHEN 'docx' THEN 'panduck' END;
+CREATE OR REPLACE MACRO duckeye_doc_sql(path) AS
+  'SELECT list(b) AS blocks FROM read_' || duckeye_reader(path) || '_blocks('''
+  || duckeye_sqlq(path) || ''') b';
 CREATE OR REPLACE MACRO duckeye_emit_sql(fmt, x) AS CASE fmt
   WHEN 'ansi'   THEN 'duck_blocks_render_ansi(' || x || ')'
   WHEN 'text'   THEN 'duck_blocks_to_text(' || x || ')'
@@ -416,7 +420,7 @@ CREATE OR REPLACE MACRO duckeye_emit_sql(fmt, x) AS CASE fmt
 CREATE OR REPLACE MACRO duckeye_first_each(l) AS
   list_filter(l, lambda x, i: x IS NOT NULL AND list_position(l, x) = i);
 CREATE OR REPLACE MACRO duckeye_exts(path, fmt) AS duckeye_first_each(
-  ['duck_block_utils', duckeye_reader(path),
+  ['duck_block_utils', duckeye_reader_ext(duckeye_reader(path)),
    CASE fmt WHEN 'html' THEN 'webbed' WHEN 'md' THEN 'markdown' WHEN 'pandoc' THEN 'panduck' END]);
 CREATE OR REPLACE MACRO duckeye_sql(path, fmt) AS
   'WITH doc AS MATERIALIZED (' || duckeye_doc_sql(path) || ') SELECT '
@@ -3445,11 +3449,14 @@ else
   esac
 fi
 
-# The planner (group "plan") covers a markdown file read whole: when nothing above
-# wrapped the markdown arm's doc, the statement comes from duckeye_run() instead of
-# being built here. The bytes must not change (scripts/parity.sh).
-if [[ $mode == full && -z $json_out && -z $rank_criterion && -z $md_text && -z $premacro
-      && $doc == "SELECT list(b) AS blocks FROM read_markdown_blocks('$src') b" ]]; then
+# The planner (group "plan") covers a markdown, HTML or DOCX file read whole: when
+# nothing above wrapped the reader arm's doc, the statement comes from duckeye_run()
+# instead of being built here. The bytes must not change (scripts/parity.sh).
+if [[ $mode == full && -z $json_out && -z $rank_criterion && -z $md_text && -z $premacro &&
+      -z $nosfx && -z $html_args &&
+      ( $doc == "SELECT list(b) AS blocks FROM read_markdown_blocks('$src') b" ||
+        $doc == "SELECT list(b) AS blocks FROM read_html_blocks('$src') b" ||
+        $doc == "SELECT list(b) AS blocks FROM read_docx_blocks('$src') b" ) ]]; then
   premacro=$DUCKEYE_SQL_PLAN
   sql="FROM duckeye_run('$(q "$f")', '$out_fmt');"
 fi

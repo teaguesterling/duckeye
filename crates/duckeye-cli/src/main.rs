@@ -18,9 +18,10 @@ fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let trace = std::env::var_os("DUCKEYE_RS_TRACE").is_some();
     let stdout_tty = is_tty(1);
-    // An alias run is the script's: der and dep change what a plain invocation means.
+    // An alias run is the script's: der and dep change what a plain invocation means, and
+    // eyesup runs duckeyefs.
     let name = script::invoked();
-    if name == "der" || name == "dep" {
+    if name == "der" || name == "dep" || name == "eyesup" {
         if trace { eprintln!("duckeye-rs: to the script (alias {name:?})"); }
         script::exec(&args);
     }

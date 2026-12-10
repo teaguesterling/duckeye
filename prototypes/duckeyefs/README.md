@@ -16,22 +16,32 @@ crates/duckeye-app/src/lib.rs@/functions/AppState.new.rs   one definition's sour
 
 ## Verdict
 
-Shelve it. The third round settled it: once each agent was told to search first and read
-only what it needs, plain file tools did best, and the mount was 14% behind them.
+The table is the product, not the mount. Over 11 rounds, plain grep tied every tool on
+questions that give a word to search for. The mount and the CLI won where an agent needed a
+table: outlines with line ranges, log entries and data files. Where the mount won, the same
+table went into the CLI (`-T --tsv`, `-f log --tsv`, `-s --blocks`, PR #85), and the CLI then
+tied it. The v0.1.0 mount layout passed the G2 gate (round 11c: 16/16 in 19 calls, bar 22).
 
 - **The mechanics work and are fast.** A warm `cat` of a view takes 1 to 1.3 ms. The kill
   line was 100 ms. DOCX and EPUB work through panduck with the same SQL as markdown, and a
   whole 500-page book builds in 1.4 s.
-- **Rounds 1 and 2 flattered the mount.** Every agent carries a fixed prompt of about
-  152k tokens (measured with an agent that does nothing). Taking that out, round 2 read
-  128k tokens of content with plain files, 64k through the mount and 143k with the CLI.
-  But the plain agents had no hint and read whole files. That was the main waste.
-- **Round 3 (tuned prompts, mixed files): plain 45k, mount 51k, CLI 59k** content tokens
-  over 8 tasks, all answers right. Plain agents grep for a term, then read 20 lines. The
-  mount's outlines cost more than that grep.
-- **The tuning mattered more than the tool.** "Grep first, then read only those lines"
-  cut plain agents' content by about 80% on large Rust files. A 1 KB cheat sheet in place
-  of the 19 KB skill cut the CLI's by about 45%.
+- **Tokens never reached the 20% line.** The mount's best against the CLI was 14%, on the
+  data round. On lookups with a word to search for, plain tools were level or ahead.
+- **Calls passed the line twice, mostly on logs.** Round 6 (4 calls against 7) and round 8
+  (4 against 6). With a log table in the CLI, round 9 was a tie.
+- **The tables are right where scripts are fragile.** Plain awk mis-tracked braces on raw
+  strings and counted stack lines as errors (rounds 7 and 8). The parsed tables did not.
+- **Data files are the mount's clearest lead.** 12/12 in 17 calls, against 21 for the CLI
+  and 18 for plain, with 13 to 14% fewer tokens. `bin/duckdb` and `dynamic/.../hits` did most
+  of the work. Six candidate features from that round are listed under round 11.
+- **The prompt matters as much as the tool.** "Grep first, then read only those lines" cut
+  plain agents' content by about 80% on large files. A 1 KB cheat sheet in place of the
+  19 KB skill cut the CLI's by about 45%. In round 11, "start with README" cost a call per
+  question, and naming the paths fixed G2.
+- **One run per question is noisy.** The same G2 prompt gave 23 and then 19 calls.
+
+Rounds 1 to 4 ended with "shelve it": the mount beat the CLI by 9% at most. Later rounds
+kept that token result and found the case for the tables instead.
 
 ## What was built
 
@@ -660,53 +670,29 @@ mount, one fresh agent each. Results in `bench/round11/results-rerun2.tsv`.
   Teague's pick.
 - The DOCX and EPUB files were made by pandoc from this repo's markdown docs, so they are
   short and cleanly styled. Real Word files will be longer and messier.
-- 55 tasks over nine rounds and 16 questions in round 10, one run each. Only one task asked the agent to find the
+- 55 tasks over nine rounds, 16 questions in round 10 and 28 in round 11, mostly one run each. Only one task asked the agent to find the
   file. Real sessions ask many questions per agent, which spreads the fixed costs.
 - Single-threaded FUSE session: one slow parse blocks every other request on the mount.
 
 ## Next steps
 
-Round 11 built the v0.1.0 layout and reran round 10: G2 does not pass as written (best
-mount prompt 24 calls and 15.5/16, against 22 and 16/16), but the mount now leads on data
-files. The gap list in round 11 is the candidate feature list for duckeye; items 1 to 3
-help the CLI and the mount alike.
+1. **Review and merge PR #85** (CLI `-T --tsv`, `-s --blocks`, `-f log --tsv`). These give
+   agents with a shell most of what the mount gave, with no mount. Teague's review.
+2. **Beta publish of the v0.1.0 mount.** G2 passed (round 11c). It also waits on G3 (the
+   parity PRs merged), G4 (CI) and Teague's yes.
+3. **Data-round features**, in the order that helps the CLI and the mount alike:
+   Latin-1 retry for CSV in the CLI, a `--sql` query over the file, nested fields as dotted
+   paths, top-level lists as rows, spreadsheet formulas or a mark on cells with no saved
+   value, and a missing-extension error that points to `duckeye --init`. The field count in
+   type views is built (round 11b).
+4. **Cut the CLI's start-up time.** Each run starts DuckDB and loads extensions, about 1 to
+   2 s, which made it the slowest arm in round 10.
+5. **Ship a short cheat-sheet form of the duckeye skill**, and put "search first, then read
+   only what you need" in agent prompts that read large files.
+6. **Still open:** a round with Read-only agents (no shell), the one case where the mount
+   should win clearly, and repeats of each question to measure noise.
 
-Round 10 (block search, short prompts, rounds 3 and 5 rebuilt) got every approach to
-16/16 or near it. The mount was fastest with the fewest calls; plain tools used about 5%
-fewer tokens. Keep `-s --blocks` in the CLI; its per-call start-up time is the next cost
-to cut.
-
-Round 9 (a duck_hunt log reader in the CLI, `-f log --tsv FILE...`) closed the last gap: on
-all four many-file questions the CLI and the mount both used one call each and got every
-answer right. Ship the two tables in the CLI; the mount is not needed for them.
-
-Round 8 (new layout, and a many-file `-T --tsv` table in the CLI) puts the CLI level with
-the mount on documents and code: 1 call each, the same answers, about the same tokens and
-time. The mount still won on logs, only because this CLI has no log reader. So the useful
-product is the table, in whichever front end; a CLI log reader is the next step to test.
-
-Round 7 (10 to 25 files) did not widen the token gap: the mount used about 5% fewer
-content tokens than plain tools. It was the fastest and the most often right, because its
-tables need no fragile parsing. So the case for the mount, or for the same tables from the
-CLI, is correctness and speed on structured questions, not tokens. A Read-only test (no
-shell) is still open.
-
-Round 6 is the first round where the mount clearly won on time and calls: 4 calls in
-21 s, against 7 in 42 s for the CLI and 6 in 36 s for plain tools, all answers right. On
-tokens it was 7 to 10% better, still under the 20% line.
-
-Round 5 does not change the verdict either: named paths and search with file paths worked
-as designed, and tied the CLI.
-
-Round 4 did not change the verdict. On structure questions the mount beat plain tools,
-mostly on one EPUB task, and beat the CLI by 9%, under the 20% line. The useful part of the
-mount is its outline with line ranges, and the CLI can give that with a small change.
-
-1. Stop work on the mount.
-2. Ship a short cheat-sheet form of the duckeye skill, and fix items 2 to 5 in the list
-   above. These help every agent that uses duckeye.
-3. Put "search first, then read only what you need" in agent prompts that read large
-   files. In this test it saved more than any tool did.
+The round-by-round notes that used to be here are in each round's section above.
 
 ## Build and run
 

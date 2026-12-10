@@ -438,7 +438,9 @@ Options:
                          .func:async. Documents: heading, li, h2, code[language=sh],
                          list > list_item -- HTML type names are accepted as aliases
                          YAML and JSON: #key picks a key, e.g. #strength (a bare word matches nothing) --
-                         each match prints its own key and value
+                         each match prints its own key and value.
+                         metadata[role=frontmatter] prints a markdown file's
+                         front matter (the default view shows it in grey on top)
   -F, --find QUERY       natural language query compiled to ASTCSS or document selector
   -R, --rank EXPR        re-rank matching sections or code blocks with a cross-encoder
       --threshold SCORE  minimum acceptable rank score cutoff (default: 0.0 with --top-k, else 0.70)
@@ -3660,7 +3662,35 @@ else
       # documents AND on source code -- while -t md and -t html got the error right,
       # because their extra conversion step turned that row into genuinely empty
       # output and tripped the guard below. Dropping the row makes every writer agree.
-      sql="$cte SELECT $(emit 'blocks') FROM doc WHERE blocks IS NOT NULL;" ;;
+      body=$(emit 'blocks')
+      # The renderers leave front matter out of the body (see emit). Two views put it back,
+      # outside the body:
+      #  - When -Q picked ONLY front matter -- `-Q 'metadata[role=frontmatter]'` -- the
+      #    plain view (ansi or text) prints its own text, the YAML or TOML, so it pipes
+      #    to yq. Before, that left nothing, and "no output" for a selector that matched.
+      #  - The default ansi view of anything else that has front matter shows it first, in
+      #    its own fences and in grey, as a comment above the body. That view is for a
+      #    person; the escapes go when it is piped, leaving a plain --- block on top.
+      # -t text stays body only (it is what programs and indexers read), and -t md, html
+      # and blocks already write front matter in their own form. None of them change.
+      fm="list_filter(blocks, lambda b: b.kind = 'block' AND b.element_type = 'metadata')"
+      if [[ $out_fmt == ansi ]]; then
+        body="CASE WHEN len($fm) = 0 THEN $body
+              ELSE array_to_string(list_transform(string_split(array_to_string(
+                     list_transform($fm, lambda b: concat_ws(chr(10),
+                       CASE WHEN b.encoding = 'toml' THEN '+++' ELSE '---' END,
+                       rtrim(b.content, chr(10)),
+                       CASE WHEN b.encoding = 'toml' THEN '+++' ELSE '---' END)),
+                     chr(10)), chr(10)),
+                   lambda l: chr(27) || '[38;5;244m' || l || chr(27) || '[0m'), chr(10))
+                   || chr(10) || chr(10) || $body END"
+      fi
+      if [[ -n ${selector:-} && ( $out_fmt == ansi || $out_fmt == text ) ]]; then
+        body="CASE WHEN len(blocks) > 0 AND len($fm) = len(blocks)
+              THEN array_to_string(list_transform(blocks, lambda b: b.content), chr(10))
+              ELSE $body END"
+      fi
+      sql="$cte SELECT $body FROM doc WHERE blocks IS NOT NULL;" ;;
     toc)
       # The outline is duckeye_toc_text, in the "toc" group (see the heredoc for why
       # duck_blocks_toc_rows). It is a table MACRO, so it takes a column. That is the

@@ -330,6 +330,46 @@ reach the 20% token line on these tasks, because the tasks are small next to the
 cost of an agent. The saving should grow with the number of files a glob covers, which
 these tasks did not test (2 to 4 files each).
 
+### Agent A/B, round 7: composition across 10 to 25 files (Teague's pick)
+
+The same views as round 6, on more files: 22 Rust files and 25 markdown files from this
+repo (flattened into one folder), and 12 daily logs (53k lines, made by a script with a
+seed). Four tasks, one agent per task for each approach, 12 agents.
+
+| Task | Mount | CLI | Plain |
+|---|---|---|---|
+| M1 five longest functions, 22 .rs | right, 1 call, 7.7 s | right, 3 calls, 84.6 s | **wrong**, 1 call, 11.6 s |
+| M2 three longest ## sections, 25 .md | order right, **word counts 1.5 to 2.3x too high**, 1 call, 11.2 s | **wrong**, 1 call, 67.4 s | right, 1 call, 7.4 s |
+| M3 three days with most ERROR, 12 logs | right, 1 call, 5.6 s | right, 2 calls, 9.5 s | right, 2 calls, 8.3 s |
+| M4 source with highest ERROR share, 12 logs | right, 1 call, 5.8 s | right, 3 calls, 12.9 s | right, 3 calls, 13.6 s |
+| **Right answers** | 3.5 of 4 | 3 of 4 | 3 of 4 |
+| **Calls** | 4 | 9 | 7 |
+| **Wall-clock, summed** | 30.3 s | 174.4 s | 41.0 s |
+| **Content tokens** | 21,992 | 24,479 | 22,545 |
+| **Total billed tokens** | 629,352 | 631,839 | 629,905 |
+
+- **Tokens: no real gap from plain tools.** The mount used 2.5% fewer content tokens than
+  plain, about 5% with its longer prompt taken out, and 10% fewer than the CLI. More files
+  did not widen the gap, because a pipeline that aggregates prints a few lines whatever
+  the number of files. Plain tools compose too.
+- **Correctness: this is where the mount's structure paid.** Plain M1 tracked braces with
+  awk and was thrown by raw strings: it gave 218 lines to a 3-line test. The mount's
+  `lines` column needed no guess. The CLI's M1 was right but took 85 s, one process per
+  file.
+- **The mount's M2 miss was my naming.** `words` already includes subsections. The agent
+  assumed it did not, added the subsections again, and got 1.5 to 2.3 times the real
+  counts. The order happened to stay right. A column name like `words_total` would have
+  stopped this.
+- **The CLI's M2 miss:** `-S 'Design'` matched the document's title, "Android App Design",
+  and returned the whole file (3,039 words).
+- **Time: the mount was fastest** (30 s), plain next (41 s); the CLI was slow (174 s)
+  because it starts duckeye once per file.
+
+Composition is the right way to work on many files, but it does not need the mount to save
+tokens: plain awk over raw files used about as many. What the mount adds is a parsed table
+that is right without a fragile script, and speed. Teague's token hypothesis is not
+supported by this test.
+
 ## Limits of this spike
 
 - extensions.duckdb.org and community-extensions.duckdb.org are blocked from this
@@ -339,16 +379,21 @@ these tasks did not test (2 to 4 files each).
   source (yyjson is DuckDB's own copy). webbed (HTML) and read_lines were not built.
 - The DOCX and EPUB files were made by pandoc from this repo's markdown docs, so they are
   short and cleanly styled. Real Word files will be longer and messier.
-- 33 tasks over six rounds, one run each. Only one task asked the agent to find the
+- 37 tasks over seven rounds, one run each. Only one task asked the agent to find the
   file. Real sessions ask many questions per agent, which spreads the fixed costs.
 - Single-threaded FUSE session: one slow parse blocks every other request on the mount.
 
 ## Next steps
 
+Round 7 (10 to 25 files) did not widen the token gap: the mount used about 5% fewer
+content tokens than plain tools. It was the fastest and the most often right, because its
+tables need no fragile parsing. So the case for the mount, or for the same tables from the
+CLI, is correctness and speed on structured questions, not tokens. A Read-only test (no
+shell) is still open.
+
 Round 6 is the first round where the mount clearly won on time and calls: 4 calls in
 21 s, against 7 in 42 s for the CLI and 6 in 36 s for plain tools, all answers right. On
-tokens it was 7 to 10% better, still under the 20% line. A test with globs over many files
-(10 or more) is the next one that could reach it. A Read-only test (no shell) is also open.
+tokens it was 7 to 10% better, still under the 20% line.
 
 Round 5 does not change the verdict either: named paths and search with file paths worked
 as designed, and tied the CLI.

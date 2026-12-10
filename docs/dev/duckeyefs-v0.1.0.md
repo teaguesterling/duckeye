@@ -811,7 +811,7 @@ Known conflict, kept on purpose:
 ## 16. Release steps (none done)
 
 1. Move `prototypes/duckeyefs` to `crates/duckeyefs` on `duckeye-core`.
-2. Build sections 3 to 8; pass T1 to T8.
+2. Build sections 3 to 8, mount mode and linked mode (3.1); pass T1 to T9.
 3. Run G2; record results in `docs/dev/duckeyefs-results.md`.
 4. Merge the CLI changes in G3.
 5. Tag `duckeyefs-v0.1.0-beta.1` and publish, only on Teague's yes (G5).

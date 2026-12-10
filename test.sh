@@ -1271,6 +1271,16 @@ RICH
   has 'odt renders'     'alpha body'    $DUCKEYE "$TMP/doc.odt"
   has 'odt toc'         'Alpha'         $DUCKEYE -T "$TMP/doc.odt"
 
+  # -t md drops Word and LibreOffice paragraph styles (the duckeyefs spike): no
+  # `::: {.first-paragraph}` divs, no `{.heading-1}` on headings. -t blocks keeps them.
+  for _st in docx odt; do
+    no_leak "$_st -t md has no style divs"       ':::'          $DUCKEYE -t md "$TMP/doc.$_st"
+    no_leak "$_st -t md has no style classes"    '{.'           $DUCKEYE -t md "$TMP/doc.$_st"
+    has     "$_st -t md keeps the text"          'alpha body'   $DUCKEYE -t md "$TMP/doc.$_st"
+    no_leak "$_st -S -t md has no style classes" '{.'           $DUCKEYE -S Alpha -t md "$TMP/doc.$_st"
+  done
+  has 'docx -t blocks keeps the style class'     '"class":'     $DUCKEYE -t blocks "$TMP/doc.docx"
+
   # LaTeX
   cat >"$TMP/doc.tex" <<'LATEX'
 \documentclass{article}

@@ -485,7 +485,7 @@ them: 8 search-first questions (the file is not named) and 8 lookups by name, ov
 same files (the round 3 mixed folder, plus `installation.md`, `reader.rs` and the app's
 `lib.rs`). I checked every answer by hand first. Compare the three approaches inside this
 round, not with the old rounds. One agent per question for each approach, 48 in all, run
-16 at a time.
+16 at a time. The questions, answer keys, prompts and results are in `bench/round10/`.
 
 | | Mount | CLI | Plain |
 |---|---|---|---|

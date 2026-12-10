@@ -745,6 +745,7 @@ G1 is not used again.)
 | `F@/` beside the file, or a `🦆` name | Replaced by `.@/` (decision D8): `F@/` could not be listed without every tool walking it, and `🦆` is hard to type and costs agents more tokens per path |
 | Writing through the mount | Out of scope |
 | `duckeye --mount-standalone` (a separate duckeyefs process for one folder) and `--mount-shared` (the shared server, said explicitly) | Teague, 2026-12-10: "eventually". v0.1.0's `--mount` is the shared form; a standalone process per folder needs its own design for where it mounts and how it stops |
+| Plug-ins: extra virtual executables in `bin/` or extra files in a companion, added the way duckdb_mcp adds tools | Teague, 2026-12-10: "for another day". No design yet |
 | A watcher that links new folders, and a systemd user unit for `serve` | `link` again does the first; a unit file is a packaging choice |
 | A mirror of `/`, or a mount over the source (13.1 B and C) | Every file operation, or every write, would go through the daemon |
 | macOS (macFUSE, FUSE-T) and Windows (WinFsp) | Linux first |

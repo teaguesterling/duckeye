@@ -323,7 +323,7 @@ with the caller, and `duckeye_exts(path, fmt, mode, selector, reader, sheet)` na
 | `duckeye_exts(path, fmt, mode := 'full', selector := NULL, reader := false, sheet := NULL)` | the extensions to load, base first, in `LOAD` order |
 | `duckeye_sql(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false, sheet := NULL, number := false)` | the statement, or NULL when the planner does not cover the path or mode |
 | `duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false, sheet := NULL, number := false)` | the rows of that statement |
-| `duckeye_reader_sql(doc_sql)` | `--reader`'s narrowing of the blocks that `doc_sql` returns |
+| `duckeye_doc_reader_sql(doc_sql)` | `--reader`'s narrowing of the blocks that `doc_sql` returns |
 | `duckeye_sheet_sql(doc_sql, sheet)` | `--sheet`: dmb's `dcs_apply` over the blocks that `doc_sql` returns, with the sheet file's text |
 | `duckeye_select_sql(doc_sql, selector, path)` | a `-Q` selection over the blocks that `doc_sql` returns, as one `SELECT` |
 | `duckeye_css_alias(selector)` | the selector with the HTML names (`h2`, `p`, `li`, `a`, ...) renamed, as `css_alias` does |
@@ -338,15 +338,15 @@ Measured on DuckDB v2.0.1: binding `SELECT duckeye_sql(...)` took 76 ms in that 
 6 selectors, `reader`, `sheet`) are byte-identical in the two forms.
 
 For the same reason, a value that a macro uses more than once is bound once, as the
-argument of a lambda: `list_transform([duckeye_reader(path)], lambda r: ...)[1]`.
-`duckeye_reader` is a `CASE` with a regex, and `duckeye_css_alias` is eleven
+argument of a lambda: `list_transform([duckeye_doc_format(path)], lambda r: ...)[1]`.
+`duckeye_doc_format` is a `CASE` with a regex, and `duckeye_css_alias` is eleven
 `regexp_replace` calls. Copied into each use, they made binding `duckeye_sql` take 13 to
 17 ms; bound once, 7 to 8 ms (measured on DuckDB v2.0.1). The result is still a constant,
 which `query()` needs. The 11,088 statements of a test matrix (11 paths, 7 formats, 3
 modes, 6 selectors, `reader`, `sheet`, `number`) are byte-identical before and after.
 
 The script creates only what a planned run calls. `DUCKEYE_SQL_PLAN_HOST` holds the
-macros that a host calls and `duckeye_run` does not (`duckeye_exts`, `duckeye_reader_exts`
+macros that a host calls and `duckeye_run` does not (`duckeye_exts`, `duckeye_doc_format_exts`
 and the `*_sql` helpers), because the script works out its own `LOAD`s. Of the other
 groups it creates toc for `-T`, notes for `.rst` and blocks for `-n`, and no others.
 Measured on DuckDB v2.0.1: each `CREATE MACRO` costs about 0.5 to 0.7 ms, and most of that
@@ -354,9 +354,12 @@ is the cost of a statement, not of the macro. `--emit-sql` prints the whole plan
 
 Covered today: a `.md`, `.markdown`, `.html`, `.htm`, `.docx`, `.odt`, `.epub`, `.org`,
 `.tex`, `.rtf`, `.textile`, `.mediawiki`, `.ipynb` or `.rst` file read whole, written as any
-`-t` format but `unparse`. The suffix picks the reader (`duckeye_reader`; `.tex` is `latex`)
-and its extensions (`duckeye_reader_exts`: markdown, webbed, panduck, or panduck and
-markdown for a notebook, whose markdown cells the markdown extension parses). An `.rst`
+`-t` format but `unparse`. The suffix picks the reader (`duckeye_doc_format`; `.tex` is `latex`)
+and its extensions (`duckeye_doc_format_exts`: markdown, webbed, panduck, or panduck and
+markdown for a notebook, whose markdown cells the markdown extension parses). The names
+leave out `duckeye_reader`, which `test.sh` keeps for a reading mode of duckeye's own: the
+`--reader` wrap is `duckeye_doc_reader_pre`, `_post` and `_sql`, after panduck's
+`doc_reader_blocks`, which it calls. An `.rst`
 statement calls `duckeye_drop_note_bodies`, so a host that plans `.rst` loads the notes
 group with the plan group.
 

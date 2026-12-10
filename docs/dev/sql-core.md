@@ -335,8 +335,10 @@ and panduck v0.16.0 (2026-12-10), script on `main` against this branch, stdout, 
 exit code compared for each of the six formats:
 
 - Markdown: 337 files, 1 KB to 5 MB: 2,022 of 2,022 identical.
-- HTML and DOCX: 111 paths: 642 identical, 24 different. The 24 are two malformed DOCX
-  fixtures (panduck `test/fixtures/malformed`, each checked out twice). The error text and
-  exit code are the same; the line of SQL that DuckDB quotes under the error is
-  `FROM duckeye_run(...)` in place of the statement.
+- HTML and DOCX: 111 paths, malformed DOCX fixtures and an undecodable HTML file
+  included: 666 of 666 identical.
+
+A failed planner run reruns duckeye with `DUCKEYE_NO_PLAN=1`, so the error is the old
+path's, byte for byte. Without the rerun DuckDB quotes `FROM duckeye_run(...)` under the
+error in place of the statement. Only a failed read pays for the second start.
 - Time: the routed run is within about 3% of the script, inside the spread between runs.

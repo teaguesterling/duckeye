@@ -1908,7 +1908,7 @@ pat="duckeye_like('$(q "$arg")')"
 # functions take the pattern RAW. Translating first would make `Al*a` the literal
 # `Al%a`. $pat stays for zim_suggest and zim_search, which still match in SQL.
 pat_raw="'$(q "$arg")'"
-exts= doc= zim_open= premacro= data_pre= whole_doc= src_doc= src_doc_base= src_ast_pre=
+exts= doc= planned= zim_open= premacro= data_pre= whole_doc= src_doc= src_doc_base= src_ast_pre=
 [[ $mode == section || $mode == search ]] && premacro=$DUCKEYE_SQL_PURE
 [[ $mode == toc ]] && premacro=$DUCKEYE_SQL_TOC
 # -n numbers source lines in a rendered view. A data mode prints rows, and -T prints
@@ -3452,11 +3452,12 @@ fi
 # The planner (group "plan") covers a markdown, HTML or DOCX file read whole: when
 # nothing above wrapped the reader arm's doc, the statement comes from duckeye_run()
 # instead of being built here. The bytes must not change (scripts/parity.sh).
-if [[ $mode == full && -z $json_out && -z $rank_criterion && -z $md_text && -z $premacro &&
-      -z $nosfx && -z $html_args &&
+if [[ -z ${DUCKEYE_NO_PLAN:-} && $mode == full && -z $json_out && -z $rank_criterion &&
+      -z $md_text && -z $premacro && -z $nosfx && -z $html_args &&
       ( $doc == "SELECT list(b) AS blocks FROM read_markdown_blocks('$src') b" ||
         $doc == "SELECT list(b) AS blocks FROM read_html_blocks('$src') b" ||
         $doc == "SELECT list(b) AS blocks FROM read_docx_blocks('$src') b" ) ]]; then
+  planned=1
   premacro=$DUCKEYE_SQL_PLAN
   sql="FROM duckeye_run('$(q "$f")', '$out_fmt');"
 fi
@@ -3652,7 +3653,19 @@ elif [[ -n ${spec_name:-} ]]; then
     out=${cap_out#*$'\n'}
     printf %s "$cap_err" >&2
   else
-    DUCKEYE_ARGV0=$invoked DUCKEYE_NO_SPEC=1 "${BASH:-bash}" "$0" "${orig_args[@]}"
+    DUCKEYE_ARGV0=$invoked DUCKEYE_NO_SPEC=1 DUCKEYE_NO_PLAN=${planned:-} "${BASH:-bash}" "$0" "${orig_args[@]}"
+    exit $?
+  fi
+elif [[ -n ${planned:-} ]]; then
+  # A failed planner run says nothing of its own: DuckDB would quote FROM duckeye_run(...)
+  # under the error. Rerun without the planner, so the error is the old path's, byte for
+  # byte (Teague, 2026-12-10: "Rerun on error"). Only a failed read pays the second start.
+  cap "${duck[@]}"
+  if (( cap_rc == 0 )); then
+    out=$cap_out
+    printf %s "$cap_err" >&2
+  else
+    DUCKEYE_ARGV0=$invoked DUCKEYE_NO_PLAN=1 "${BASH:-bash}" "$0" "${orig_args[@]}"
     exit $?
   fi
 else

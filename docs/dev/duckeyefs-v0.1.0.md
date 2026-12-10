@@ -54,9 +54,8 @@ reads.
 
 Goals:
 
-- A read-only mount that is safe to point any tool at. Companions are in one `.@/` folder
-  per folder, which `rg`, `fd`, `ls` and Glob tools skip; `--hide` makes them empty to
-  `find` and `grep -r` as well (section 3).
+- A read-only mount that is safe to point any tool at. Each folder's `.@` is a symbolic
+  link, so `find`, `grep -r`, `rg`, `fd`, `du` and `tar` do not walk companions (section 3).
 - One path grammar for every model, in which a path names what it holds, and folder names
   that come from the model's own types (section 4.2).
 - A `README.md` in each companion and each model folder that tells an agent what is there,
@@ -85,7 +84,7 @@ duckeyefs [OPTIONS] SOURCE MOUNTPOINT
 | Option | Meaning | Default |
 |---|---|---|
 | `--bin` / `--no-bin` | With `--bin`, each companion has a `bin/` folder of verbs (section 7.3). With `--no-bin`, there is no `bin/`. `dynamic/` is the same under both. | `--bin` |
-| `--hide` | Companion folders list nothing at their top; every view still answers a read by name. For trees that a tool walks whole (backup, indexers, `grep -r` in scripts) | off |
+| `--hide` | Companion folders list nothing at their top; every view still answers a read by name. For mounts that a link-following tool walks (`find -L`, `grep -R`, `rsync -L`) | off |
 | `--cache-mb N` | Upper limit for built views in memory; least recently used views go first | 256 |
 | `--max-file-mb N` | Larger files get a companion with `error.txt` only | 64 |
 | `--log FILE` | Write a line per build and per error | none |
@@ -96,8 +95,20 @@ Rules:
 - The mount is read-only. Every write, create, rename, unlink, chmod and setxattr returns
   `EROFS`.
 - Real files and folders pass through with their own bytes, sizes, modes and times.
-- Each folder `P` of the source has a folder `P/.@/`. It is listed, and its name starts
-  with `.`, so `ls`, `rg`, `fd` and most file pickers skip it, and `ls -a` shows it.
+- Each folder `P` of the source has an entry `P/.@`. It is listed, and it is a **symbolic
+  link** to `P`'s folder in the companion store, `MOUNT/.@@/KEY/` (below). Tools that walk
+  a tree do not follow a symbolic link they meet on the way down, so `find`, `grep -r`,
+  `rg` (also with `--hidden`), `fd`, `du`, `tar` and Python's `os.walk` see one link per
+  folder and never enter it. `ls .@/`, `cd .@`, `cat .@/F/outline.tsv` and shell globs go
+  through it. (Tested 2026-12-10 with GNU find, grep, tar, du, ripgrep and bash on a plain
+  file system; T4 tests it on the mount.) Only `find -L`, `grep -R` and other
+  link-following modes walk companions.
+- The companion store `MOUNT/.@@/` answers a lookup by name and is not listed, so no walk
+  reaches it except through a link. `KEY` is `P` relative to the mount root, with `/`
+  written `%2F` and `%` written `%25`, after a leading `%2F`: the root is `.@@/%2F`, `docs`
+  is `.@@/%2Fdocs`. Each link is relative, so the mount works at any mount point:
+  `docs/.@ -> ../.@@/%2Fdocs`. Nobody types a store path; it shows only in `ls -l` and
+  `realpath`.
 - `P/.@/` lists one folder for each file in `P` whose type duckeye supports (section 5)
   and one for each subfolder of `P`, by the child's own name: `P/.@/server.go/`,
   `P/.@/docs/`. It lists nothing else. Names starting with `.` are left out.
@@ -105,21 +116,19 @@ Rules:
   `README.md`, the tables, the model folder, `dynamic/` and `bin/`. Listing a companion's
   top needs no parse; listing a kind folder needs the file's outline (one parse); a view is
   rendered only when it is read.
-- `find` and `grep -r` do not skip folders whose names start with `.`, so they walk `.@/`.
-  `find` over the tree parses every supported file once. `grep -r` also renders every
-  bare view it reads, and finds a match once in the source and again in each view that
-  holds it (the outline, the unit, `doc.md`). Each `README.md` says to use `rg`, or
-  `grep -r --exclude-dir=.@`, for a search of the real files.
-- With `--hide`, a companion lists nothing at its top, so `find` and `grep -r` see one
-  empty folder per file and build nothing. A shell glob still works either way: bash
-  checks a fixed last part such as `outline.tsv` by name, which was tested with folders
-  that could not be listed.
+- A tool that does follow links (`find -L`, `grep -R`, `rsync -L`) walks every
+  companion: it parses every supported file, renders every bare view, and finds a match
+  again in each view that holds it. For mounts that such a tool will walk, `--hide` makes
+  each companion list nothing at its top, so it builds nothing. A shell glob works either
+  way: bash checks a fixed last part such as `outline.tsv` by name, which was tested with
+  folders that could not be listed.
 - A folder's own views (its folder tables, `dynamic/`, `bin/`) are in its parent's `.@/`:
   `.@/docs/outline.tsv`. The mount root has no parent, so its own companion is
   `.@/.@/`. So no file name can collide with a view name: a file named `README.md` has the
   companion `.@/README.md/`, and the folder's `README.md` is in the parent.
 - A real file or folder named `.@` in the source hides the companions of that folder. The
-  real entry wins, and the mount log says so.
+  real entry wins, and the mount log says so. A real `.@@` at the source root turns
+  companions off for the whole mount, with a line in the log.
 - A companion's views are built on the first read inside it, and built again when the
   source's size or mtime changes. Attributes are cached for 1 s, so a changed file shows
   its new views within 1 s.
@@ -577,10 +586,11 @@ Tests in the repo:
   `Response.json` case, kind folder against short form, and a unit named `README`.
   Query terms: each field, term order, `%2F` and `%25`, a bare word (error), a bad selector
   (error).
-- **T4 Mount safety.** Every write call returns `EROFS`; `rg --files` sees the source's
-  entries only; `find` lists every companion's views and renders none; `grep -r` over the
-  fixtures finishes and `grep -r --exclude-dir=.@` equals `grep -r` over the source; with
-  `--hide`, `find` and `grep -r` see one empty folder per companion and build nothing; `cat .@/*.rs/outline.tsv`
+- **T4 Mount safety.** Every write call returns `EROFS`; `find`, `grep -r`, `rg --hidden`,
+  `du` and `tar` over the mount see the source plus one `.@` link per folder, and build no
+  view; `.@@/` is not listed; `ls .@/`, `cd .@` and `cat .@/F/outline.tsv` work through
+  the link; the links are relative (move the mount point and they still resolve); with
+  `--hide`, `find -L` and `grep -R` see one empty folder per companion and build nothing; `cat .@/*.rs/outline.tsv`
   in bash reads every Rust file's outline; a real `.@` in the source wins; a file named
   `README.md` and the folder's `README.md` do not collide; `--no-bin` lists no `bin/` and
   `dynamic/` still answers; `find` inside a companion lists `dynamic/README.md` and no
@@ -668,9 +678,10 @@ Decided:
   instead of `my-file@/outline.md`", then "Switch to .@/" (Teague, 2026-12-10). `.@/` is
   listed; a folder's own views are in its parent's `.@/`, and the mount root's are in
   `.@/.@/` (section 3). Changed the same day: companions list their views by default ("The
-  .@/ lists nothing seems like an unnecessary limitation now", Teague, 20:45). `--hide`
-  replaces `--show` and gives the empty listing. Cost: a `find` or `grep -r` walk of the
-  tree now parses every file, and `grep -r` repeats matches from the views.
+  .@/ lists nothing seems like an unnecessary limitation now", Teague, 20:45), and `--hide`
+  replaces `--show`. Then, to keep `find` and `grep -r` out ("Is there a way to stop find
+  and grep -r from descending by default", 20:46), each `.@` is a symbolic link into an
+  unlisted store `.@@/` (suggested by the coordinator session; tool behaviour tested).
 
 Known conflict, kept on purpose:
 

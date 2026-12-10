@@ -96,7 +96,7 @@ Rules:
   `EROFS`.
 - Real files and folders pass through with their own bytes, sizes, modes and times.
 - Each folder `P` of the source has an entry `P/.@`. It is listed, and it is a **symbolic
-  link** to `P`'s folder in the companion store, `MOUNT/.@@/KEY/` (below). Tools that walk
+  link** to `P`'s folder in the companion store, `MOUNT/.__duckeye/KEY/` (below). Tools that walk
   a tree do not follow a symbolic link they meet on the way down, so `find`, `grep -r`,
   `rg` (also with `--hidden`), `fd`, `du`, `tar` and Python's `os.walk` see one link per
   folder and never enter it. `ls .@/`, `cd .@`, `cat .@/F/outline.tsv` and shell globs go
@@ -104,11 +104,11 @@ Rules:
   version and mount code, with GNU find, grep, tar and du, ripgrep, Python and bash.)
   Only `find -L`, `grep -R`, `rg -L` and other link-following modes walk companions;
   editors that follow links in their search (VS Code does by default) do too.
-- The companion store `MOUNT/.@@/` answers a lookup by name and is not listed, so no walk
+- The companion store `MOUNT/.__duckeye/` answers a lookup by name and is not listed, so no walk
   reaches it except through a link. `KEY` is `P` relative to the mount root, with `/`
-  written `%2F` and `%` written `%25`, after a leading `%2F`: the root is `.@@/%2F`, `docs`
-  is `.@@/%2Fdocs`. Each link is relative, so the mount works at any mount point:
-  `docs/.@ -> ../.@@/%2Fdocs`. Nobody types a store path; it shows only in `ls -l` and
+  written `%2F` and `%` written `%25`, after a leading `%2F`: the root is `.__duckeye/%2F`, `docs`
+  is `.__duckeye/%2Fdocs`. Each link is relative, so the mount works at any mount point:
+  `docs/.@ -> ../.__duckeye/%2Fdocs`. Nobody types a store path; it shows only in `ls -l` and
   `realpath`. The links stay relative and the store stays inside the mount, so a bind
   mount, a container that mounts only the project, or an export to another host still
   resolves them. An absolute target such as `/run/duckeyefs/...` was tested and does not
@@ -131,7 +131,7 @@ Rules:
   `.@/.@/`. So no file name can collide with a view name: a file named `README.md` has the
   companion `.@/README.md/`, and the folder's `README.md` is in the parent.
 - A real file or folder named `.@` in the source hides the companions of that folder. The
-  real entry wins, and the mount log says so. A real `.@@` at the source root turns
+  real entry wins, and the mount log says so. A real `.__duckeye` at the source root turns
   companions off for the whole mount, with a line in the log.
 - A companion's views are built on the first read inside it, and built again when the
   source's size or mtime changes. Attributes are cached for 1 s, so a changed file shows
@@ -592,7 +592,7 @@ Tests in the repo:
   (error).
 - **T4 Mount safety.** Every write call returns `EROFS`; `find`, `grep -r`, `rg --hidden`,
   `du` and `tar` over the mount see the source plus one `.@` link per folder, and build no
-  view; `.@@/` is not listed; `ls .@/`, `cd .@` and `cat .@/F/outline.tsv` work through
+  view; `.__duckeye/` is not listed; `ls .@/`, `cd .@` and `cat .@/F/outline.tsv` work through
   the link; the links are relative (move the mount point and they still resolve); with
   `--hide`, `find -L` and `grep -R` see one empty folder per companion and build nothing; `cat .@/*.rs/outline.tsv`
   in bash reads every Rust file's outline; a real `.@` in the source wins; a file named
@@ -706,12 +706,13 @@ Decided:
   .@/ lists nothing seems like an unnecessary limitation now", Teague, 20:45), and `--hide`
   replaces `--show`. Then, to keep `find` and `grep -r` out ("Is there a way to stop find
   and grep -r from descending by default", 20:46), each `.@` is a symbolic link into an
-  unlisted store `.@@/` (Teague, 20:48: "Let's do that!"). He suggested a target such as
+  unlisted store `.__duckeye/` (Teague, 20:48: "Let's do that!"). He suggested a target such as
   `/run/duckeyefs/root/absolute/path/to/file`. Kept relative instead: an absolute target
   needs a second served tree at a fixed runtime path, and in a test it did not resolve in
   a mount namespace that had only the project, which is what a container or a bind mount
-  gives. A relative link into `.@@/` resolved in both. Tool behaviour tested on a FUSE
-  mount.
+  gives. A relative link into `.__duckeye/` resolved in both. Tool behaviour tested on a FUSE
+  mount. The store was first named `.@@`; renamed to `.__duckeye` ("Maybe we should use
+  .__duckeye/ instead of .@@", Teague, 20:54), so `ls -l` and `realpath` name the tool.
 
 Known conflict, kept on purpose:
 

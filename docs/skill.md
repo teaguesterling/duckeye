@@ -1,6 +1,8 @@
 # AI Agent Integration
 
-`duckeye` includes a standard agent skill (`skills/duckeye/SKILL.md`) for AI coding agents and harnesses, including **Antigravity (AGY)**, **Claude Code**, and **OpenCode**.
+`duckeye` includes a standard agent skill (`skills/duckeye/`) for AI coding agents and harnesses, including **Antigravity (AGY)**, **Claude Code**, and **OpenCode**.
+
+The skill is two files. `SKILL.md` is a short cheat sheet (under 2 KB) that an agent reads every time: outline, section, search, selector, convert. `reference.md` beside it holds everything else, and an agent opens it only when it needs more. The duckeyefs spike measured why: a fresh agent paid about 5k tokens to read the old 19 KB skill before it read a 5 KB file, and a 1 KB cheat sheet in its place cut the CLI arm's content tokens by about 45% with every answer still right.
 
 ## Why Agents Use DuckEye
 
@@ -32,13 +34,13 @@ Or copy manually:
 ```bash
 # Antigravity / Gemini CLI
 mkdir -p ~/.gemini/config/skills/duckeye
-cp skills/duckeye/SKILL.md ~/.gemini/config/skills/duckeye/
+cp skills/duckeye/SKILL.md skills/duckeye/reference.md ~/.gemini/config/skills/duckeye/
 
 # Claude Code
 mkdir -p ~/.claude/skills/duckeye
-cp skills/duckeye/SKILL.md ~/.claude/skills/duckeye/
+cp skills/duckeye/SKILL.md skills/duckeye/reference.md ~/.claude/skills/duckeye/
 
 # OpenCode
 mkdir -p ~/.config/opencode/skills/duckeye
-cp skills/duckeye/SKILL.md ~/.config/opencode/skills/duckeye/
+cp skills/duckeye/SKILL.md skills/duckeye/reference.md ~/.config/opencode/skills/duckeye/
 ```

@@ -946,8 +946,8 @@ reports a difference that is by design.
 
 ## AI agent integration
 
-A [skill file](skills/duckeye/SKILL.md) teaches AI coding agents how to use
-duckeye. `install.sh` auto-detects and installs it for any agent harness it
+A [short skill](skills/duckeye/SKILL.md), with a [full reference](skills/duckeye/reference.md)
+beside it, teaches AI coding agents how to use duckeye. `install.sh` auto-detects and installs it for any agent harness it
 finds. To install or skip specific agents:
 
 ```sh

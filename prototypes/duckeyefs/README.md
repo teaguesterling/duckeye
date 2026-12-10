@@ -37,7 +37,7 @@ tied it. The v0.1.0 mount layout passed the G2 gate (round 11c: 16/16 in 19 call
 - **The prompt matters as much as the tool.** "Grep first, then read only those lines" cut
   plain agents' content by about 80% on large files. A 1 KB cheat sheet in place of the
   19 KB skill cut the CLI's by about 45%. In round 11, "start with README" cost a call per
-  question, and naming the paths fixed G2.
+  question; naming the paths, with a field count in type views, passed G2.
 - **One run per question is noisy.** The same G2 prompt gave 23 and then 19 calls.
 
 Rounds 1 to 4 ended with "shelve it": the mount beat the CLI by 9% at most. Later rounds

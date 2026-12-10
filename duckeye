@@ -401,13 +401,20 @@ EOF
 # duckeye_drop_note_bodies and a toc statement calls duckeye_toc_text, so a host that
 # plans those loads the notes or toc group too. This is the first path of the script
 # moved into SQL (Teague, 2026-12-09: "SQL macros"; 2026-12-10: "TOC and section modes",
-# "-Q as one SELECT").
-#   duckeye_exts(path, fmt, mode, selector, reader)  the extensions, in LOAD order
-#   duckeye_sql(path, fmt, mode, section, selector, reader)  the statement; NULL when the
-#                                                            planner does not cover the path
-#   duckeye_run(path, fmt, mode, section, selector, reader)  runs it
+# "-Q as one SELECT", "Do --reader next", "Do --sheet next").
+#   duckeye_exts(path, fmt, mode, selector, reader, sheet)  the extensions, in LOAD order
+#   duckeye_sql(path, fmt, mode, section, selector, reader, sheet)  the statement; NULL when
+#                                                    the planner does not cover the path
+#   duckeye_run(path, fmt, mode, section, selector, reader, sheet)  runs it
+# Each wrap (reader, sheet, section, selector) is a _pre and a _post macro, '' when off,
+# joined around the read by duckeye_plan_doc_sql. A macro copies an argument into each place
+# it names it, so CASE WHEN x THEN wrap(inner) ELSE inner END doubled the read at each level:
+# binding duckeye_sql took 76 ms that way and 7 ms this way (MEASURED, v2.0.1).
 # reader := true is --reader: duckeye_reader_sql narrows the read with panduck's
 # doc_reader_blocks, before the section and the selection, as reader_doc does.
+# sheet := a DCS sheet's path is --sheet: dmb's dcs_apply, after --reader, as sheet_doc
+# does. The sheet's text comes from read_text in the statement, not a variable; an HTML
+# read keeps its classes (capture_attributes := 'classes'), as html_args does.
 # The section statement is section_span_doc's: panduck's doc_section_blocks over the
 # reordered list, repacked into the block struct, then reordered again.
 # selector := a -Q selector over the document (after -S, before -T). doc_select builds it
@@ -450,20 +457,25 @@ CREATE OR REPLACE MACRO duckeye_emit_sql(fmt, x) AS CASE fmt
   WHEN 'pandoc' THEN 'to_json(duck_blocks_to_pandoc_ast(' || x || '))' END;
 CREATE OR REPLACE MACRO duckeye_first_each(l) AS
   list_filter(l, lambda x, i: x IS NOT NULL AND list_position(l, x) = i);
-CREATE OR REPLACE MACRO duckeye_exts(path, fmt, mode := 'full', selector := NULL, reader := false) AS
+CREATE OR REPLACE MACRO duckeye_exts(path, fmt, mode := 'full', selector := NULL, reader := false,
+    sheet := NULL) AS
   duckeye_first_each(list_concat(['duck_block_utils'], duckeye_reader_exts(duckeye_reader(path)),
    CASE WHEN reader THEN ['panduck'] ELSE [] END,
+   CASE WHEN sheet IS NOT NULL THEN ['dmb'] ELSE [] END,
    CASE mode WHEN 'section' THEN ['panduck'] ELSE [] END,
    CASE WHEN selector IS NOT NULL THEN ['sitting_duck'] ELSE [] END,
    CASE WHEN mode = 'toc' THEN [] ELSE
    [CASE fmt WHEN 'html' THEN 'webbed' WHEN 'md' THEN 'markdown' WHEN 'pandoc' THEN 'panduck' END] END));
-CREATE OR REPLACE MACRO duckeye_section_sql(doc_sql, section) AS
-  'WITH doc AS MATERIALIZED (SELECT duck_blocks_reorder(blocks) AS blocks FROM (' || doc_sql
-  || ')) SELECT duck_blocks_reorder(list(struct_pack(kind := kind, element_type := element_type, '
+CREATE OR REPLACE MACRO duckeye_section_pre(mode) AS CASE WHEN mode = 'section' THEN
+  'WITH doc AS MATERIALIZED (SELECT duck_blocks_reorder(blocks) AS blocks FROM (' ELSE '' END;
+CREATE OR REPLACE MACRO duckeye_section_post(mode, section) AS CASE WHEN mode = 'section' THEN
+  ')) SELECT duck_blocks_reorder(list(struct_pack(kind := kind, element_type := element_type, '
   || 'content := content, level := level, encoding := encoding, attributes := attributes, '
   || 'element_order := element_order) ORDER BY element_order)) AS blocks '
   || 'FROM doc_section_blocks((SELECT blocks FROM doc), ''' || duckeye_sqlq(section)
-  || ''', match := ''glob'') HAVING count(*) > 0';
+  || ''', match := ''glob'') HAVING count(*) > 0' ELSE '' END;
+CREATE OR REPLACE MACRO duckeye_section_sql(doc_sql, section) AS
+  duckeye_section_pre('section') || doc_sql || duckeye_section_post('section', section);
 CREATE OR REPLACE MACRO duckeye_css_alias_head(h) AS
   regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(
   regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(h,
@@ -474,12 +486,14 @@ CREATE OR REPLACE MACRO duckeye_css_alias_head(h) AS
 CREATE OR REPLACE MACRO duckeye_css_alias(sel) AS
   duckeye_css_alias_head(CASE WHEN strpos(sel, '[') > 0 THEN left(sel, strpos(sel, '[') - 1) ELSE sel END)
   || CASE WHEN strpos(sel, '[') > 0 THEN substr(sel, strpos(sel, '[')) ELSE '' END;
-CREATE OR REPLACE MACRO duckeye_select_cte(doc_sql, qsel, qstrip, qsrc, has_id) AS
+CREATE OR REPLACE MACRO duckeye_select_head() AS
   'WITH RECURSIVE
     __qb AS MATERIALIZED (
       SELECT row_number() OVER () AS ord, b.level AS lvl, b.element_type AS ty,
              b.kind AS knd, coalesce(b.content,'''') AS nm, b.attributes AS atr, b AS blk
-      FROM (SELECT unnest(blocks) AS b FROM (' || doc_sql || '))),
+      FROM (SELECT unnest(blocks) AS b FROM (';
+CREATE OR REPLACE MACRO duckeye_select_tail(qsel, qstrip, qsrc, has_id) AS
+  '))),
     __qn AS MATERIALIZED (
       SELECT 1 AS node_id, 0 AS ord, (SELECT min(lvl) FROM __qb) - 1 AS lvl, ''document'' AS ty, '''' AS nm
       UNION ALL SELECT ord + 1, ord, lvl, ty, nm FROM __qb),
@@ -541,38 +555,52 @@ CREATE OR REPLACE MACRO duckeye_select_cte(doc_sql, qsel, qstrip, qsrc, has_id) 
        SELECT duck_blocks_repair(list(k.blk ORDER BY k.ord)) AS blocks FROM __qb k
        WHERE k.ord IN (SELECT ord FROM cover WHERE c > ord)
           OR k.ord + 1 IN (SELECT node_id FROM anc)';
-CREATE OR REPLACE MACRO duckeye_select_sql(doc_sql, sel, src) AS CASE
+CREATE OR REPLACE MACRO duckeye_select_pre(sel) AS CASE
+  WHEN sel IS NULL THEN ''
   WHEN regexp_matches(duckeye_css_alias(sel), '\[[^\]]*\][^\[]*[\\>+~[:space:]]')
   THEN error('-Q: an attribute on a context node is not supported for documents yet (' || sel || ')')
-  ELSE duckeye_select_cte(doc_sql, duckeye_sqlq(duckeye_css_alias(sel)),
-         duckeye_sqlq(regexp_replace(duckeye_css_alias(sel), '\[[^\]]*\]', '', 'g')),
-         duckeye_sqlq(src), contains(duckeye_css_alias(sel), '#')) END;
-CREATE OR REPLACE MACRO duckeye_reader_sql(doc_sql) AS
-  'WITH __read AS MATERIALIZED (SELECT blocks FROM (' || doc_sql || '))
+  ELSE duckeye_select_head() END;
+CREATE OR REPLACE MACRO duckeye_select_post(sel, src) AS CASE WHEN sel IS NULL THEN '' ELSE
+  duckeye_select_tail(duckeye_sqlq(duckeye_css_alias(sel)),
+    duckeye_sqlq(regexp_replace(duckeye_css_alias(sel), '\[[^\]]*\]', '', 'g')),
+    duckeye_sqlq(src), contains(duckeye_css_alias(sel), '#')) END;
+CREATE OR REPLACE MACRO duckeye_select_sql(doc_sql, sel, src) AS
+  duckeye_select_pre(sel) || doc_sql || duckeye_select_post(sel, src);
+CREATE OR REPLACE MACRO duckeye_reader_pre(reader) AS CASE WHEN reader THEN
+  'WITH __read AS MATERIALIZED (SELECT blocks FROM (' ELSE '' END;
+CREATE OR REPLACE MACRO duckeye_reader_post(reader) AS CASE WHEN reader THEN '))
      SELECT list_select((SELECT blocks FROM __read),
                         coalesce(list(element_order ORDER BY element_order), [])) AS blocks
      FROM doc_reader_blocks((SELECT list_transform(blocks,
-              lambda b, i: struct_update(b, element_order := i::INTEGER)) FROM __read))';
-CREATE OR REPLACE MACRO duckeye_read_sql(path, reader) AS CASE
-  WHEN reader THEN duckeye_reader_sql(duckeye_doc_sql(path)) ELSE duckeye_doc_sql(path) END;
-CREATE OR REPLACE MACRO duckeye_mode_doc_sql(path, mode, section, reader) AS CASE mode
-  WHEN 'section' THEN duckeye_section_sql(duckeye_read_sql(path, reader), section)
-  ELSE duckeye_read_sql(path, reader) END;
-CREATE OR REPLACE MACRO duckeye_plan_doc_sql(path, mode, section, selector, reader) AS CASE
-  WHEN selector IS NULL THEN duckeye_mode_doc_sql(path, mode, section, reader)
-  ELSE duckeye_select_sql(duckeye_mode_doc_sql(path, mode, section, reader), selector, path) END;
+              lambda b, i: struct_update(b, element_order := i::INTEGER)) FROM __read))' ELSE '' END;
+CREATE OR REPLACE MACRO duckeye_reader_sql(doc_sql) AS
+  duckeye_reader_pre(true) || doc_sql || duckeye_reader_post(true);
+CREATE OR REPLACE MACRO duckeye_base_sql(path, sheet) AS CASE
+  WHEN sheet IS NOT NULL AND duckeye_reader(path) = 'html' THEN
+    'SELECT list(b) AS blocks FROM read_html_blocks(''' || duckeye_sqlq(path)
+    || ''', capture_attributes := ''classes'') b'
+  ELSE duckeye_doc_sql(path) END;
+CREATE OR REPLACE MACRO duckeye_sheet_pre(sheet) AS CASE WHEN sheet IS NULL THEN '' ELSE
+  'SELECT dcs_apply(blocks, coalesce((SELECT content FROM read_text(''' || duckeye_sqlq(sheet)
+  || ''')), error(''read_text found no sheet file''))) AS blocks FROM (' END;
+CREATE OR REPLACE MACRO duckeye_sheet_post(sheet) AS CASE WHEN sheet IS NULL THEN '' ELSE ')' END;
+CREATE OR REPLACE MACRO duckeye_sheet_sql(doc_sql, sheet) AS
+  duckeye_sheet_pre(sheet) || doc_sql || duckeye_sheet_post(sheet);
+CREATE OR REPLACE MACRO duckeye_plan_doc_sql(path, mode, section, selector, reader, sheet) AS
+  duckeye_select_pre(selector) || duckeye_section_pre(mode) || duckeye_sheet_pre(sheet)
+  || duckeye_reader_pre(reader) || duckeye_base_sql(path, sheet) || duckeye_reader_post(reader)
+  || duckeye_sheet_post(sheet) || duckeye_section_post(mode, section)
+  || duckeye_select_post(selector, path);
 CREATE OR REPLACE MACRO duckeye_sql(path, fmt, mode := 'full', section := NULL, selector := NULL,
-    reader := false) AS CASE
-  WHEN mode IN ('full', 'section') THEN 'WITH doc AS MATERIALIZED ('
-    || duckeye_plan_doc_sql(path, mode, section, selector, reader) || ') SELECT '
-    || duckeye_emit_sql(fmt, 'blocks') || ' FROM doc WHERE blocks IS NOT NULL'
-  WHEN mode = 'toc' THEN 'WITH doc AS MATERIALIZED ('
-    || duckeye_plan_doc_sql(path, mode, section, selector, reader)
-    || ') SELECT toc FROM doc, duckeye_toc_text(doc.blocks)' END;
+    reader := false, sheet := NULL) AS
+  CASE WHEN mode IN ('full', 'section', 'toc') THEN 'WITH doc AS MATERIALIZED (' END
+  || duckeye_plan_doc_sql(path, mode, section, selector, reader, sheet) || ') '
+  || CASE WHEN mode = 'toc' THEN 'SELECT toc FROM doc, duckeye_toc_text(doc.blocks)'
+     ELSE 'SELECT ' || duckeye_emit_sql(fmt, 'blocks') || ' FROM doc WHERE blocks IS NOT NULL' END;
 CREATE OR REPLACE MACRO duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL,
-    reader := false) AS TABLE
+    reader := false, sheet := NULL) AS TABLE
   FROM query(duckeye_sql(path, fmt, mode := mode, section := section, selector := selector,
-                         reader := reader));
+                         reader := reader, sheet := sheet));
 EOF
 
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
@@ -3492,6 +3520,7 @@ if [[ -n $reader ]]; then
   exts+=" panduck"
   doc=$(reader_doc "$doc")
 fi
+sheet_doc() { printf '%s' "SELECT dcs_apply(blocks, getvariable('duckeye_sheet')) AS blocks FROM ($1)"; }
 # --sheet: dmb changes the blocks here, so -S, -s, -T, -Q and every -t see the result.
 # DuckDB reads the sheet itself, into a variable: its text is never part of the query.
 if [[ -n $sheet ]]; then
@@ -3511,7 +3540,7 @@ if [[ -n $sheet ]]; then
     error('read_text found no sheet file')); "
   premacro+=$sheet_sql
   exts+=" dmb"
-  doc="SELECT dcs_apply(blocks, getvariable('duckeye_sheet')) AS blocks FROM ($doc)"
+  doc=$(sheet_doc "$doc")
 fi
 
 span_probe=
@@ -3604,24 +3633,29 @@ else
   esac
 fi
 
-# The planner (group "plan") covers a markdown, HTML or panduck-read file, whole, -T or -S, with or without -Q: when
+# The planner (group "plan") covers a markdown, HTML or panduck-read file, whole, -T or -S, with or without -Q,
+# --reader and --sheet: when
 # nothing above wrapped the reader arm's doc, the statement comes from duckeye_run()
 # instead of being built here. The bytes must not change (scripts/parity.sh).
 # An RST read carries the notes group (duckeye_drop_note_bodies), which its planned
 # statement calls too, so that premacro is kept and the plan group follows it. -T and -S
 # set their own group first (toc; pure, which the section statement does not call but
 # keeps). The read must reach the statement unwrapped: $doc is $plan_doc, or for -S
-# exactly section_span_doc of it, so -n and --sheet stay on the script.
+# exactly section_span_doc of it, so -n stays on the script.
 # -Q compares what the read was before doc_select wrapped it, and the planner builds the
 # selection itself (duckeye_select_sql).
 r_doc=$doc r_pre=$premacro
-# --reader compares the read before its wrap, and requires the wrap to be reader_doc's.
-p_read=$plan_doc p_ok=1
-if [[ -n $reader ]]; then
-  p_read=$plan_read
-  [[ $plan_doc == "$(reader_doc "$plan_read")" ]] || p_ok=
-fi
 [[ -n $q_render ]] && r_doc=$q_in r_pre=$q_pre
+# --reader and --sheet compare the read before their wraps, and require the wraps to be
+# reader_doc's and sheet_doc's. --sheet's variable is the planner's own read_text, so its
+# SET leaves premacro; its warnings (dcs_check) stay a statement of their own.
+p_read=$plan_read p_exp=$plan_read p_ok=1
+[[ -n $reader ]] && p_exp=$(reader_doc "$p_exp")
+[[ -n $sheet ]] && p_exp=$(sheet_doc "$p_exp")
+[[ $plan_doc == "$p_exp" ]] || p_ok=
+if [[ -n $sheet ]]; then
+  if [[ $r_pre == *"$sheet_sql" ]]; then r_pre=${r_pre%"$sheet_sql"}; else p_ok=; fi
+fi
 case $mode in
   full)    plan_pre= ;;
   toc)     plan_pre=$DUCKEYE_SQL_TOC ;;
@@ -3629,12 +3663,12 @@ case $mode in
   *)       plan_pre=unplanned ;;
 esac
 if [[ -z ${DUCKEYE_NO_PLAN:-} && $plan_pre != unplanned && -z $json_out && -z $rank_criterion &&
-      -z $md_text && -z $nosfx && -z $html_args && -n $p_ok &&
+      -z $md_text && -z $nosfx && -n $p_ok &&
       ( ( $mode != section && $r_doc == "$plan_doc" ) ||
         ( $mode == section && $r_doc == "$(section_span_doc "$plan_doc")" ) ) &&
       ( ( $r_pre == "$plan_pre" &&
           ( $p_read == "SELECT list(b) AS blocks FROM read_markdown_blocks('$src') b" ||
-            $p_read == "SELECT list(b) AS blocks FROM read_html_blocks('$src') b" ||
+            $p_read == "SELECT list(b) AS blocks FROM read_html_blocks('$src'$html_args) b" ||
             $p_read == "SELECT list(b) AS blocks FROM read_panduck_doc('$src', expand_embedded := true) b" ||
             $p_read =~ ^"SELECT list(b) AS blocks FROM read_"(docx|odt|epub|org|latex|rtf|textile|mediawiki)"_blocks('$src') b"$ ) ) ||
         ( $r_pre == "$plan_pre$DUCKEYE_SQL_NOTES" &&
@@ -3654,6 +3688,7 @@ if [[ -z ${DUCKEYE_NO_PLAN:-} && $plan_pre != unplanned && -z $json_out && -z $r
   esac
   [[ -n $q_render ]] && plan_args+=", selector := '$(q "$selector")'"
   [[ -n $reader ]] && plan_args+=", reader := true"
+  [[ -n $sheet ]] && plan_args+=", sheet := '$(q "$sheet_src")'"
   sql="FROM duckeye_run('$(q "$f")', '$out_fmt'$plan_args);"
 fi
 
@@ -3704,10 +3739,13 @@ if [[ -n $sheet ]]; then
   warnings=$(printf %s "$cap_out") sheet_rc=$cap_rc
   # DuckDB names the path it was given, which may be the temporary link: show the user's name.
   sheet_err=$(printf %s "$cap_err")
-  [[ -n $sheet_err ]] &&
-    printf '%s\n' "${sheet_err//"$sheet_src"/"$sheet"}" | tr -d '\000-\010\013-\037\177' >&2
+  # A rerun after a failed planner run has already said these: say them once.
+  if [[ -z ${DUCKEYE_SHEET_SAID:-} ]]; then
+    [[ -n $sheet_err ]] &&
+      printf '%s\n' "${sheet_err//"$sheet_src"/"$sheet"}" | tr -d '\000-\010\013-\037\177' >&2
+  fi
   (( sheet_rc == 0 )) || die "cannot use sheet $sheet: DuckDB could not read or check it" "$sheet_rc"
-  grep '^duckeye: ' <<<"$warnings" >&2
+  [[ -n ${DUCKEYE_SHEET_SAID:-} ]] || grep '^duckeye: ' <<<"$warnings" >&2
 fi
 
 duck=(duckdb $(duckdb_color_mode) -list -noheader -s "$load")
@@ -3860,7 +3898,7 @@ elif [[ -n ${planned:-} ]]; then
     out=$cap_out
     printf %s "$cap_err" >&2
   else
-    DUCKEYE_ARGV0=$invoked DUCKEYE_NO_PLAN=1 "${BASH:-bash}" "$0" "${orig_args[@]}"
+    DUCKEYE_ARGV0=$invoked DUCKEYE_NO_PLAN=1 DUCKEYE_SHEET_SAID=${sheet:+1} "${BASH:-bash}" "$0" "${orig_args[@]}"
     exit $?
   fi
 else

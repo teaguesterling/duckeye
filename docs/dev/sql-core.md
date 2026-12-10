@@ -28,7 +28,7 @@ Android app, must run the same SQL as the CLI. The design is in
 | pure | `DUCKEYE_SQL_PURE` | DuckDB core only | mode is `section` or `search` (`-S`, `-s`), and in the zim `-s` corpus query |
 | blocks | `DUCKEYE_SQL_BLOCKS` | duck_block_utils | every code source (sitting_duck reader), with `pure` before it |
 | toc | `DUCKEYE_SQL_TOC` | duck_block_utils | mode is `toc` (`-T`) |
-| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only (an `.rst` plan also calls the notes group, a `-T` plan the toc group) | a markdown, HTML or panduck-read file, whole, `-T` or `-S`, with or without `-Q` and `--reader` (no `-s`, `--sheet`, `-n`, `--json`, `-R`); the planner, see below |
+| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only (an `.rst` plan also calls the notes group, a `-T` plan the toc group) | a markdown, HTML or panduck-read file, whole, `-T` or `-S`, with or without `-Q`, `--reader` and `--sheet` (no `-s`, `-n`, `--json`, `-R`); the planner, see below |
 
 `--reader` has no group. panduck owns reading mode: duckeye calls `doc_reader_blocks`,
 the blocks-list form of `doc_reader`, and a host calls the same panduck functions.
@@ -307,25 +307,35 @@ functions return no position column. duckeye's own macros break that tie on the 
 position. A caller must therefore pass the list through `duck_blocks_reorder` first,
 which makes `element_order` unique (measured: 10 distinct from 5).
 
-### The planner: `duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false)`
+### The planner: `duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false, sheet := NULL)`
 
-Group: plan. Status: branch `sql-plan-md`, twelve readers, three modes, `-Q`, `--reader`.
+Group: plan. Status: branch `sql-plan-md`, twelve readers, three modes, `-Q`, `--reader`, `--sheet`.
 
 The planner builds the SQL for a run as text, and `duckeye_run` runs that text with
 `query()`. Because the group only builds text, it binds with no extension loaded: the
 names it writes bind when `query()` runs, so only the chosen path's extensions must be
 loaded. Measured on DuckDB v2.0.1: a table macro `FROM query(f(args))` runs SQL that `f`
 built, when the arguments are constants. `query()` takes one `SELECT`, so `LOAD` stays
-with the caller, and `duckeye_exts(path, fmt, mode, selector, reader)` names what to load.
+with the caller, and `duckeye_exts(path, fmt, mode, selector, reader, sheet)` names what to load.
 
 | Macro | Returns |
 |---|---|
-| `duckeye_exts(path, fmt, mode := 'full', selector := NULL, reader := false)` | the extensions to load, base first, in `LOAD` order |
-| `duckeye_sql(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false)` | the statement, or NULL when the planner does not cover the path or mode |
-| `duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false)` | the rows of that statement |
+| `duckeye_exts(path, fmt, mode := 'full', selector := NULL, reader := false, sheet := NULL)` | the extensions to load, base first, in `LOAD` order |
+| `duckeye_sql(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false, sheet := NULL)` | the statement, or NULL when the planner does not cover the path or mode |
+| `duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL, reader := false, sheet := NULL)` | the rows of that statement |
 | `duckeye_reader_sql(doc_sql)` | `--reader`'s narrowing of the blocks that `doc_sql` returns |
+| `duckeye_sheet_sql(doc_sql, sheet)` | `--sheet`: dmb's `dcs_apply` over the blocks that `doc_sql` returns, with the sheet file's text |
 | `duckeye_select_sql(doc_sql, selector, path)` | a `-Q` selection over the blocks that `doc_sql` returns, as one `SELECT` |
 | `duckeye_css_alias(selector)` | the selector with the HTML names (`h2`, `p`, `li`, `a`, ...) renamed, as `css_alias` does |
+
+Each wrap of the read (`--reader`, `--sheet`, `-S`, `-Q`) is a pair of macros, a `_pre` and a
+`_post`, that return `''` when the wrap is off. `duckeye_plan_doc_sql` joins them around the
+read, so each argument appears once in the expanded expression. DuckDB expands a macro by
+copying each argument into every place the macro names it. The earlier form,
+`CASE WHEN x THEN wrap(inner) ELSE inner END`, copied `inner` twice at each of five levels.
+Measured on DuckDB v2.0.1: binding `SELECT duckeye_sql(...)` took 76 ms in that form and
+7 ms in this one, and the 5,376 statements of a test matrix (8 paths, 7 formats, 4 modes,
+6 selectors, `reader`, `sheet`) are byte-identical in the two forms.
 
 Covered today: a `.md`, `.markdown`, `.html`, `.htm`, `.docx`, `.odt`, `.epub`, `.org`,
 `.tex`, `.rtf`, `.textile`, `.mediawiki`, `.ipynb` or `.rst` file read whole, written as any
@@ -341,14 +351,23 @@ host that plans `-T` loads the toc group too, and ignores `fmt`. A section state
 `section_span_doc`'s: panduck's `doc_section_blocks` over the reordered list, so a section
 plan loads panduck whatever the reader. The empty-result messages ("no headings in",
 "no section matching") stay in the script, which tests the output as before. The script routes the case
-through `duckeye_run` only when it built the plain read itself: no `--sheet` (its
-`capture_attributes`), no `-n` (it wraps the read), and no `-f` on a file whose suffix
-differs.
+through `duckeye_run` only when it built the plain read itself, or that read wrapped by
+`--reader` or `--sheet` as the planner wraps it: no `-n` (it wraps the read), and no `-f` on
+a file whose suffix differs.
 
 `reader := true` is `--reader`: panduck's `doc_reader_blocks` chooses which blocks stay,
 and the read is narrowed before a section, a selector or an outline, as the script does.
 A reader plan loads panduck. The script still asks the catalog for `doc_reader_blocks`
 first, so an old panduck gets its own message.
+
+`sheet :=` is `--sheet`, the path of a DCS sheet. dmb's `dcs_apply` applies the sheet to
+the read, after `--reader` and before a section, a selector or an outline, as the script
+does. The sheet's text comes from `read_text` inside the statement, so a host passes a
+path and sets no variable. An HTML read keeps its classes (`capture_attributes :=
+'classes'`) when a sheet is given, because a sheet can select by class. A sheet plan loads
+dmb. `dcs_apply` skips what it cannot parse, so the script still runs `dcs_check` as a
+statement of its own first and prints its warnings. A rerun after a failed planner run
+does not print them again (`DUCKEYE_SHEET_SAID`).
 
 `selector :=` is `-Q`. It selects from the read, after a section and before an outline,
 as the script does. `doc_select` builds the selection as temp tables, which `query()`
@@ -389,6 +408,12 @@ exit code compared for each of the six formats:
   each (six formats, `-T`, `-S`, a missing section, `-Q`): 2,240 of 2,240 identical.
   1,701 print output; 539 are the same error. Time is within 3% of the script (100 KB:
   979 against 954 ms; 5 MB: 2.71 against 2.65 s).
+- `--sheet`: 224 files (the `--reader` set), 14 cases each (a sheet in six formats, `-T`,
+  `-S`, `-Q`, `--reader` with a sheet, a sheet that does not parse, a sheet with warnings, a
+  quote in the sheet's path, a missing sheet): 3,136 of 3,136 identical. 2,587 print output;
+  549 are the same error. Time is within 1% (medians of 11 runs: 1,347 against 1,349 ms on
+  100 KB, 3.54 against 3.53 s on 5 MB). Four `duckdb` starts of about 280 ms each make
+  most of that time.
 - Time: the routed run is within about 3% of the script, inside the spread between runs.
   `-T` costs the same. `-S` through `query()` costs about 15 to 30 ms more on a medium
   file (median 370 against 337 ms with the planner off) and nothing measurable on a 5 MB one.

@@ -28,7 +28,7 @@ Android app, must run the same SQL as the CLI. The design is in
 | pure | `DUCKEYE_SQL_PURE` | DuckDB core only | mode is `section` or `search` (`-S`, `-s`), and in the zim `-s` corpus query |
 | blocks | `DUCKEYE_SQL_BLOCKS` | duck_block_utils | every code source (sitting_duck reader), with `pure` before it |
 | toc | `DUCKEYE_SQL_TOC` | duck_block_utils | mode is `toc` (`-T`) |
-| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only (an `.rst` plan also calls the notes group, a `-T` plan the toc group) | a markdown, HTML or panduck-read file, whole, `-T` or `-S` (no `-s`, `-Q`, `--reader`, `--sheet`, `-n`, `--json`, `-R`); the planner, see below |
+| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only (an `.rst` plan also calls the notes group, a `-T` plan the toc group) | a markdown, HTML or panduck-read file, whole, `-T` or `-S`, with or without `-Q` (no `-s`, `--reader`, `--sheet`, `-n`, `--json`, `-R`); the planner, see below |
 
 `--reader` has no group. panduck owns reading mode: duckeye calls `doc_reader_blocks`,
 the blocks-list form of `doc_reader`, and a host calls the same panduck functions.
@@ -307,22 +307,24 @@ functions return no position column. duckeye's own macros break that tie on the 
 position. A caller must therefore pass the list through `duck_blocks_reorder` first,
 which makes `element_order` unique (measured: 10 distinct from 5).
 
-### The planner: `duckeye_run(path, fmt, mode := 'full', section := NULL)`
+### The planner: `duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL)`
 
-Group: plan. Status: branch `sql-plan-md`, twelve readers, three modes.
+Group: plan. Status: branch `sql-plan-md`, twelve readers, three modes, `-Q`.
 
 The planner builds the SQL for a run as text, and `duckeye_run` runs that text with
 `query()`. Because the group only builds text, it binds with no extension loaded: the
 names it writes bind when `query()` runs, so only the chosen path's extensions must be
 loaded. Measured on DuckDB v2.0.1: a table macro `FROM query(f(args))` runs SQL that `f`
 built, when the arguments are constants. `query()` takes one `SELECT`, so `LOAD` stays
-with the caller, and `duckeye_exts(path, fmt, mode)` names what to load.
+with the caller, and `duckeye_exts(path, fmt, mode, selector)` names what to load.
 
 | Macro | Returns |
 |---|---|
-| `duckeye_exts(path, fmt, mode := 'full')` | the extensions to load, base first, in `LOAD` order |
-| `duckeye_sql(path, fmt, mode := 'full', section := NULL)` | the statement, or NULL when the planner does not cover the path or mode |
-| `duckeye_run(path, fmt, mode := 'full', section := NULL)` | the rows of that statement |
+| `duckeye_exts(path, fmt, mode := 'full', selector := NULL)` | the extensions to load, base first, in `LOAD` order |
+| `duckeye_sql(path, fmt, mode := 'full', section := NULL, selector := NULL)` | the statement, or NULL when the planner does not cover the path or mode |
+| `duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL)` | the rows of that statement |
+| `duckeye_select_sql(doc_sql, selector, path)` | a `-Q` selection over the blocks that `doc_sql` returns, as one `SELECT` |
+| `duckeye_css_alias(selector)` | the selector with the HTML names (`h2`, `p`, `li`, `a`, ...) renamed, as `css_alias` does |
 
 Covered today: a `.md`, `.markdown`, `.html`, `.htm`, `.docx`, `.odt`, `.epub`, `.org`,
 `.tex`, `.rtf`, `.textile`, `.mediawiki`, `.ipynb` or `.rst` file read whole, written as any
@@ -339,8 +341,21 @@ host that plans `-T` loads the toc group too, and ignores `fmt`. A section state
 plan loads panduck whatever the reader. The empty-result messages ("no headings in",
 "no section matching") stay in the script, which tests the output as before. The script routes the case
 through `duckeye_run` only when it built the plain read itself: no `--sheet` (its
-`capture_attributes`), no `--reader`, `-Q` or `-n` (each wraps the read), and no `-f` on a
+`capture_attributes`), no `--reader` or `-n` (each wraps the read), and no `-f` on a
 file whose suffix differs.
+
+`selector :=` is `-Q`. It selects from the read, after a section and before an outline,
+as the script does. `doc_select` builds the selection as temp tables, which `query()`
+cannot run; `duckeye_select_sql` builds the same tables as `MATERIALIZED` CTEs, so the
+selection is one `SELECT`. A selector with an attribute on a context node fails with the first line of the
+script's message, through `error()`. The node schema comes from `parse_ast('', 'python')`,
+which has the columns of `read_ast`, so no file is read for it. A selector plan loads
+sitting_duck.
+
+A host runs `SET disabled_optimizers = 'projection_pullup'` before a selector plan, with
+the `LOAD`s. That optimizer pass spends seconds on the selection's CTEs and changes no
+result. Measured on a 157,000-block markdown file, `-Q 'heading#section-7'` took 7.6 s
+with the pass, 4.6 s without it and 4.9 s as temp tables.
 
 Measured on DuckDB v2.0.1 with duck_block_utils v4.3.0, markdown v1.11.0, webbed v2.17.0
 and panduck v0.16.0 (2026-12-10), script on `main` against this branch, stdout, stderr and
@@ -355,6 +370,15 @@ exit code compared for each of the six formats:
 - `-T` and `-S`: 884 files of all twelve formats, 9 cases each (`-T`; `-S` on the
   second heading in each of the six formats; a glob; a name that matches nothing):
   7,956 of 7,956 identical. 267 files have no headings, so their cases are the same error.
+- `-Q`: 146 files, up to 12 of each of the twelve formats plus the 100 KB and 5 MB
+  markdown fixtures, 10 cases each (a type, `h2`, `li a`, an id by text and by slug, an
+  attribute, a sibling, `-S` with `-Q`, `-T` with `-Q`, an attribute on a context node):
+  1,460 of 1,460 identical. 407 cases print output; 1,053 are the same error, mostly
+  "no output for".
+- `-Q` time (medians of 3 to 5 runs): on a 1 KB and a 100 KB file the planner is 25 to 60%
+  faster than the temp tables (for example 1.2 against 1.7 s for `heading`, 1.9 against
+  4.8 s for an id). On the 5 MB file it is about 5 to 15% slower for a plain type (3.5
+  against 3.0 s for `heading`) and about 13% faster for an id (4.4 against 5.1 s).
 - Time: the routed run is within about 3% of the script, inside the spread between runs.
   `-T` costs the same. `-S` through `query()` costs about 15 to 30 ms more on a medium
   file (median 370 against 337 ms with the planner off) and nothing measurable on a 5 MB one.

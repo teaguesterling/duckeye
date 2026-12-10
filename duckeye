@@ -400,13 +400,20 @@ EOF
 # glob). full and section write any -t format; toc ignores fmt. An rst statement calls
 # duckeye_drop_note_bodies and a toc statement calls duckeye_toc_text, so a host that
 # plans those loads the notes or toc group too. This is the first path of the script
-# moved into SQL (Teague, 2026-12-09: "SQL macros"; 2026-12-10: "TOC and section modes").
-#   duckeye_exts(path, fmt, mode)  the extensions the run needs, in LOAD order (base first)
-#   duckeye_sql(path, fmt, mode, section)  the statement; NULL when the planner does not
-#                                          cover the path
-#   duckeye_run(path, fmt, mode, section)  runs it
+# moved into SQL (Teague, 2026-12-09: "SQL macros"; 2026-12-10: "TOC and section modes",
+# "-Q as one SELECT").
+#   duckeye_exts(path, fmt, mode, selector)  the extensions the run needs, in LOAD order
+#   duckeye_sql(path, fmt, mode, section, selector)  the statement; NULL when the planner
+#                                                    does not cover the path
+#   duckeye_run(path, fmt, mode, section, selector)  runs it
 # The section statement is section_span_doc's: panduck's doc_section_blocks over the
 # reordered list, repacked into the block struct, then reordered again.
+# selector := a -Q selector over the document (after -S, before -T). doc_select builds it
+# as temp tables; duckeye_select_sql builds the same tables as MATERIALIZED CTEs, so the
+# selection is one SELECT. Two differences: the node schema comes from parse_ast('',
+# 'python') rather than a zero-row read of the script, so no file is needed; and a host
+# runs SET disabled_optimizers = 'projection_pullup' before it, because that pass costs
+# seconds on these CTEs (see the planner's routing below).
 IFS= read -r -d '' DUCKEYE_SQL_PLAN <<'EOF' || :
 CREATE OR REPLACE MACRO duckeye_sqlq(s) AS replace(s, '''', '''''');
 CREATE OR REPLACE MACRO duckeye_reader(path) AS CASE
@@ -441,9 +448,10 @@ CREATE OR REPLACE MACRO duckeye_emit_sql(fmt, x) AS CASE fmt
   WHEN 'pandoc' THEN 'to_json(duck_blocks_to_pandoc_ast(' || x || '))' END;
 CREATE OR REPLACE MACRO duckeye_first_each(l) AS
   list_filter(l, lambda x, i: x IS NOT NULL AND list_position(l, x) = i);
-CREATE OR REPLACE MACRO duckeye_exts(path, fmt, mode := 'full') AS duckeye_first_each(
+CREATE OR REPLACE MACRO duckeye_exts(path, fmt, mode := 'full', selector := NULL) AS duckeye_first_each(
   list_concat(['duck_block_utils'], duckeye_reader_exts(duckeye_reader(path)),
    CASE mode WHEN 'section' THEN ['panduck'] ELSE [] END,
+   CASE WHEN selector IS NOT NULL THEN ['sitting_duck'] ELSE [] END,
    CASE WHEN mode = 'toc' THEN [] ELSE
    [CASE fmt WHEN 'html' THEN 'webbed' WHEN 'md' THEN 'markdown' WHEN 'pandoc' THEN 'panduck' END] END));
 CREATE OR REPLACE MACRO duckeye_section_sql(doc_sql, section) AS
@@ -453,15 +461,103 @@ CREATE OR REPLACE MACRO duckeye_section_sql(doc_sql, section) AS
   || 'element_order := element_order) ORDER BY element_order)) AS blocks '
   || 'FROM doc_section_blocks((SELECT blocks FROM doc), ''' || duckeye_sqlq(section)
   || ''', match := ''glob'') HAVING count(*) > 0';
-CREATE OR REPLACE MACRO duckeye_sql(path, fmt, mode := 'full', section := NULL) AS CASE mode
-  WHEN 'full' THEN 'WITH doc AS MATERIALIZED (' || duckeye_doc_sql(path) || ') SELECT '
+CREATE OR REPLACE MACRO duckeye_css_alias_head(h) AS
+  regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(
+  regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(h,
+    '\bh([1-6])\b', 'heading[heading_level=\1]', 'g'), '\bp\b', 'paragraph', 'g'),
+    '\b(ul|ol)\b', 'list', 'g'), '\bli\b', 'list_item', 'g'), '\ba\b', 'link', 'g'),
+    '\b(strong|b)\b', 'bold', 'g'), '\b(em|i)\b', 'italic', 'g'), '\bpre\b', 'code', 'g'),
+    '\bimg\b', 'image', 'g'), '\bbr\b', 'line_break', 'g'), '\bdel\b', 'strikethrough', 'g');
+CREATE OR REPLACE MACRO duckeye_css_alias(sel) AS
+  duckeye_css_alias_head(CASE WHEN strpos(sel, '[') > 0 THEN left(sel, strpos(sel, '[') - 1) ELSE sel END)
+  || CASE WHEN strpos(sel, '[') > 0 THEN substr(sel, strpos(sel, '[')) ELSE '' END;
+CREATE OR REPLACE MACRO duckeye_select_cte(doc_sql, qsel, qstrip, qsrc, has_id) AS
+  'WITH RECURSIVE
+    __qb AS MATERIALIZED (
+      SELECT row_number() OVER () AS ord, b.level AS lvl, b.element_type AS ty,
+             b.kind AS knd, coalesce(b.content,'''') AS nm, b.attributes AS atr, b AS blk
+      FROM (SELECT unnest(blocks) AS b FROM (' || doc_sql || '))),
+    __qn AS MATERIALIZED (
+      SELECT 1 AS node_id, 0 AS ord, (SELECT min(lvl) FROM __qb) - 1 AS lvl, ''document'' AS ty, '''' AS nm
+      UNION ALL SELECT ord + 1, ord, lvl, ty, nm FROM __qb),
+    __qlv AS (SELECT DISTINCT lvl AS l FROM __qn),
+    __qx AS (SELECT n.node_id, n.ord, n.lvl, lv.l,
+                   max(CASE WHEN n.lvl < lv.l THEN n.node_id END) OVER (PARTITION BY lv.l ORDER BY n.ord
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS parent_id,
+                   min(CASE WHEN n.lvl <= lv.l THEN n.ord END) OVER (PARTITION BY lv.l ORDER BY n.ord
+                       ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS nxt
+             FROM __qn n, __qlv lv),
+    __qe AS MATERIALIZED (
+      SELECT node_id, ord, lvl, parent_id, coalesce(nxt, (SELECT max(ord) + 1 FROM __qn)) AS e
+      FROM __qx WHERE l = lvl),
+    __qa AS MATERIALIZED (
+      SELECT * FROM parse_ast('''', ''python'') WHERE false
+      UNION ALL BY NAME
+      SELECT a.node_id::BIGINT AS node_id, a.ty::VARCHAR AS type, 0::UTINYINT AS flags,
+             a.nm::VARCHAR AS name, NULL::VARCHAR AS signature_type, NULL::VARCHAR[] AS modifiers,
+             NULL::VARCHAR AS annotations, ''' || qsrc || '''::VARCHAR AS file_path, ''duck_block'' AS language,
+             NULL::UINTEGER AS start_line, NULL::UINTEGER AS end_line,
+             e.parent_id::BIGINT AS parent_id, a.lvl::UINTEGER AS depth,
+             (row_number() OVER (PARTITION BY e.parent_id ORDER BY a.ord) - 1)::INTEGER AS sibling_index,
+             coalesce(c.n, 0)::UINTEGER AS children_count,
+             (e.e - a.ord - 1)::UINTEGER AS descendant_count, a.nm::VARCHAR AS peek
+      FROM __qn a JOIN __qe e ON e.node_id = a.node_id
+      LEFT JOIN (SELECT k.parent_id, count(*) AS n FROM __qe k JOIN __qe p ON p.node_id = k.parent_id
+                 WHERE k.lvl = p.lvl + 1 GROUP BY k.parent_id) c ON c.parent_id = a.node_id
+      ORDER BY node_id),
+    __qat AS MATERIALIZED (
+      SELECT ord + 1 AS node_id, unnest(map_keys(atr)) AS key, unnest(map_values(atr)) AS value
+      FROM __qb WHERE atr IS NOT NULL AND len(map_keys(atr)) > 0),
+    __qc AS MATERIALIZED (
+      SELECT an.name AS key,
+             (SELECT trim(v.name, ''"'') FROM parse_ast_list_table(''' || qsel || ''',''css'') v
+               WHERE v.parent_id = an.parent_id
+                 AND v.type IN (''integer_value'',''plain_value'',''string_value'') LIMIT 1) AS value
+      FROM parse_ast_list_table(''' || qsel || ''',''css'') an WHERE an.type = ''attribute_name''),'
+  || CASE WHEN has_id THEN '
+    __qi AS MATERIALIZED (
+      SELECT a.* REPLACE (coalesce(b.atr[''id''], a.name) AS name)
+      FROM __qa a LEFT JOIN __qb b ON b.ord + 1 = a.node_id),' ELSE '' END || '
+    __qs AS MATERIALIZED (
+      SELECT b.node_id FROM (
+               SELECT node_id FROM ast_select_from(''__qa'', ''' || qstrip || ''')'
+  || CASE WHEN has_id THEN '
+               UNION SELECT node_id FROM ast_select_from(''__qi'', ''' || qstrip || ''')' ELSE '' END || ') b
+      WHERE NOT EXISTS (SELECT 1 FROM __qc c WHERE NOT EXISTS (
+              SELECT 1 FROM __qat a WHERE a.node_id = b.node_id AND a.key = c.key
+                AND (c.value IS NULL OR a.value = c.value)))),
+         m AS (SELECT e.ord, e.e FROM __qs s JOIN __qe e ON e.node_id = s.node_id),
+         cover AS (SELECT n.ord, max(m.e) OVER (ORDER BY n.ord ROWS UNBOUNDED PRECEDING) AS c
+                   FROM __qn n LEFT JOIN m ON m.ord = n.ord),
+         anc(node_id) AS (SELECT e.parent_id FROM m JOIN __qb b ON b.ord = m.ord
+                            JOIN __qe e ON e.ord = m.ord
+                          WHERE b.knd = ''block'' AND e.parent_id IS NOT NULL
+                          UNION
+                          SELECT e.parent_id FROM anc JOIN __qe e ON e.node_id = anc.node_id
+                          WHERE e.parent_id IS NOT NULL)
+       SELECT duck_blocks_repair(list(k.blk ORDER BY k.ord)) AS blocks FROM __qb k
+       WHERE k.ord IN (SELECT ord FROM cover WHERE c > ord)
+          OR k.ord + 1 IN (SELECT node_id FROM anc)';
+CREATE OR REPLACE MACRO duckeye_select_sql(doc_sql, sel, src) AS CASE
+  WHEN regexp_matches(duckeye_css_alias(sel), '\[[^\]]*\][^\[]*[\\>+~[:space:]]')
+  THEN error('-Q: an attribute on a context node is not supported for documents yet (' || sel || ')')
+  ELSE duckeye_select_cte(doc_sql, duckeye_sqlq(duckeye_css_alias(sel)),
+         duckeye_sqlq(regexp_replace(duckeye_css_alias(sel), '\[[^\]]*\]', '', 'g')),
+         duckeye_sqlq(src), contains(duckeye_css_alias(sel), '#')) END;
+CREATE OR REPLACE MACRO duckeye_mode_doc_sql(path, mode, section) AS CASE mode
+  WHEN 'section' THEN duckeye_section_sql(duckeye_doc_sql(path), section) ELSE duckeye_doc_sql(path) END;
+CREATE OR REPLACE MACRO duckeye_plan_doc_sql(path, mode, section, selector) AS CASE
+  WHEN selector IS NULL THEN duckeye_mode_doc_sql(path, mode, section)
+  ELSE duckeye_select_sql(duckeye_mode_doc_sql(path, mode, section), selector, path) END;
+CREATE OR REPLACE MACRO duckeye_sql(path, fmt, mode := 'full', section := NULL, selector := NULL) AS CASE
+  WHEN mode IN ('full', 'section') THEN 'WITH doc AS MATERIALIZED ('
+    || duckeye_plan_doc_sql(path, mode, section, selector) || ') SELECT '
     || duckeye_emit_sql(fmt, 'blocks') || ' FROM doc WHERE blocks IS NOT NULL'
-  WHEN 'section' THEN 'WITH doc AS MATERIALIZED (' || duckeye_section_sql(duckeye_doc_sql(path), section)
-    || ') SELECT ' || duckeye_emit_sql(fmt, 'blocks') || ' FROM doc WHERE blocks IS NOT NULL'
-  WHEN 'toc' THEN 'WITH doc AS MATERIALIZED (' || duckeye_doc_sql(path)
+  WHEN mode = 'toc' THEN 'WITH doc AS MATERIALIZED ('
+    || duckeye_plan_doc_sql(path, mode, section, selector)
     || ') SELECT toc FROM doc, duckeye_toc_text(doc.blocks)' END;
-CREATE OR REPLACE MACRO duckeye_run(path, fmt, mode := 'full', section := NULL) AS TABLE
-  FROM query(duckeye_sql(path, fmt, mode := mode, section := section));
+CREATE OR REPLACE MACRO duckeye_run(path, fmt, mode := 'full', section := NULL, selector := NULL) AS TABLE
+  FROM query(duckeye_sql(path, fmt, mode := mode, section := section, selector := selector));
 EOF
 
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
@@ -1944,7 +2040,7 @@ pat="duckeye_like('$(q "$arg")')"
 # functions take the pattern RAW. Translating first would make `Al*a` the literal
 # `Al%a`. $pat stays for zim_suggest and zim_search, which still match in SQL.
 pat_raw="'$(q "$arg")'"
-exts= doc= planned= plan_doc= plan_pre= zim_open= premacro= data_pre= whole_doc= src_doc= src_doc_base= src_ast_pre=
+exts= doc= planned= plan_doc= plan_pre= q_render= q_pre= q_in= zim_open= premacro= data_pre= whole_doc= src_doc= src_doc_base= src_ast_pre=
 [[ $mode == section || $mode == search ]] && premacro=$DUCKEYE_SQL_PURE
 [[ $mode == toc ]] && premacro=$DUCKEYE_SQL_TOC
 # -n numbers source lines in a rendered view. A data mode prints rows, and -T prints
@@ -2178,7 +2274,9 @@ doc_select() {
   # So pass 2 runs ONLY when the selector carries a `#`. With `[...]` stripped
   # before the selector runs, `#` is the only syntax left that reads `name`, so for
   # every other selector that second run would return the same set for nothing.
-  qidtab='' qidpass=''
+  # q_pre and q_in keep $premacro and $doc as they were before the selection, so the
+  # planner can take the run (duckeye_sql's selector builds the same selection in SQL).
+  qidtab='' qidpass='' q_pre=$premacro q_in=$doc
   if [[ $aliased == *'#'* ]]; then
     qidtab="CREATE OR REPLACE TEMP TABLE __qi AS
       SELECT a.* REPLACE (coalesce(b.atr['id'], a.name) AS name)
@@ -3449,6 +3547,7 @@ fi
 if [[ -n ${selector:-} && -n $doc && -z ${code_src:-}
       && $mode != raw && $mode != summary && $mode != profile ]]; then
   doc_select
+  q_render=1
 fi
 
 cte="WITH doc AS MATERIALIZED ($doc)"
@@ -3486,14 +3585,18 @@ else
   esac
 fi
 
-# The planner (group "plan") covers a markdown, HTML or panduck-read file, whole, -T or -S: when
+# The planner (group "plan") covers a markdown, HTML or panduck-read file, whole, -T or -S, with or without -Q: when
 # nothing above wrapped the reader arm's doc, the statement comes from duckeye_run()
 # instead of being built here. The bytes must not change (scripts/parity.sh).
 # An RST read carries the notes group (duckeye_drop_note_bodies), which its planned
 # statement calls too, so that premacro is kept and the plan group follows it. -T and -S
 # set their own group first (toc; pure, which the section statement does not call but
 # keeps). The read must reach the statement unwrapped: $doc is $plan_doc, or for -S
-# exactly section_span_doc of it, so -Q, -n, --reader and --sheet stay on the script.
+# exactly section_span_doc of it, so -n, --reader and --sheet stay on the script.
+# -Q compares what the read was before doc_select wrapped it, and the planner builds the
+# selection itself (duckeye_select_sql).
+r_doc=$doc r_pre=$premacro
+[[ -n $q_render ]] && r_doc=$q_in r_pre=$q_pre
 case $mode in
   full)    plan_pre= ;;
   toc)     plan_pre=$DUCKEYE_SQL_TOC ;;
@@ -3502,22 +3605,30 @@ case $mode in
 esac
 if [[ -z ${DUCKEYE_NO_PLAN:-} && $plan_pre != unplanned && -z $json_out && -z $rank_criterion &&
       -z $md_text && -z $nosfx && -z $html_args &&
-      ( ( $mode != section && $doc == "$plan_doc" ) ||
-        ( $mode == section && $doc == "$(section_span_doc "$plan_doc")" ) ) &&
-      ( ( $premacro == "$plan_pre" &&
+      ( ( $mode != section && $r_doc == "$plan_doc" ) ||
+        ( $mode == section && $r_doc == "$(section_span_doc "$plan_doc")" ) ) &&
+      ( ( $r_pre == "$plan_pre" &&
           ( $plan_doc == "SELECT list(b) AS blocks FROM read_markdown_blocks('$src') b" ||
             $plan_doc == "SELECT list(b) AS blocks FROM read_html_blocks('$src') b" ||
             $plan_doc == "SELECT list(b) AS blocks FROM read_panduck_doc('$src', expand_embedded := true) b" ||
             $plan_doc =~ ^"SELECT list(b) AS blocks FROM read_"(docx|odt|epub|org|latex|rtf|textile|mediawiki)"_blocks('$src') b"$ ) ) ||
-        ( $premacro == "$plan_pre$DUCKEYE_SQL_NOTES" &&
+        ( $r_pre == "$plan_pre$DUCKEYE_SQL_NOTES" &&
           $plan_doc == "SELECT duckeye_drop_note_bodies(list(b)) AS blocks FROM read_rst_blocks('$src') b" ) ) ]]; then
   planned=1
+  premacro=$r_pre
+  # projection_pullup spends seconds on the selection's CTEs: MEASURED on a 157,000-block
+  # file, -Q 'heading#section-7' took 7.6 s with it and 4.6 s without (temp tables: 4.9 s).
+  # query() runs one SELECT, so the setting goes with the LOADs, from the caller.
+  [[ -n $q_render ]] && premacro+="SET disabled_optimizers = 'projection_pullup';
+"
   premacro+=$DUCKEYE_SQL_PLAN
+  plan_args=
   case $mode in
-    full)    sql="FROM duckeye_run('$(q "$f")', '$out_fmt');" ;;
-    toc)     sql="FROM duckeye_run('$(q "$f")', '$out_fmt', mode := 'toc');" ;;
-    section) sql="FROM duckeye_run('$(q "$f")', '$out_fmt', mode := 'section', section := '$(q "$arg")');" ;;
+    toc)     plan_args=", mode := 'toc'" ;;
+    section) plan_args=", mode := 'section', section := '$(q "$arg")'" ;;
   esac
+  [[ -n $q_render ]] && plan_args+=", selector := '$(q "$selector")'"
+  sql="FROM duckeye_run('$(q "$f")', '$out_fmt'$plan_args);"
 fi
 
 [[ $out_fmt == html ]] && exts+=" webbed"     # duck_blocks_to_html lives there

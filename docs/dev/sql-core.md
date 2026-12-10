@@ -168,14 +168,26 @@ or a closed and reopened fence, at each cut).
 `-T`, `-S`, `-s` and `-Q` keep style `'outline'`: their units are definitions, and
 `'source'` puts the comment lines above a definition into the tile before it.
 
-### `duckeye_toc_text(blocks)` and `duckeye_toc_json(blocks)`: table macros
+### `duckeye_toc_text`, `duckeye_toc_json`, `duckeye_toc_blocks`: table macros
 
-Group: toc. `-T` and `-T --json`. Each is a table macro over duck_block_utils'
-`duck_blocks_toc_rows(blocks)`, so it takes a column and works on every route.
-`duckeye_toc_text` gives one row: each title, indented two spaces per level of
-`indent`, joined with `\n`. `duckeye_toc_json` gives one row: a JSON array of
-`{title, level, indent, element_order}`. A document with no headings gives zero rows,
-and the caller (bash) prints `no headings in FILE` and exits 1.
+Group: toc. `-T`, `-T --json` and `-T -t FMT`. Each is a table macro over
+`duckeye_toc_lines(blocks)`, which is duck_block_utils' `duck_blocks_toc_rows(blocks)`
+joined to each heading block for its `start_line` and `end_line`. So each takes a
+column and works on every route. On source code a heading is a definition and has
+lines; a document's headings have none.
+
+- `duckeye_toc_text` gives one row: each title, indented two spaces per level of
+  `indent`, joined with `\n`. A title with lines ends with `  L8-10` (`  L5` for one
+  line). `-S` drops that ending from its argument, so a copied line still matches.
+- `duckeye_toc_json` gives one row: a JSON array of
+  `{title, level, indent, element_order, start_line, end_line}`. The lines are null
+  on documents.
+- `duckeye_toc_blocks` gives one row, `blocks`: one heading block per outline row,
+  with the text title as its content, `heading_level` and a non-empty `id`. Any `-t`
+  writer takes it.
+
+A document with no headings gives zero rows, and the caller (bash) prints
+`no headings in FILE` and exits 1.
 
 The outline itself is duck_block_utils' work. panduck's `doc_toc` takes only a path,
 so duckeye does not use it.

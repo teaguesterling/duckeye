@@ -235,18 +235,59 @@ EOF
 #     macros over duck_blocks_toc_rows, which takes a column -- so `FROM doc,
 #     duckeye_toc_text(doc.blocks)` works on every route, zim entries and stdin included.
 #     No headings gives zero rows, which is what "no headings in FILE" tests for.
+#   duckeye_toc_lines(blocks) joins each outline row to its heading block for the file
+#     lines it spans. On source code a heading is a definition and carries start_line
+#     and end_line, so the outline says where to read: "parse(s) -> u32  L8-10". Without
+#     them an agent printed the file with awk to find a definition (duckeyefs spike,
+#     round 4). Documents carry no lines, so their outline is unchanged.
+#   duckeye_toc_blocks(blocks) is the outline as blocks, one heading per row, for -T -t:
+#     every writer takes it, so -T -t md is a markdown outline. Each heading is BUILT
+#     from the row's title, not copied: a copied heading keeps its inline children
+#     behind it in the list, and without them a writer would print different text.
+#     The line range rides in the title, as in the text outline. As attributes it made
+#     -t md print `{start_line="8" end_line="10"}` after every heading; -T --json has
+#     the lines as numbers.
 #   duck_blocks_toc_rows, not duck_blocks_toc: toc_rows is the row-shaped accessor BY
 #     RULING (an outline is an index, not an extract), while duck_blocks_toc is slated to
 #     return blocks. When that lands, `indent` and `title` stop existing and these fail
 #     to BIND, which is the loud failure.
 IFS= read -r -d '' DUCKEYE_SQL_TOC <<'EOF' || :
+CREATE OR REPLACE MACRO duckeye_toc_lines(blocks) AS TABLE
+  SELECT t.level, t.title, t.id, t.indent, t.element_order,
+         TRY_CAST(h.b.attributes['start_line'] AS INTEGER) AS start_line,
+         TRY_CAST(h.b.attributes['end_line'] AS INTEGER) AS end_line,
+         CASE WHEN TRY_CAST(h.b.attributes['start_line'] AS INTEGER) IS NULL THEN ''
+              WHEN coalesce(TRY_CAST(h.b.attributes['end_line'] AS INTEGER), 0)
+                   <= TRY_CAST(h.b.attributes['start_line'] AS INTEGER)
+                THEN '  L' || h.b.attributes['start_line']
+              ELSE '  L' || h.b.attributes['start_line'] || '-' || h.b.attributes['end_line']
+         END AS lines
+  FROM duck_blocks_toc_rows(blocks) t
+  LEFT JOIN (SELECT unnest(blocks) AS b) h
+    ON h.b.element_order = t.element_order AND h.b.kind = 'block'
+   AND h.b.element_type = 'heading';
 CREATE OR REPLACE MACRO duckeye_toc_text(blocks) AS TABLE
-  SELECT string_agg(repeat('  ', t.indent) || t.title, chr(10) ORDER BY t.element_order) AS toc
-  FROM duck_blocks_toc_rows(blocks) t HAVING count(*) > 0;
+  SELECT string_agg(repeat('  ', t.indent) || t.title || t.lines, chr(10)
+                    ORDER BY t.element_order) AS toc
+  FROM duckeye_toc_lines(blocks) t HAVING count(*) > 0;
 CREATE OR REPLACE MACRO duckeye_toc_json(blocks) AS TABLE
   SELECT to_json(list(struct_pack(title := t.title, level := t.level, indent := t.indent,
-                                  element_order := t.element_order))) AS toc
-  FROM duck_blocks_toc_rows(blocks) t HAVING count(*) > 0;
+                                  element_order := t.element_order,
+                                  start_line := t.start_line, end_line := t.end_line)
+                      ORDER BY t.element_order)) AS toc
+  FROM duckeye_toc_lines(blocks) t HAVING count(*) > 0;
+CREATE OR REPLACE MACRO duckeye_toc_blocks(blocks) AS TABLE
+  SELECT list(struct_pack(kind := 'block', element_type := 'heading',
+                          content := t.title || t.lines, level := 1::INTEGER,
+                          encoding := 'text',
+                          attributes := map_from_entries(list_filter([
+                            struct_pack(key := 'heading_level', value := t.level::VARCHAR),
+                            struct_pack(key := 'id', value := t.id)],
+                            lambda e: coalesce(e.value, '') <> '')),
+                          element_order := t.n)
+              ORDER BY t.n) AS blocks
+  FROM (SELECT *, (row_number() OVER (ORDER BY element_order) - 1)::INTEGER AS n
+        FROM duckeye_toc_lines(blocks)) t HAVING count(*) > 0;
 EOF
 
 # Group "notes": DuckDB core only. .rst, until the renderers skip footnote bodies.
@@ -420,7 +461,9 @@ Options:
   -p, --page             page the output through $DUCKEYE_PAGER (default: less -R)
   -P, --pages RANGE      page or page range for PDFs (e.g. 3, 1-5, 1..5, -10, 5-)
   -T, --toc              print the table of contents, one heading per line,
-                         indented by level (feeds straight into -S)
+                         indented by level (feeds straight into -S). On code,
+                         each definition ends with its lines: "parse()  L8-10".
+                         -t writes it in any format: -T -t md is a markdown outline
   -S, --section NAME     print only the section whose heading matches NAME,
                          through to the next heading of the same or higher
                          level (so a chapter carries its subsections)
@@ -1527,7 +1570,12 @@ if [[ $out_fmt != ansi ]]; then
         die "-t $out_fmt is a data-table format; add -d to read the input as data" 64 ;;
     esac
     emit x >/dev/null                     # reject an unknown format before doing work
-    [[ $mode == toc ]] && die '-t does not apply to -T: the outline is already plain text' 64
+    # -T takes every writer: the outline is a list of heading blocks (duckeye_toc_blocks),
+    # so -T -t md prints a markdown outline. It was an error, and an agent told to add
+    # -t md everywhere spent a call on it every time (duckeyefs spike, round 4).
+    # -t unparse rebuilds code from -Q's syntax tree; an outline has none to rebuild.
+    [[ $mode == toc && $out_fmt == unparse ]] &&
+      die '-t unparse rebuilds code that -Q chose; -T prints an outline. Use -T -t text' 64
     # -S/-s cut document sections from blocks; ast_unparse_from rebuilds syntax tree
     # nodes, so it cannot take a section. -n would number the NEW lines as file lines.
     if [[ $out_fmt == unparse ]]; then
@@ -1859,6 +1907,12 @@ md_reader="read_markdown_blocks('$src')"
   md_reader="(SELECT unnest(parse_markdown_to_duck_blocks(content), max_depth := 2) FROM read_text('$src'))"
 # ast:X names sitting_duck's language; empty keeps sitting_duck's own detection.
 ast_lang_arg=; [[ -n $ast_lang ]] && ast_lang_arg=", '$(q "$ast_lang")'"
+# -T on code ends a line with the lines it spans, "parse(s) -> u32  L8-10". A line
+# copied whole into -S still finds its definition: the range is dropped here. Two
+# spaces, L, digits: a real heading that ends that way is not worth the surprise.
+if [[ $mode == section && $arg =~ ^(.*[^[:space:]])\ \ L[0-9]+(-[0-9]+)?$ ]]; then
+  arg=${BASH_REMATCH[1]}
+fi
 # $pat is a SQL EXPRESSION, not a literal: the glob translation is duckeye_like() in
 # the SQL core, so every use splices it unquoted. Only -S and -s read it, so only they
 # create the macro; a mode that never needed it cannot fail on it.
@@ -3404,7 +3458,13 @@ else
       # whole reason this works on every route: a table FUNCTION rejects `doc.blocks`
       # outright, which is how parse_html_blocks silently broke -S on ZIM archives for
       # weeks.
-      sql="$cte SELECT toc FROM doc, duckeye_toc_text(doc.blocks);" ;;
+      # -t text, or no -t, is that plain outline. Any other -t writes the outline's
+      # heading blocks (duckeye_toc_blocks) with the same emit as every other mode.
+      if [[ $out_fmt == ansi || $out_fmt == text ]]; then
+        sql="$cte SELECT toc FROM doc, duckeye_toc_text(doc.blocks);"
+      else
+        sql="$cte SELECT $(emit 't.blocks') FROM doc, duckeye_toc_blocks(doc.blocks) t;"
+      fi ;;
   esac
 fi
 

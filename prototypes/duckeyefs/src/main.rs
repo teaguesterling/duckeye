@@ -41,14 +41,17 @@ enum Node {
 
 #[derive(Clone, Copy)]
 enum Kind {
-    Markdown,
+    /// A document, read into blocks by this table function (markdown, or panduck's readers).
+    Doc(&'static str),
     Code(&'static str),
 }
 
 fn kind_of(name: &str) -> Option<Kind> {
     let l = name.to_ascii_lowercase();
-    if l.ends_with(".md") || l.ends_with(".markdown") {
-        return Some(Kind::Markdown);
+    for (ext, reader) in DOC_READERS {
+        if l.ends_with(ext) {
+            return Some(Kind::Doc(reader));
+        }
     }
     let lang = duckeye_core::reader::language_of(name);
     duckeye_core::classes::definitions_sql(lang).map(|_| Kind::Code(lang))
@@ -105,8 +108,19 @@ fn unique(name: String, used: &mut HashMap<String, u32>) -> String {
     if *n == 1 { name } else { format!("{name}~{n}") }
 }
 
+/// Document formats and the table function that reads each into blocks. All but markdown
+/// come from panduck.
+const DOC_READERS: [(&str, &str); 6] = [
+    (".md", "read_markdown_blocks"),
+    (".markdown", "read_markdown_blocks"),
+    (".docx", "read_docx_blocks"),
+    (".odt", "read_odt_blocks"),
+    (".epub", "read_epub_blocks"),
+    (".rst", "read_rst_blocks"),
+];
+
 const SECTIONS_SQL: &str = "\
-WITH d AS MATERIALIZED (SELECT duck_blocks_reorder(list(b)) AS blocks FROM read_markdown_blocks(?) b), \
+WITH d AS MATERIALIZED (SELECT duck_blocks_reorder(list(b)) AS blocks FROM READER(?) b), \
 t AS (SELECT row_number() OVER (ORDER BY r.element_order) AS n, r.title, r.level, r.element_order \
       FROM d, duck_blocks_toc_rows(d.blocks) r), \
 s AS (SELECT t.*, (SELECT min(u.element_order) FROM t u WHERE u.element_order > t.element_order AND u.level <= t.level) AS stop FROM t), \
@@ -119,11 +133,11 @@ SELECT s.n, s.title, s.level::INTEGER, \
        duck_blocks_to_md(list_filter(d.blocks, lambda x: x.element_order >= s.element_order AND (s.stop IS NULL OR x.element_order < s.stop))) \
 FROM s, d ORDER BY n";
 
-const WHOLE_SQL: &str = "SELECT duck_blocks_to_md(list(b)) FROM read_markdown_blocks(?) b";
+const WHOLE_SQL: &str = "SELECT duck_blocks_to_md(list(b)) FROM READER(?) b";
 
-fn build_markdown(db: &Connection, path: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
+fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut files = BTreeMap::new();
-    let mut st = db.prepare_cached(SECTIONS_SQL).map_err(|e| e.to_string())?;
+    let mut st = db.prepare_cached(&SECTIONS_SQL.replace("READER", reader)).map_err(|e| e.to_string())?;
     let rows: Vec<(i64, String, i32, Option<String>)> = st
         .query_map([path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .map_err(|e| e.to_string())?
@@ -149,7 +163,7 @@ fn build_markdown(db: &Connection, path: &str) -> Result<BTreeMap<String, Vec<u8
     }
     files.insert("outline.md".into(), outline.into_bytes());
     let whole: Option<String> = db
-        .prepare_cached(WHOLE_SQL)
+        .prepare_cached(&WHOLE_SQL.replace("READER", reader))
         .and_then(|mut s| s.query_row([path], |r| r.get(0)))
         .map_err(|e| e.to_string())?;
     files.insert("as/md".into(), whole.unwrap_or_default().into_bytes());
@@ -248,7 +262,7 @@ impl DuckeyeFs {
             let t = Instant::now();
             let p = abs.to_string_lossy().to_string();
             let built = match kind {
-                Kind::Markdown => build_markdown(&self.db, &p),
+                Kind::Doc(reader) => build_doc(&self.db, reader, &p),
                 Kind::Code(lang) => {
                     let ext = rel.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
                     build_code(&self.db, &p, lang, &ext)
@@ -429,7 +443,7 @@ fn main() {
     let src = fs::canonicalize(pos[0]).expect("source folder");
     let db = Connection::open_in_memory().expect("duckdb");
     // A stock libduckdb needs the extensions loaded; a build with them linked in has them already.
-    for e in ["markdown", "duck_block_utils", "sitting_duck"] {
+    for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck"] {
         let _ = db.execute_batch(&format!("LOAD {e};"));
     }
     let mut fs = DuckeyeFs {

@@ -4,7 +4,7 @@ def ms(f, n=1):
     t=time.perf_counter()
     for _ in range(n): f()
     return (time.perf_counter()-t)*1000/n
-files=[p for p in glob.glob(src+'/**/*', recursive=True) if os.path.isfile(p) and (p.endswith('.md') or p.endswith('.rs')) and '/target/' not in p]
+files=[p for p in glob.glob(src+'/**/*', recursive=True) if os.path.isfile(p) and p.endswith(('.md', '.rs', '.docx', '.epub')) and '/target/' not in p]
 rel=[os.path.relpath(p,src) for p in files]
 cold=[]
 for r in rel:
@@ -26,7 +26,7 @@ for v in views:
     warm += [ms(lambda: open(v).read()) for _ in range(20)]
 warm.sort()
 print(f"warm open+read in-process: n={len(warm)} median={statistics.median(warm):.3f}ms p95={warm[int(len(warm)*.95)]:.3f}ms max={warm[-1]:.3f}ms")
-real=[ms(lambda: open(f"{src}/{r}").read()) for r in rel for _ in range(5)]
+real=[ms(lambda: open(f"{src}/{r}", "rb").read()) for r in rel for _ in range(5)]
 print(f"real file open+read (source tree): median={statistics.median(real):.3f}ms")
 def run(cmd): subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 catw=sorted(ms(lambda: run(["cat", v])) for v in views[:40] for _ in range(5))

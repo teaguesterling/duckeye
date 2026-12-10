@@ -370,6 +370,68 @@ tokens: plain awk over raw files used about as many. What the mount adds is a pa
 that is right without a fragile script, and speed. Teague's token hypothesis is not
 supported by this test.
 
+### Agent A/B, round 8: the new layout, and a many-file table in the CLI (Teague's pick)
+
+Teague asked for two changes, then the round 7 test again on the same files and questions.
+
+**The mount's new layout** (`DUCKEYEFS_LAYOUT=2`). Each `X@/` now holds one file per model,
+named by model and format, plus small scripts:
+
+```
+README.md@/                    app-2026-11-07.log@/       duckeye-core-viz.rs@/
+  doc.md                         log.tsv                    outline.tsv
+  outline.tsv  outline.json      log.json                   outline.json
+  outline.md                     outline.md                 ast/fn/<name>
+  sec/<key>.md                   bin/search                 bin/search
+  bin/search  bin/select         bin/select                 bin/select
+```
+
+- The model names are `doc`, `data`, `ast`, `log` and `transcript`. `as/md` is now `doc.md`,
+  `as/tsv` and `as/json` are now `log.tsv` and `log.json`.
+- `X@.md` and `X@.tsv` are short names for the first model with that format. They resolve
+  on lookup but are not listed, so **globs do not match them**: `ls *.md@.md` finds nothing.
+  Use `*.md@/doc.md` in a glob, or a loop over the files.
+- `bin/search WORDS...` reads the hidden `search/` view; `bin/select SELECTOR` runs
+  `duckeye -Q` on the source file. Both are mode 0555.
+- The outline's `words` column is now `words_incl_subsections`, after the round 7 miss.
+
+**The CLI's table.** `duckeye -T --tsv FILE...` (or `--jsonl`) gives one outline table over
+any number of files in one DuckDB process: `file kind level name start end lines
+words_incl_subsections`. Documents give headings with word counts; code gives definitions
+with line ranges. It is about 1.2 s for 47 files.
+
+| Task | Mount | CLI | Plain |
+|---|---|---|---|
+| M1 five longest functions, 22 .rs | right, 1 call, 7.8 s | right, 1 call, 8.4 s | **wrong**, 1 call, 12.7 s |
+| M2 three longest ## sections, 25 .md | right, 1 call, 6.1 s | right, 1 call, 6.4 s | right, 1 call, 9.5 s |
+| M3 three days with most ERROR, 12 logs | right, 1 call, 5.3 s | right, 2 calls, 11.0 s | **wrong**, 1 call, 6.2 s |
+| M4 source with highest ERROR share, 12 logs | right, 1 call, 5.7 s | right, 2 calls, 10.1 s | right, 3 calls, 15.2 s |
+| **Right answers** | 4 of 4 | 4 of 4 | 2 of 4 |
+| **Calls** | 4 | 6 | 6 |
+| **Wall-clock, summed** | 24.9 s | 35.9 s | 43.5 s |
+| **Content tokens** | 22,471 | 23,637 | 45,096 |
+| **Total billed tokens** | 629,831 | 630,997 | 652,456 |
+
+- **The CLI table closed the gap on documents and code.** M1 and M2 were one call each for
+  both the mount and the CLI, with about the same tokens and time. In round 7 the CLI took
+  85 s and 67 s on these, and got M2 wrong.
+- **The rename fixed M2 for the mount.** All three counts match the answer key.
+- **The mount's remaining edge is logs**, and only because this CLI build has no log
+  reader. The CLI agents used awk on the raw logs for M3 and M4, and were right with one
+  extra call each.
+- **Plain tools missed two.** M1: brace matching broken by raw strings again (218 lines for
+  a 3-line test). M3: `grep -c ' ERROR '` also counted `Caused by: ERROR` stack lines and
+  gave 11-03 711, 11-07 710, 11-10 683. The real counts are 11-07 337, 11-03 326, 11-10 310, so the first day was wrong too.
+- **Plain M4 used 3 calls and 21,000 more tokens** looking at the log format first. That one
+  agent makes most of the plain total; with it set aside, tokens are level across all three.
+- Against the CLI, the mount used 33% fewer calls and 31% less time, which passes the 20%
+  line on calls. But the whole difference comes from M3 and M4, the log questions, where
+  the CLI has no reader. On tokens it was 5% better, under the line.
+
+Round 8 says the table is what matters, not where it comes from. With `-T --tsv`, the CLI
+equals the mount on documents and code. A `--log` reader in the CLI (duck_hunt) would
+likely close the last gap.
+
 ## Limits of this spike
 
 - extensions.duckdb.org and community-extensions.duckdb.org are blocked from this
@@ -379,11 +441,16 @@ supported by this test.
   source (yyjson is DuckDB's own copy). webbed (HTML) and read_lines were not built.
 - The DOCX and EPUB files were made by pandoc from this repo's markdown docs, so they are
   short and cleanly styled. Real Word files will be longer and messier.
-- 37 tasks over seven rounds, one run each. Only one task asked the agent to find the
+- 49 tasks over eight rounds, one run each. Only one task asked the agent to find the
   file. Real sessions ask many questions per agent, which spreads the fixed costs.
 - Single-threaded FUSE session: one slow parse blocks every other request on the mount.
 
 ## Next steps
+
+Round 8 (new layout, and a many-file `-T --tsv` table in the CLI) puts the CLI level with
+the mount on documents and code: 1 call each, the same answers, about the same tokens and
+time. The mount still won on logs, only because this CLI has no log reader. So the useful
+product is the table, in whichever front end; a CLI log reader is the next step to test.
 
 Round 7 (10 to 25 files) did not widen the token gap: the mount used about 5% fewer
 content tokens than plain tools. It was the fastest and the most often right, because its

@@ -421,6 +421,9 @@ Options:
   -P, --pages RANGE      page or page range for PDFs (e.g. 3, 1-5, 1..5, -10, 5-)
   -T, --toc              print the table of contents, one heading per line,
                          indented by level (feeds straight into -S)
+  -T --tsv FILE...       one outline table over many files, for awk and sort:
+                         file kind level name start end lines
+                         words_incl_subsections (--jsonl: one JSON object a row)
   -S, --section NAME     print only the section whose heading matches NAME,
                          through to the next heading of the same or higher
                          level (so a chapter carries its subsections)
@@ -1280,6 +1283,71 @@ sniff_zip() {
     *)                   echo zip ;;
   esac
 }
+
+# -T --tsv / -T --jsonl FILE...: one outline table over many files (duckeyefs spike, round 8).
+# One row per heading or definition, in one duckdb process:
+#   file kind level name start end lines words_incl_subsections
+# Headings: start, end and lines are empty; words_incl_subsections counts the section and
+# everything under it. Definitions: level is nesting depth + 1, words is empty. The
+# definition rule is duckeye-core's definitions_cte (classes.rs), copied here.
+toc_table() {
+  local fmt=$1; shift
+  local f q base ext lang reader parts=() sql
+  (( $# )) || die '-T --tsv needs at least one FILE' 64
+  for f in "$@"; do
+    [[ -f $f ]] || die "no such file: $f" 66
+    q=${f//\'/\'\'}; base=${f##*/}; base=${base//\'/\'\'}; ext=${f##*.}; ext=${ext,,}
+    reader= lang=
+    case $ext in
+      md|markdown) reader=read_markdown_blocks ;;
+      docx) reader=read_docx_blocks ;; odt) reader=read_odt_blocks ;;
+      epub) reader=read_epub_blocks ;; rst) reader=read_rst_blocks ;;
+      rs) lang=rust ;; go) lang=go ;; py) lang=python ;; js|mjs) lang=javascript ;;
+      ts) lang=typescript ;; c|h) lang=c ;; cc|cpp|hpp) lang=cpp ;; java) lang=java ;;
+      rb) lang=ruby ;; sh|bash) lang=bash ;;
+      *) printf 'duckeye: skipping %s: no outline for .%s\n' "$f" "$ext" >&2; continue ;;
+    esac
+    if [[ -n $reader ]]; then
+      parts+=("(WITH d AS MATERIALIZED (SELECT duck_blocks_reorder(list(b)) AS blocks FROM $reader('$q') b),
+ t AS (SELECT r.title, r.level, r.element_order FROM d, duck_blocks_toc_rows(d.blocks) r),
+ s AS (SELECT t.*, (SELECT min(u.element_order) FROM t u WHERE u.element_order > t.element_order AND u.level <= t.level) AS stop FROM t)
+ SELECT '$base' AS file, 'heading' AS kind, s.level::BIGINT AS level, regexp_replace(s.title, ' \{.*\$', '') AS name,
+  NULL::BIGINT AS start, NULL::BIGINT AS \"end\", NULL::BIGINT AS lines,
+  len(regexp_split_to_array(trim(duck_blocks_to_md(list_filter(d.blocks, lambda x: x.element_order >= s.element_order AND (s.stop IS NULL OR x.element_order < s.stop)))), '\\s+'))::BIGINT AS words_incl_subsections,
+  s.element_order::BIGINT AS o FROM s, d)")
+    else
+      parts+=("(WITH a AS (SELECT * FROM read_ast('$q', '$lang')),
+ d0 AS (SELECT node_id, parent_id, descendant_count, name, type, start_line, end_line,
+        semantic_type_to_string(semantic_type) AS st, type ILIKE '%function%' OR type ILIKE '%method%' AS callable FROM a
+        WHERE is_definition(semantic_type) AND is_construct(flags) AND coalesce(name, '') <> '' AND depth > 0),
+ d1 AS (SELECT * FROM d0 c WHERE NOT EXISTS (SELECT 1 FROM d0 p WHERE p.node_id < c.node_id AND c.node_id <= p.node_id + p.descendant_count
+        AND ((c.st = 'DEFINITION_VARIABLE' AND p.st = 'DEFINITION_FUNCTION')
+          OR (p.name = c.name AND p.start_line = c.start_line AND p.st IN ('DEFINITION_VARIABLE', 'DEFINITION_FUNCTION'))))),
+ d AS (SELECT c.* REPLACE (coalesce(w.start_line, c.start_line) AS start_line) FROM d1 c LEFT JOIN a w ON w.node_id = c.parent_id AND w.type = 'decorated_definition'),
+ n AS (SELECT d.*, (SELECT count(*) FROM d p WHERE p.node_id < d.node_id AND d.node_id <= p.node_id + p.descendant_count) AS nest FROM d)
+ SELECT '$base' AS file, replace(replace(replace(type, '_definition', ''), '_declaration', ''), '_item', '') AS kind,
+  (nest + 1)::BIGINT AS level, name, start_line::BIGINT AS start, end_line::BIGINT AS \"end\",
+  (end_line - start_line + 1)::BIGINT AS lines, NULL::BIGINT AS words_incl_subsections, node_id::BIGINT AS o FROM n)")
+    fi
+  done
+  (( ${#parts[@]} )) || exit 0
+  local IFS=$'\n'
+  sql="SELECT file, kind, level, name, start, \"end\", lines, words_incl_subsections FROM ("
+  local first=1 p
+  for p in "${parts[@]}"; do
+    (( first )) || sql+=" UNION ALL "
+    sql+="SELECT * FROM $p"; first=0
+  done
+  sql+=") ORDER BY file, o"
+  local mode=tabs; [[ $fmt == jsonl ]] && mode=jsonlines
+  duckdb -no-agent -cmd ".mode $mode" -cmd ".nullvalue ''" -c "SET autoload_known_extensions=false; $(duckeye_load_sql markdown duck_block_utils sitting_duck panduck $DUCKEYE_EXTS) $sql;" ||
+    die 'the outline table query failed' 1
+}
+if [[ " $* " == *" -T "* || " $* " == *" --toc "* ]] && [[ " $* " == *" --tsv "* || " $* " == *" --jsonl "* ]]; then
+  _fmt=tsv; [[ " $* " == *" --jsonl "* ]] && _fmt=jsonl
+  _files=(); for _a in "$@"; do case $_a in -T|--toc|--tsv|--jsonl) ;; -*) die "$_a does not apply to -T --tsv" 64 ;; *) _files+=("$_a") ;; esac; done
+  toc_table "$_fmt" "${_files[@]}"; exit $?
+fi
 
 orig_args=("$@")
 while (( $# )); do

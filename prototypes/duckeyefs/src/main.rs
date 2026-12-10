@@ -78,7 +78,7 @@ impl Views {
     fn children(&self, dir: &str) -> Vec<(String, bool)> {
         let pre = if dir.is_empty() { String::new() } else { format!("{dir}/") };
         let mut out: Vec<(String, bool)> = Vec::new();
-        for k in self.files.keys() {
+        for k in self.files.keys().filter(|k| !(layout2() && pre.is_empty() && k.starts_with("search/"))) {
             let Some(rest) = k.strip_prefix(&pre) else { continue };
             let (name, is_dir) = match rest.split_once('/') {
                 Some((n, _)) => (n, true),
@@ -261,7 +261,7 @@ fn build_doc_named(
         ]);
         files.insert(format!("sec/{key}.md"), md.into_bytes());
     }
-    put_table(&mut files, "outline", &["key", "level", "title", "words", "path"], &table);
+    put_table(&mut files, "outline", &["key", "level", "title", "words_incl_subsections", "path"], &table);
     outline = if outline.is_empty() { "(no headings)\n".into() } else { format!("{SEC_HEAD}{outline}") };
     files.insert("outline.md".into(), outline.into_bytes());
     let whole: Option<String> = db
@@ -415,6 +415,52 @@ fn worth_a_file(kind: &str, nest: usize) -> bool {
     }
     const HOLDERS: &[&str] = &["function", "method", "class", "struct", "impl", "trait", "interface", "mod", "namespace", "enum", "macro"];
     nest == 0 || HOLDERS.iter().any(|h| k.contains(h))
+}
+
+/// DUCKEYEFS_LAYOUT=2 (Teague, 2026-12-10): whole-file conversions as `<model>.<ext>`
+/// (`doc.md`, `log.tsv`, `log.json`), with `X@.<ext>` as an alias that works on lookup but
+/// is not listed, and verbs in `bin/`: `bin/search WORDS...` and `bin/select SELECTOR`.
+/// `search/` stays as the engine behind bin/search but is no longer listed.
+fn layout2() -> bool {
+    std::env::var("DUCKEYEFS_LAYOUT").is_ok_and(|v| v == "2")
+}
+
+/// The models a `<model>.<ext>` conversion can be named for, in the order the alias tries them.
+const MODELS: [&str; 5] = ["doc", "data", "ast", "log", "transcript"];
+
+/// Rename a build's files to layout 2 and add `bin/`. `abs` is the real file, for bin/select.
+fn to_layout2(files: &mut BTreeMap<String, Vec<u8>>, abs: &str, code: bool) {
+    for (old, new) in [("as/md", "doc.md"), ("as/tsv", "log.tsv"), ("as/json", "log.json")] {
+        if let Some(v) = files.remove(old) {
+            files.insert(new.into(), v);
+        }
+    }
+    if let Some(o) = files.get_mut("outline.md") {
+        let t = String::from_utf8_lossy(o).replace("as/tsv and as/json have", "log.tsv and log.json have");
+        *o = t.into_bytes();
+    }
+    let q = abs.replace('\'', "'\\''");
+    files.insert(
+        "bin/search".into(),
+        "#!/bin/sh\n# bin/search WORDS...: each line that holds all the words (any case), tagged with the\n\
+# section or definition it is in and the file to read for all of it.\n\
+[ $# -gt 0 ] || { echo 'usage: bin/search WORDS...' >&2; exit 64; }\n\
+exec cat \"$(dirname \"$0\")/../search/$*\"\n"
+            .to_string()
+            .into_bytes(),
+    );
+    let cli = std::env::var("DUCKEYEFS_CLI").unwrap_or_else(|_| "duckeye".into());
+    let n = if code { " -n" } else { "" };
+    files.insert(
+        "bin/select".into(),
+        format!(
+            "#!/bin/sh\n# bin/select SELECTOR: the blocks that match a duckeye CSS selector, for example\n\
+# '.func#name' in code or 'h2' in a document. Runs the duckeye CLI.\n\
+[ $# -eq 1 ] || {{ echo 'usage: bin/select SELECTOR' >&2; exit 64; }}\n\
+exec {cli} -Q \"$1\"{n} '{q}'\n"
+        )
+        .into_bytes(),
+    );
 }
 
 /// DUCKEYEFS_COMPACT=1: shorter outlines (section files are `sections/NNN.md`, and an
@@ -719,7 +765,10 @@ impl DuckeyeFs {
                 }
                 Kind::Log => build_log(&p),
             };
-            let files = built.unwrap_or_else(|e| BTreeMap::from([("error.txt".to_string(), format!("{e}\n").into_bytes())]));
+            let mut files = built.unwrap_or_else(|e| BTreeMap::from([("error.txt".to_string(), format!("{e}\n").into_bytes())]));
+            if layout2() {
+                to_layout2(&mut files, &p, matches!(kind, Kind::Code(_)));
+            }
             if self.log {
                 eprintln!("duckeyefs: built {} views of {} in {:.1} ms", files.len(), rel.display(), t.elapsed().as_secs_f64() * 1e3);
             }
@@ -766,6 +815,9 @@ impl DuckeyeFs {
         }
     }
     fn attr_view(&self, ino: u64, dir: bool, size: u64, mtime: std::time::SystemTime) -> FileAttr {
+        self.attr_view_x(ino, dir, size, mtime, false)
+    }
+    fn attr_view_x(&self, ino: u64, dir: bool, size: u64, mtime: std::time::SystemTime, exec: bool) -> FileAttr {
         FileAttr {
             ino,
             size,
@@ -775,7 +827,7 @@ impl DuckeyeFs {
             ctime: mtime,
             crtime: mtime,
             kind: if dir { FileType::Directory } else { FileType::RegularFile },
-            perm: if dir { 0o555 } else { 0o444 },
+            perm: if dir || exec { 0o555 } else { 0o444 },
             nlink: if dir { 2 } else { 1 },
             uid: self.uid,
             gid: self.gid,
@@ -798,7 +850,7 @@ impl DuckeyeFs {
                 let v = self.view(rel, p)?;
                 if let Some(b) = v.files.get(p) {
                     let len = b.len() as u64;
-                    Some(self.attr_view(ino, false, len, m))
+                    Some(self.attr_view_x(ino, false, len, m, p.starts_with("bin/")))
                 } else if v.is_dir(p) {
                     Some(self.attr_view(ino, true, 0, m))
                 } else {
@@ -814,6 +866,17 @@ impl Filesystem for DuckeyeFs {
         let Some(pn) = self.node(parent) else { return reply.error(libc::ENOENT) };
         let name = name.to_string_lossy().to_string();
         let child = match pn {
+            Node::Real(dir) if layout2() && name.rsplit_once("@.").is_some_and(|(b, _)| kind_of(b).is_some()) => {
+                let (base, ext) = name.rsplit_once("@.").unwrap();
+                let rel = dir.join(base);
+                let key = self.ensure(&rel).and_then(|v| {
+                    MODELS.iter().map(|m| format!("{m}.{ext}")).find(|k| v.files.contains_key(k))
+                });
+                match key {
+                    Some(k) => Node::View(rel, k),
+                    None => return reply.error(libc::ENOENT),
+                }
+            }
             Node::Real(dir) => match name.strip_suffix(MARK) {
                 Some(base) if kind_of(base).is_some() && self.abs(&dir.join(base)).is_file() => Node::Comp(dir.join(base)),
                 _ => Node::Real(dir.join(&name)),

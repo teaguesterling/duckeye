@@ -8,7 +8,7 @@ Each supported file `F` gets a hidden companion folder `F@/`, and each folder `D
 hidden companion `D/@/`. A companion holds duckeye's views of the file or folder as plain
 files, in folders named for what they hold: sections, code blocks and tables of a
 document; functions and types of a source file; entries of a log by level and source.
-A `query/` folder takes a short structured query as a path. A `bin/` folder holds the
+A `dynamic/` folder takes a short structured query as a path. A `bin/` folder holds the
 verbs: `search`, `select`, `duckeye` and `duckdb`.
 
 duckeyefs is the third front end on the shared Rust core (`duckeye-core`), beside the CLI
@@ -40,7 +40,7 @@ So v0.1.0 is for two users, and makes no claim for a third:
    the user the spike measured, and the user gate G2 tests.
 2. **People and tools that do not know duckeye**: editors, `grep`, `less`, file pickers.
 3. **Agents with no shell** (Read and Glob only) can read every view, and can search and
-   select through `query/` (section 7), which is listed under `--bin` and `--no-bin`. This
+   select through `dynamic/` (section 7), which is listed under `--bin` and `--no-bin`. This
    is not tested for v0.1.0 (decision D3), so the beta makes no claim for these agents.
 
 v0.1.0 does not claim to save tokens. It claims correct tables, guessable paths and fast
@@ -58,7 +58,7 @@ Goals:
   with real paths from that file.
 - Tables with the same columns as the CLI's, so a pipeline works on either front end.
 - Every view in every format the model supports, chosen by the file extension.
-- One listed `query/` folder with a small path-safe query grammar, and `bin/` verbs over it
+- One listed `dynamic/` folder with a small path-safe query grammar, and `bin/` verbs over it
   for shells (decisions D2 and D5).
 - Folder companions, so many-file questions need no glob over hidden folders.
 - Clear errors: a failed parse says why, in a file.
@@ -78,7 +78,7 @@ duckeyefs [OPTIONS] SOURCE MOUNTPOINT
 
 | Option | Meaning | Default |
 |---|---|---|
-| `--bin` / `--no-bin` | With `--bin`, each companion has a `bin/` folder of verbs (section 7.3). With `--no-bin`, there is no `bin/`. `query/` is the same under both. | `--bin` |
+| `--bin` / `--no-bin` | With `--bin`, each companion has a `bin/` folder of verbs (section 7.3). With `--no-bin`, there is no `bin/`. `dynamic/` is the same under both. | `--bin` |
 | `--show` | List companions in directory listings (for people; recursive tools then parse everything) | off |
 | `--cache-mb N` | Upper limit for built views in memory; least recently used views go first | 256 |
 | `--max-file-mb N` | Larger files get a companion with `error.txt` only | 64 |
@@ -121,8 +121,8 @@ unit       = model "/" [ kind "/" ] key [ "." fmt ]
 mtable     = model "/" mname "." tfmt            ; doc/links.tsv
            | "log/" ( "level" | "source" ) "/" value [ "." tfmt ]
                                                  ; log/level/error.tsv
-query      = "query/" term *( "/" term ) "/" result
-                                                 ; query/text:max header/hits
+query      = "dynamic/" term *( "/" term ) "/" result
+                                                 ; dynamic/text:max header/hits
                                                  ; grammar in section 7.1
 verb       = "bin/" ( "search" | "select" | "duckeye" | "duckdb" )
                                                  ; only with --bin
@@ -167,7 +167,7 @@ model's own types, so a path and a query say the same thing:
 | `doc` | `code/` | fenced code blocks | panduck view `code` |
 | `doc` | `table/` | tables | panduck view `tables` and one view per table |
 | `ast` | `fn/` | functions and methods | sitting_duck class `.fn` (`DEFINITION_FUNCTION`) |
-| `ast` | `type/` | classes, structs, enums, traits, interfaces, type aliases | sitting_duck `DEFINITION_CLASS` (`.class`) and type definitions (`is_type_definition`); see Q1 in section 15 |
+| `ast` | `type/` | classes, structs, enums, traits, interfaces, type aliases | sitting_duck `DEFINITION_CLASS` (`.class`) and type definitions (`is_type_definition`); see the known conflict in section 15 |
 | `ast` | `var/` | top-level variables and constants, and fields of types | sitting_duck `.var` (`DEFINITION_VARIABLE`) |
 | `ast` | `mod/` | modules and namespaces declared in the file | sitting_duck `.mod` (`DEFINITION_MODULE`) |
 
@@ -197,7 +197,7 @@ Each model folder also has fixed tables, which are not kind folders:
 - Each folder, with its count of units and two or three real paths from this file:
   `ast/fn/conn.serve`, `ast/type/Server`.
 - How to get other formats: the extensions that this model takes (section 5).
-- How to query: two or three real `query/` paths for this file, and with `--bin` the
+- How to query: two or three real `dynamic/` paths for this file, and with `--bin` the
   `bin/` verbs with one real example each.
 
 `D/@/README.md` lists the models found under `D`, with file counts, and the folder
@@ -265,7 +265,7 @@ output for the same selection, so the mount and the CLI give the same bytes.
 | `log.FMT` (all entries) | n/a | counts by level and source | n/a | n/a | rows, JSON Lines | rows, with header | n/a | n/a |
 | `log/level/L`, `log/source/S` | TSV with header | n/a | n/a | n/a | rows, JSON Lines | TSV | n/a | n/a |
 | `outline.FMT` | n/a | indented list | n/a | n/a | rows, JSON Lines | rows, with header | n/a | n/a |
-| `query/TERMS/hits` | hits as text | `hits.md`: hits as markdown | n/a | n/a | `hits.json`: hits, JSON Lines | `units.tsv`: one row per unit matched | n/a | n/a |
+| `dynamic/TERMS/hits` | hits as text | `hits.md`: hits as markdown | n/a | n/a | `hits.json`: hits, JSON Lines | `units.tsv`: one row per unit matched | n/a | n/a |
 
 `.json` on a table means JSON Lines: one object a line. `jq` reads it as a stream.
 
@@ -310,11 +310,11 @@ with `--show`, because a glob such as `*.rs@/outline.tsv` lists only shown compa
 companions hidden, which section 3 requires, a folder table is the way to get the same one
 call.
 
-## 7. Queries: `query/` and the `bin/` verbs (decisions D2, D5)
+## 7. Queries: `dynamic/` and the `bin/` verbs (decisions D2, D5)
 
 Teague, 2026-12-10: "I don't want search/ or select/ in the mount root", and "Maybe we
 can move those to a /dynamic/ or something like /proc". So each companion has one folder
-for computed results, `query/`, and no `search/` or `select/`. Its paths are a small
+for computed results, `dynamic/`, and no `search/` or `select/`. Its paths are a small
 structured grammar, as in the semantic file systems before it (Gifford's SFS, BeOS
 queries, tag file systems): each path part is one `field:value` term, and the parts AND
 together.
@@ -322,7 +322,7 @@ together.
 ### 7.1 Query grammar
 
 ```text
-query      = "query/" term *( "/" term ) "/" result
+query      = "dynamic/" term *( "/" term ) "/" result
 term       = field ":" value  |  selector
 field      = "text" | "sel" | "kind" | "name" | "in" | "lines" | "level" | "source"
 selector   = ( "." | "#" | "[" ) *char           ; short for sel:...
@@ -331,23 +331,23 @@ result     = "hits" | "hits.md" | "hits.json" | "units.tsv" | "error.txt"
 
 | Term | Matches | Example |
 |---|---|---|
-| `text:WORDS` | blocks that hold every word, case ignored; space or `+` between words. In a document a block is a paragraph, list item, table or code fence; in code it is a line | `query/text:max header/hits` |
-| `sel:SELECTOR` | each match of a duckeye CSS selector (`duckeye -Q`). A term that starts with `.`, `#` or `[` is a selector with no `sel:` | `query/.fn:async/hits`, `query/sel:code[language=sh]/hits` |
-| `kind:K` | units in one kind folder (4.2): `fn`, `type`, `var`, `mod`, `sec`, `code`, `table` | `query/kind:fn/text:timeout/hits` |
-| `name:GLOB` | units whose key matches the glob (`*`, `?`), case ignored | `query/kind:fn/name:serve*/units.tsv` |
-| `in:KEY` | only inside the unit `KEY`, resolved as in 4.4 | `query/in:installation/text:sudo/hits` |
-| `lines:A-B` | units or blocks that overlap source lines A to B | `query/lines:100-140/units.tsv` |
-| `level:L`, `source:S` | log entries with that level or source | `query/level:error/text:timeout/hits` |
+| `text:WORDS` | blocks that hold every word, case ignored; space or `+` between words. In a document a block is a paragraph, list item, table or code fence; in code it is a line | `dynamic/text:max header/hits` |
+| `sel:SELECTOR` | each match of a duckeye CSS selector (`duckeye -Q`). A term that starts with `.`, `#` or `[` is a selector with no `sel:` | `dynamic/.fn:async/hits`, `dynamic/sel:code[language=sh]/hits` |
+| `kind:K` | units in one kind folder (4.2): `fn`, `type`, `var`, `mod`, `sec`, `code`, `table` | `dynamic/kind:fn/text:timeout/hits` |
+| `name:GLOB` | units whose key matches the glob (`*`, `?`), case ignored | `dynamic/kind:fn/name:serve*/units.tsv` |
+| `in:KEY` | only inside the unit `KEY`, resolved as in 4.4 | `dynamic/in:installation/text:sudo/hits` |
+| `lines:A-B` | units or blocks that overlap source lines A to B | `dynamic/lines:100-140/units.tsv` |
+| `level:L`, `source:S` | log entries with that level or source | `dynamic/level:error/text:timeout/hits` |
 
 Rules:
 
-- **Order does not matter.** `query/kind:fn/text:x` and `query/text:x/kind:fn` give the same
+- **Order does not matter.** `dynamic/kind:fn/text:x` and `dynamic/text:x/kind:fn` give the same
   bytes; the outline order of results is kept.
 - **Escapes.** `/` in a value is `%2F`, and `%` is `%25`. Nothing else needs an escape.
   Spaces are literal (quote the path in a shell). `+` is a space in `text:` only, because
   `+` is a selector combinator.
 - **No free text.** A part with no `field:` and no selector start is an error, not a
-  search. (`query/timeout/hits` gives `error.txt`: "use text:timeout".)
+  search. (`dynamic/timeout/hits` gives `error.txt`: "use text:timeout".)
 - **Every query path is a folder**, so terms can be added below it. A query folder lists
   four files and nothing else:
   - `hits`: each match as a header line and its text (format below);
@@ -358,7 +358,7 @@ Rules:
 - **A term that cannot be read** (unknown field, bad selector, `lines:` that is not two
   numbers) gives a query folder with `error.txt` only. It says what was wrong and lists
   the fields. An agent can read why, which `ENOENT` cannot tell it.
-- **Listing.** `query/` is listed in every companion, under `--bin` and `--no-bin`. Its only
+- **Listing.** `dynamic/` is listed in every companion, under `--bin` and `--no-bin`. Its only
   listed entry is `README.md`: the grammar above, and three real queries for this file.
   Query folders below it are made on lookup and are not listed, since they cannot be
   counted.
@@ -375,14 +375,14 @@ ast/fn/Server.maxHeaderBytes L1033 (unit L1029-1034):
 1033	return DefaultMaxHeaderBytes
 ```
 
-`D/@/query/` runs over every file under `D`, and each header line starts with the file:
+`D/@/dynamic/` runs over every file under `D`, and each header line starts with the file:
 `docs/installation.md@/doc/sec/installer-options L3-21:`. `units.tsv` then has the
 `file` column filled.
 
-### 7.2 Why `query/` is listed
+### 7.2 Why `dynamic/` is listed
 
-`query/` is one folder, it says what it is, and it lists nothing that a recursive tool
-would run: `find` and `grep -r` see only `query/README.md`, because the query folders are
+`dynamic/` is one folder, its `README.md` says what it is, and it lists nothing that a recursive tool
+would run: `find` and `grep -r` see only `dynamic/README.md`, because the query folders are
 not listed. It is the way in for an agent with no shell, under either `--bin` option.
 
 ### 7.3 The `bin/` verbs
@@ -393,8 +393,8 @@ that companion; it runs as the caller, not as the mount.
 
 | Verb | Does | Needs |
 |---|---|---|
-| `bin/search WORDS...` | `cat "query/text:WORDS/hits"`. `-f md`, `-f json` or `-f units` for the other result files; `-k KIND` adds `kind:KIND` | nothing |
-| `bin/select SELECTOR` | `cat "query/sel:SELECTOR/hits"` (it escapes `/` and `%`); same flags | nothing |
+| `bin/search WORDS...` | `cat "dynamic/text:WORDS/hits"`. `-f md`, `-f json` or `-f units` for the other result files; `-k KIND` adds `kind:KIND` | nothing |
+| `bin/select SELECTOR` | `cat "dynamic/sel:SELECTOR/hits"` (it escapes `/` and `%`); same flags | nothing |
 | `bin/duckeye ARGS...` | `duckeye ARGS... SOURCE`: the CLI on this file, any flags | `duckeye` on the `PATH` |
 | `bin/duckdb [ARGS...]` | DuckDB with this file attached as database `f`, and `USE f` (below) | `duckdb` on the `PATH` |
 
@@ -457,7 +457,7 @@ v0.1.0. Targets are p95 unless the row says otherwise.
 ## 11. Security
 
 - Read-only. The mount process runs no program for a read.
-- A query reads only its own file (or, in `D/@/query/`, the files under `D`). It runs SQL
+- A query reads only its own file (or, in `D/@/dynamic/`, the files under `D`). It runs SQL
   that the mount builds from the terms; no term value is put into SQL as text.
 - `bin/` scripts run as the caller who executes them. `bin/search` and `bin/select` only
   read paths in their companion. `bin/duckeye` and `bin/duckdb` start the caller's own
@@ -478,7 +478,7 @@ Tests in the repo:
   table, Rust, Python, Go, DOCX, EPUB, a log), the expected bytes of every view in section
   5 and of each `README.md`. Run by `test.sh`.
 - **T2 CLI parity.** For each fixture, `outline.tsv` equals `duckeye -T --tsv`, `log.tsv`
-  equals `duckeye -f log --tsv`, `query/text:W/hits` equals `duckeye -s W --blocks`, and each
+  equals `duckeye -f log --tsv`, `dynamic/text:W/hits` equals `duckeye -s W --blocks`, and each
   `doc.FMT` equals `duckeye -t FMT`.
 - **T3 Resolution.** Exact, suffix, part, ambiguous and missing keys, `~2` duplicates, the
   `Response.json` case, kind folder against short form, and a unit named `README`.
@@ -486,19 +486,19 @@ Tests in the repo:
   (error).
 - **T4 Mount safety.** Every write call returns `EROFS`; `find` and `grep -r` over the mount
   see the same entries as over the source; a real file named `x@` wins over a companion;
-  `--no-bin` lists no `bin/` and `query/` still answers; `find` over a companion lists
-  `query/README.md` and no query folder.
+  `--no-bin` lists no `bin/` and `dynamic/` still answers; `find` over a companion lists
+  `dynamic/README.md` and no query folder.
 - **T5 Change.** Edit a source file; the new view shows within 1.1 s; no stale view after.
 - **T6 Concurrency.** A 500-page EPUB build does not delay a warm read of another file by
   more than 10 ms.
 - **T7 Performance.** Section 10 targets, scripted from `bench/measure.py`.
-- **T8 Verbs.** `bin/search W` equals `query/text:W/hits`; `bin/duckdb -c 'FROM outline'` equals `outline.tsv` for each fixture;
+- **T8 Verbs.** `bin/search W` equals `dynamic/text:W/hits`; `bin/duckdb -c 'FROM outline'` equals `outline.tsv` for each fixture;
   `doc/table/KEY.tsv` equals `bin/duckdb -c 'FROM KEY'`; a missing `duckdb` gives exit 127.
 
 Gates before the beta is published (decision D3):
 
 - **G2 Repeat round 10 on the v0.1.0 layout**: hidden companions, folder companions,
-  kind folders, `query/`, `bin/` verbs, `README.md`. Pass: calls and right answers no worse than
+  kind folders, `dynamic/`, `bin/` verbs, `README.md`. Pass: calls and right answers no worse than
   round 10's mount (22 calls, 16/16).
 - **G3 CLI parity changes merged:** `unit` column in `-T --tsv`, stack lines joined in
   `-f log --tsv`, `-s --blocks`.
@@ -517,7 +517,7 @@ G1 is not used again.)
 | Whole-file `ast.FMT` | The source is the raw form; no task in the spike needed it |
 | More `ast` kind folders (`call/`, `try/`, `loop/` ...) | sitting_duck has the classes, but a folder of every call is large and no task needed one; `bin/select .call` covers it |
 | Units in logs (`log/LINE`) | No task needed it; `log.tsv` and `log/level/` answered every log question |
-| Query results as folders of links (`query/kind:fn/` listing one symlink per unit, as SFS did) | `hits` and `units.tsv` answer the same questions; links need a naming rule for keys |
+| Query results as folders of links (`dynamic/kind:fn/` listing one symlink per unit, as SFS did) | `hits` and `units.tsv` answer the same questions; links need a naming rule for keys |
 | More query fields (`time:`, `calls:`, `has:`) | No task needed them; `sel:` covers most |
 | `D/@/bin/duckdb` (a folder as a database) | Needs a choice of how many files to attach; no task needed it |
 | A read-only agent test (the old G1) | Dropped by decision D3; worth running before a claim for agents with no shell |
@@ -544,29 +544,27 @@ Decided:
   panduck's ATTACH views for documents, level and source for logs. The short form
   `MODEL/KEY` also answers (4.4). Each model folder has a `README.md` (4.3).
 - **D2 `bin/` verbs are the interface for shells.** Verbs: `search`, `select`, `duckeye`,
-  `duckdb` (7.3). `bin/search` and `bin/select` are thin wrappers over `query/`.
+  `duckdb` (7.3). `bin/search` and `bin/select` are thin wrappers over `dynamic/`.
 - **D3 One agent gate.** The beta is gated on the round 10 rerun on this layout (G2), not
   on a read-only agent test.
 - **D4 `--bin` / `--no-bin`.** Default `--bin`. `--no-bin` removes `bin/` only.
 - **D5 One query folder.** No `search/` or `select/` in a companion. Queries go in one
-  listed folder, `query/`, with a structured grammar of `field:value` terms (7.1).
-  ("Maybe we can move those to a /dynamic/ or something like /proc", Teague.)
+  listed folder, `dynamic/`, with a structured grammar of `field:value` terms (7.1).
+  ("Maybe we can move those to a /dynamic/ or something like /proc", Teague.) Name
+  `dynamic/` chosen by Teague, 2026-12-10, over `query/` and `q/`.
+- **D6 `type/` stays.** Teague chose `type/` over `class/`, 2026-12-10.
 
-Open, for Teague:
+Known conflict, kept on purpose:
 
-- **Q1 `type/` against sitting_duck's `.type`.** In sitting_duck, `.type` selects type
-  *references* (the `TYPE` kind), and classes are `.class`. So `ast/type/Server` and
-  `bin/select '.type#Server'` mean different things. Options: keep `type/` (it reads well
-  for Rust and Go, where the definitions are types); name it `class/` to match the
-  selector; or keep `type/` and add `.type` handling to the selector in duckeye. This
-  draft keeps `type/`.
-- **Q2 The folder's name.** This draft uses `query/`: it says what the folder does, and an
-  agent that has never seen the mount guesses it. Your `dynamic/` says how it is made,
-  not what it gives; `proc/` suggests processes. Short `q/` saves four characters and
-  costs a guess.
+- **`type/` against sitting_duck's `.type`.** In sitting_duck, `.type` selects type
+  *references* (the `TYPE` kind), and classes are `.class`. So `ast/type/Server` holds
+  what `bin/select '.class#Server'` finds, not what `bin/select '.type#Server'` finds.
+  The `ast/README.md` says so, and `dynamic/kind:type` means the folder, not the selector
+  class. A later change could make duckeye's selector accept `.type` for definitions; that
+  is not in v0.1.0.
 
-(The old question on the default of `--bin` is gone: with `query/` listed under both
-options, an agent with no shell has a way in either way.)
+(No questions are open. The old question on the default of `--bin` went away when
+`dynamic/` became listed under both options.)
 
 ## 16. Release steps (none done)
 

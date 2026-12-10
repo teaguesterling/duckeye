@@ -6,7 +6,10 @@ Status: living draft, 2026-12-10, revised for Teague's decisions of the same day
 is added to section 15 with its date and reason. The interface (section 14) is fixed only
 when the beta is published. Nothing here is released.
 
-duckeyefs mounts a folder read-only through FUSE. Real files pass through unchanged.
+duckeyefs gives each folder duckeye's views in two ways (decision D9). In mount mode it
+mounts a folder read-only through FUSE, and real files pass through unchanged. In linked
+mode one process per user serves the views, and `duckeyefs link` puts a `.@` link into
+each folder of a real project, where the files stay editable (section 3.1).
 Each folder gets one hidden folder, `.@/`, with one companion folder in it for each
 supported file and each subfolder: `.@/F/` for the file `F`, `.@/D/` for the folder `D`
 (decision D8). A companion holds duckeye's views of the file or folder as plain
@@ -56,6 +59,8 @@ Goals:
 
 - A read-only mount that is safe to point any tool at. Each folder's `.@` is a symbolic
   link, so `find`, `grep -r`, `rg`, `fd`, `du` and `tar` do not walk companions (section 3).
+- Companions in the real project folder, from one process per user, with the files still
+  editable (linked mode, section 3.1).
 - One path grammar for every model, in which a path names what it holds, and folder names
   that come from the model's own types (section 4.2).
 - A `README.md` in each companion and each model folder that tells an agent what is there,
@@ -142,6 +147,60 @@ Rules:
 - The `bin/` verbs need a mount that allows exec (no `noexec`) and a shell. `bin/duckeye`
   and `bin/duckdb` are listed only if `duckeye` and `duckdb` are on the `PATH` at mount
   start; the mount log says which are missing.
+
+### 3.1 Linked mode (decision D9)
+
+```sh
+duckeyefs serve [--foreground] [--log FILE] [--cache-mb N] [--max-file-mb N] [--bin | --no-bin] [--hide]
+duckeyefs link [--all] [--no-git-exclude] SRC
+duckeyefs unlink SRC
+duckeyefs status
+```
+
+`serve` starts one companion server per user. It mounts `$XDG_RUNTIME_DIR/duckeyefs`
+(`/run/user/UID/duckeyefs`); it is an error if `XDG_RUNTIME_DIR` is not set. The server
+holds no copy of any real file. It answers only companion paths, by absolute path:
+
+```
+/run/user/1000/duckeyefs/home/teague/proj/docs/.@/installation.md/outline.tsv
+```
+
+`link SRC` walks `SRC` and writes, in each folder `P`, a real symbolic link
+`P/.@ -> $XDG_RUNTIME_DIR/duckeyefs/ABS/P/.@`. After that, `SRC/docs/.@/installation.md/doc/sec/...`
+works in the real folder, and every path in sections 4 to 8 is the same as in mount mode.
+
+Rules:
+
+- The real files are not touched and stay writable. Editors, builds and Git work as
+  before. Only the companion views go through FUSE; real reads and writes do not.
+- In the server's tree, each folder name answers a lookup but is not listed. A folder lists
+  only `.@`, and the root lists only `README.md`. So no walk of
+  `$XDG_RUNTIME_DIR/duckeyefs` goes through the file system. `.@` lists and answers as in
+  section 3, with the same `.@/.@/` rule for `SRC`'s own views.
+- `link` makes a `.@` only where the folder has no entry named `.@`. It never replaces a
+  file, a folder or a link that is not its own. Run again, it adds links for new folders
+  and changes nothing else. It does not follow links, skips `.git`, and skips folders that
+  Git ignores (`target/`, `node_modules/`); `--all` links those too. It reports folders
+  that it cannot write and goes on.
+- When `SRC` is in a Git work tree, `link` adds the line `.@` to that repository's
+  `.git/info/exclude` if it is not there, and prints that it did. That file is local and is
+  never committed. `--no-git-exclude` skips this.
+- `unlink SRC` removes only links named `.@` whose target is under
+  `$XDG_RUNTIME_DIR/duckeyefs`. It leaves the exclude line.
+- New folders get a link when `link` runs again. There is no watcher in v0.1.0.
+- When the server is not running, each link points at nothing: `cat .@/F/outline.tsv`
+  gives `No such file or directory` and real files work as usual. `status` says whether
+  the server runs and lists linked folders it knows of.
+- The links are absolute. A container or remote host that sees only the project sees
+  broken links; use mount mode there.
+- `find`, `grep -r`, `rg`, `du` and `tar` skip each `.@` as in section 3 (tested
+  2026-12-10 on a real folder with a link to a FUSE server: `grep -r` skipped it, `cat`
+  through it worked, and the file stayed editable).
+- Security: `serve` runs as the user and refuses to run as root. It mounts without
+  `allow_other`, so only that user reaches it. It opens each source file with the user's
+  own rights, so it shows nothing the user cannot already read. It refuses lookups under
+  its own mount point, `/proc`, `/sys` and `/dev`. `bin/` and `dynamic/` behave as in
+  section 11.
 
 ## 4. Path grammar
 
@@ -607,15 +666,27 @@ Tests in the repo:
   `doc/table/KEY.tsv` equals `bin/duckdb -c 'FROM KEY'`; `data.tsv` equals
   `bin/duckdb -c 'FROM data'`; a missing `duckdb` gives exit 127.
 
+- **T9 Linked mode.** On each fixture tree: every view under `SRC/X/.@/` after `link`
+  has the same bytes as the same path under a mount of `SRC`; `link` twice changes
+  nothing; `link` never replaces a real `.@` (file, folder or foreign link); `unlink`
+  removes only its own links; Git-ignored folders get no link without `--all`; the
+  exclude line is added once; `git status` shows no `.@`; a stopped server gives
+  `No such file or directory` and real files still read and write; `serve` refuses root;
+  the server's root and folders list nothing but `README.md` and `.@`; `find`,
+  `grep -r` and `rg --hidden` over `SRC` build no view.
+
 Gates before the beta is published (decision D3):
 
-- **G2 Repeat round 10 on the v0.1.0 layout**: `.@/` folders, folder companions,
-  kind folders, `dynamic/`, `bin/` verbs, `README.md`. Pass: calls and right answers no worse than
-  round 10's mount (22 calls, 16/16).
+- **G2 Repeat round 10 on the v0.1.0 layout, in linked mode**: the agent works in the real
+  project folder after `duckeyefs link`, with `.@` links, folder companions, kind folders,
+  `dynamic/`, `bin/` verbs, `README.md`. Pass: calls and right answers no worse than round
+  10's mount (22 calls, 16/16). The 2026-12-10 pass (16/16 in 19 calls) was on the spike's
+  layout and does not carry over. Mount mode needs no second run, because T9 shows that
+  both modes give the same bytes for every view.
 - **G3 CLI parity changes merged:** `unit` column in `-T --tsv`, stack lines joined in
   `-f log --tsv`, `-s --blocks`, and `duckeye-core` opens `.yaml` and `.yml` as data with
   `read_yaml` (today `reader.rs` gives them sitting_duck's `yaml` language).
-- **G4** T1 to T8 pass in CI on Linux.
+- **G4** T1 to T9 pass in CI on Linux.
 - **G5** Teague says yes to publishing. Given 2026-12-10 ("Publish when ready"), on condition
   that G2 to G4 pass. Before anything goes out, he sees what is published and where, and
   confirms that step.
@@ -645,10 +716,12 @@ G1 is not used again.)
 | `F@.ext` short names | Not listed, so no glob matches them; a second name for each view; an agent cannot find them |
 | `F@/` beside the file, or a `🦆` name | Replaced by `.@/` (decision D8): `F@/` could not be listed without every tool walking it, and `🦆` is hard to type and costs agents more tokens per path |
 | Writing through the mount | Out of scope |
+| A watcher that links new folders, and a systemd user unit for `serve` | `link` again does the first; a unit file is a packaging choice |
+| A mirror of `/`, or a mount over the source (13.1 B and C) | Every file operation, or every write, would go through the daemon |
 | macOS (macFUSE, FUSE-T) and Windows (WinFsp) | Linux first |
 | Search ranking (`-R`) and natural language (`-F`) | They call a network service |
 
-### 13.1 Later: one process for every folder (proposal)
+### 13.1 One process for every folder: options compared
 
 Teague asked on 2026-12-10 for one `duckeyefs` process that serves every folder and puts
 `.@` in each. v0.1.0 already serves every folder under `SRC` from one process, but only
@@ -662,16 +735,16 @@ scratch fuser 0.15.1 mount used for section 3.
 | C. Mount over the source | `duckeyefs --over SRC`: the daemon opens `SRC` before it mounts on `SRC` | Tested: the daemon still reads the hidden source through the open folder. But the folder is read-only while mounted, so editors and builds there fail. Usable only with a write passthrough, which is outside v0.1.0 (section 2) |
 | D. Linked companions | One companion-only daemon per user at `$XDG_RUNTIME_DIR/duckeyefs/ABS/PATH/`; `duckeyefs link SRC` writes a real `.@` link in each folder of `SRC` to that folder's companions; `duckeyefs unlink SRC` removes them | Tested in a real folder: `grep -r` skips `.@`, `cat docs/.@/a.rs/outline.tsv` works, the files stay editable, and a stopped daemon leaves the link dangling (`No such file or directory`). It writes one link per folder into the user's tree; new folders need `link` again or a watcher; Git shows `.@` as untracked unless `.@` is in an exclude file; a container that mounts only the project sees dangling links |
 
-Proposal: keep A for v0.1.0. D gives `.@` in every real folder from one process at the
+Decided (D9): A and D are both in v0.1.0. D gives `.@` in every real folder from one process at the
 lowest cost, because only the companion views go through FUSE; the source keeps native
 reads and writes, needs no passthrough and no mirror of `/`. B and C put every file
 operation, or every write, behind the daemon to get the same result. D needs its own
 spike: `link`, `unlink`, a watcher for new folders, Git excludes, and T4's tool checks on
-linked folders. Not decided; Teague's answer goes in section 15.
+linked folders. These are now section 3.1 and T9. B and C stay out.
 
 ## 14. Versioning
 
-The path grammar (section 4), the kind folder names (4.2), the table columns (section 6),
+The commands and options (sections 3 and 3.1), the link target form, the path grammar (section 4), the kind folder names (4.2), the table columns (section 6),
 the query grammar and the verbs (section 7) and the error table (section 8) are the
 interface. In 0.x, a minor
 version may change them and must say so in the change log. A patch may not.
@@ -713,6 +786,15 @@ Decided:
   gives. A relative link into `.__duckeye/` resolved in both. Tool behaviour tested on a FUSE
   mount. The store was first named `.@@`; renamed to `.__duckeye` ("Maybe we should use
   .__duckeye/ instead of .@@", Teague, 20:54), so `ls -l` and `realpath` name the tool.
+
+- **D9 Linked mode in the beta.** "Is there a better way ... a single duckeyefs process that
+  could handle every folder and also put .@ in each folder" (Teague, 20:51), then "Add
+  links to the beta" (20:55), over keeping it for v0.2. Section 3.1 and T9; G2 runs in
+  linked mode. The absolute target is his 20:48 idea in a form that works: the server
+  lives at `$XDG_RUNTIME_DIR/duckeyefs` because `/run` is owned by root. In linked mode
+  each folder's `.@` sits under that folder's own path in the server, so a folder's
+  companion list and its own views do not collide and no `%2F` key is needed. Mount mode
+  keeps relative links into `.__duckeye/` for containers.
 
 Known conflict, kept on purpose:
 

@@ -947,6 +947,42 @@ fn build_ast(db: &Connection, path: &str, lang: &str) -> Result<Comp, String> {
             c.hidden.insert(format!("{p}{ext}"), raw.into_bytes());
         }
     }
+    // A type view starts with a count of its fields, so a reader need not count lines.
+    for i in 0..c.units.len() {
+        if c.units[i].kind != "type" {
+            continue;
+        }
+        let fields: Vec<String> = c
+            .units
+            .iter()
+            .filter(|u| u.parent == Some(i) && u.kind == "var")
+            .map(|u| u.name.rsplit('.').next().unwrap_or(&u.name).to_string())
+            .collect();
+        if fields.is_empty() {
+            continue;
+        }
+        let u = &c.units[i];
+        let head = format!(
+            "# {}: {}, lines {}-{}, {} field{}: {}\n",
+            u.key,
+            u.okind,
+            u.start.unwrap_or(0),
+            u.end.unwrap_or(0),
+            fields.len(),
+            if fields.len() == 1 { "" } else { "s" },
+            fields.join(", ")
+        );
+        let p = format!("ast/type/{}", u.key);
+        if let Some(body) = c.files.get_mut(&p) {
+            let mut b = head.clone().into_bytes();
+            b.extend_from_slice(body);
+            *body = b;
+        }
+        if let Some(md) = c.hidden.get_mut(&format!("{p}.md")) {
+            let t = String::from_utf8_lossy(md).replacen(&format!("lines {}", u.start.unwrap_or(0)), &format!("{} fields: {}. Lines {}", fields.len(), fields.join(", "), u.start.unwrap_or(0)), 1);
+            *md = t.into_bytes();
+        }
+    }
     // imports.tsv
     if let Ok((_, rows)) = query(
         db,
@@ -1482,7 +1518,17 @@ fn resolve(c: &Comp, kind: Option<&str>, key: &str) -> Vec<usize> {
         return suf;
     }
     let lo = key.to_lowercase();
-    pool.iter().copied().filter(|&i| c.units[i].key.to_lowercase().contains(&lo)).collect()
+    let part: Vec<usize> = pool.iter().copied().filter(|&i| c.units[i].key.to_lowercase().contains(&lo)).collect();
+    if !part.is_empty() {
+        return part;
+    }
+    // Last try: letters and digits only, so a guess such as `rc<t>,-the-reference` finds `rct-the-reference-...`.
+    let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect::<String>();
+    let want = bare(key);
+    if want.len() < 3 {
+        return Vec::new();
+    }
+    pool.iter().copied().filter(|&i| bare(&c.units[i].key).contains(&want)).collect()
 }
 
 fn match_list(c: &Comp, key: &str, hits: &[usize]) -> Vec<u8> {

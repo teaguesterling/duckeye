@@ -603,6 +603,34 @@ formulas with no stored value).
    not found"; it could say "run `duckeye --init`".
 7. **A field count in type views** (G2, 3.8). See above.
 
+#### Round 11b: G2 fix and rerun
+
+Teague chose to fix and rerun. Two changes, then the 16 round 10 questions again, one fresh agent each:
+
+- **A field count in type views.** `ast/type/AppState` now starts with
+  `# AppState: struct, lines 32-51, 9 fields: conn, last, ...`. The `.md` view says the same.
+- **Prompt MOUNT-D** (in `bench/round11/arms.txt`): the round 10 wording with three facts added. It names
+  `ast/type/<Name>` and says its first line counts the fields, gives method keys as `Type.name`, and says
+  the first words of a heading are enough for `doc/sec/<slug>`.
+
+| Arm | Right | Calls | Time, summed |
+|---|---|---|---|
+| Round 10 mount (the bar) | 16 / 16 | 22 | 81.7 s |
+| Round 11 mount C | 15.5 / 16 | 24 | 68.7 s |
+| **Round 11b mount D** | **16 / 16** | **23** | **74.8 s** |
+
+- **Right answers: fixed.** The AppState agent read the count from the type view's first line.
+- **Calls: one over the bar.** 5.6 guessed `doc/sec/rc<t>,-the-reference`, which missed, because the key
+  drops the `<` and `>` (`rct-the-reference-...`). After the run, a last-try match on letters and digits
+  only was added to key lookup, so that guess now opens the section. It was not rerun, so 22 is likely
+  but not measured. 3.5 (3 calls) is a search across files with no name to guess, the same as round 10's 2
+  give or take one.
+- **Tokens are not compared.** The agent wrapper for 11b was not the same text as round 10's, and every
+  one-call answer cost about 1.5k more, including the minimum. Content tokens were 113,433 (results in
+  `bench/round11/results-rerun.tsv`).
+- **One run each.** A one-call difference on 16 single runs is within noise; round 10 and round 11 C
+  differ by 2 on the same layout ideas.
+
 ## Limits of this spike
 
 - extensions.duckdb.org and community-extensions.duckdb.org are blocked from this

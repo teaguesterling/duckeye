@@ -202,7 +202,10 @@ Rules:
   its own mount point, `/proc`, `/sys` and `/dev`. `bin/` and `dynamic/` behave as in
   section 11.
 
-#### From the duckeye CLI (decision D10)
+#### From the duckeye CLI (decision D10, open)
+
+Open: flags on `duckeye`, as below, or a separate tool ("Or should that be a separate
+tool", Teague, 21:14). The spike thread answers him; this part changes with his answer.
 
 ```sh
 duckeye --mount [DIR]      # DIR defaults to .
@@ -828,7 +831,8 @@ Decided:
   (Teague, 21:14). In v0.1.0: `--mount`, `--unmount` and the optional `eyesup` (section
   3.1). Later: `--mount-standalone`, `--mount-shared` (section 13). Open: `--mount` writes
   links and does not mount over `DIR`, so the name may surprise someone who knows FUSE;
-  the help text says what it does.
+  the help text says what it does. Also open: flags on `duckeye` or a separate tool
+  (Teague, 21:14, "Or should that be a separate tool").
 
 Known conflict, kept on purpose:
 

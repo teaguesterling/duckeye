@@ -3030,9 +3030,24 @@ CREATE OR REPLACE TEMP TABLE __sel AS
    AND p.node_id < m.node_id AND m.node_id <= p.node_id + p.descendant_count
   QUALIFY p.node_id = max(p.node_id) OVER (PARTITION BY m.file_path, m.node_id); "
       fi
+      # The outline gets more than the matches: the file's root row, so a body is cut
+      # as whole lines and its first line keeps its indent (#14), and the comment and
+      # annotation rows plus each match's parent, so sitting_duck can start the body at
+      # the doc comments and decorators above it (the duckeyefs spike: -Q on a Rust
+      # const lost its /// docs). None of these rows is a definition, so the outline
+      # still holds exactly the matches. A parent that IS a definition stays out.
+      premacro+="CREATE OR REPLACE TEMP TABLE __seldoc AS
+  SELECT * FROM __sel
+  UNION ALL
+  SELECT a.* FROM __ast a
+  WHERE (a.depth = 0 OR is_comment(a.semantic_type) OR is_annotation(a.semantic_type)
+         OR (a.node_id IN (SELECT s.parent_id FROM __sel s WHERE s.file_path = a.file_path)
+             AND NOT (is_definition(a.semantic_type) AND is_construct(a.flags)
+                      AND coalesce(a.name, '') <> '')))
+    AND NOT EXISTS (SELECT 1 FROM __sel s WHERE s.file_path = a.file_path AND s.node_id = a.node_id); "
       doc="SELECT CASE
   WHEN (SELECT coalesce(bool_and(is_definition(semantic_type) AND is_construct(flags) AND name IS NOT NULL), true) FROM __sel)
-  THEN (SELECT list(block) FROM ast_to_blocks_from('__sel'))
+  THEN (SELECT list(block) FROM ast_to_blocks_from('__seldoc'))
   ELSE (SELECT flatten(list(duckeye_code_at(s.language, $stmt_text, s.start_line)
                             ORDER BY s.file_path, s.start_line, s.node_id))
         FROM __sel s JOIN (SELECT file_path, peek FROM __ast WHERE depth = 0) r ON r.file_path = s.file_path

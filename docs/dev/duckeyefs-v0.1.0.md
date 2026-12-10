@@ -54,10 +54,9 @@ reads.
 
 Goals:
 
-- A read-only mount that is safe to point any tool at. Companion folders list nothing at
-  their top (section 3), so `grep -r`,
-  `find` and backup tools see the real tree, one `.@/` per folder and empty folders in it,
-  and build nothing.
+- A read-only mount that is safe to point any tool at. Companions are in one `.@/` folder
+  per folder, which `rg`, `fd`, `ls` and Glob tools skip; `--hide` makes them empty to
+  `find` and `grep -r` as well (section 3).
 - One path grammar for every model, in which a path names what it holds, and folder names
   that come from the model's own types (section 4.2).
 - A `README.md` in each companion and each model folder that tells an agent what is there,
@@ -86,7 +85,7 @@ duckeyefs [OPTIONS] SOURCE MOUNTPOINT
 | Option | Meaning | Default |
 |---|---|---|
 | `--bin` / `--no-bin` | With `--bin`, each companion has a `bin/` folder of verbs (section 7.3). With `--no-bin`, there is no `bin/`. `dynamic/` is the same under both. | `--bin` |
-| `--show` | Companion folders list their views (for people; `find` and `grep -r` then build every view) | off |
+| `--hide` | Companion folders list nothing at their top; every view still answers a read by name. For trees that a tool walks whole (backup, indexers, `grep -r` in scripts) | off |
 | `--cache-mb N` | Upper limit for built views in memory; least recently used views go first | 256 |
 | `--max-file-mb N` | Larger files get a companion with `error.txt` only | 64 |
 | `--log FILE` | Write a line per build and per error | none |
@@ -102,11 +101,19 @@ Rules:
 - `P/.@/` lists one folder for each file in `P` whose type duckeye supports (section 5)
   and one for each subfolder of `P`, by the child's own name: `P/.@/server.go/`,
   `P/.@/docs/`. It lists nothing else. Names starting with `.` are left out.
-- A companion folder lists nothing at its top, unless `--show` is given. Every view in it
-  answers a read by name, and everything below its top (kind folders, `dynamic/`, `bin/`)
-  lists as usual. So `find` and `grep -r` see one empty folder per file and build nothing,
-  and a shell glob still works: bash checks a fixed last part such as `outline.tsv` by
-  name, which was tested with folders that could not be listed.
+- A companion folder lists its views like any folder: `ls .@/server.go/` shows
+  `README.md`, the tables, the model folder, `dynamic/` and `bin/`. Listing a companion's
+  top needs no parse; listing a kind folder needs the file's outline (one parse); a view is
+  rendered only when it is read.
+- `find` and `grep -r` do not skip folders whose names start with `.`, so they walk `.@/`.
+  `find` over the tree parses every supported file once. `grep -r` also renders every
+  bare view it reads, and finds a match once in the source and again in each view that
+  holds it (the outline, the unit, `doc.md`). Each `README.md` says to use `rg`, or
+  `grep -r --exclude-dir=.@`, for a search of the real files.
+- With `--hide`, a companion lists nothing at its top, so `find` and `grep -r` see one
+  empty folder per file and build nothing. A shell glob still works either way: bash
+  checks a fixed last part such as `outline.tsv` by name, which was tested with folders
+  that could not be listed.
 - A folder's own views (its folder tables, `dynamic/`, `bin/`) are in its parent's `.@/`:
   `.@/docs/outline.tsv`. The mount root has no parent, so its own companion is
   `.@/.@/`. So no file name can collide with a view name: a file named `README.md` has the
@@ -529,7 +536,8 @@ v0.1.0. Targets are p95 unless the row says otherwise.
 | `bin/search` warm, process and `sh` included | not measured | under 10 ms |
 | First build of a file under 100 KB | 19 ms median, 149 ms for 82 KB | under 250 ms |
 | First build of a 500-page EPUB | 1.4 s | under 3 s |
-| `grep -r` over the mount, without `--show`, against the source | 15 ms against 5 ms | under 4 times the source |
+| `grep -r` over the mount with `--hide`, against the source | 15 ms against 5 ms (companions hidden) | under 4 times the source |
+| `find` over the mount, 64 files, cold (one parse per file) | not measured | under 3 s |
 | Folder `outline.tsv`, 47 files, cold | 1.2 s (CLI `-T --tsv`) | under 2 s |
 | `data.tsv` of a 10 MB CSV, cold, to the last byte | not measured | under 1 s |
 | Memory after all views of 64 files are built | 199 MB | under `--cache-mb` (256 MB) |
@@ -569,9 +577,10 @@ Tests in the repo:
   `Response.json` case, kind folder against short form, and a unit named `README`.
   Query terms: each field, term order, `%2F` and `%25`, a bare word (error), a bad selector
   (error).
-- **T4 Mount safety.** Every write call returns `EROFS`; `find` and `grep -r` over the mount
-  see the source's entries plus one `.@/` per folder and one empty folder per companion,
-  and build no view; `rg --files` sees the source's entries only; `cat .@/*.rs/outline.tsv`
+- **T4 Mount safety.** Every write call returns `EROFS`; `rg --files` sees the source's
+  entries only; `find` lists every companion's views and renders none; `grep -r` over the
+  fixtures finishes and `grep -r --exclude-dir=.@` equals `grep -r` over the source; with
+  `--hide`, `find` and `grep -r` see one empty folder per companion and build nothing; `cat .@/*.rs/outline.tsv`
   in bash reads every Rust file's outline; a real `.@` in the source wins; a file named
   `README.md` and the folder's `README.md` do not collide; `--no-bin` lists no `bin/` and
   `dynamic/` still answers; `find` inside a companion lists `dynamic/README.md` and no
@@ -657,8 +666,11 @@ Decided:
   `dynamic/` gets no new field for data.
 - **D8 One `.@/` folder per folder.** "Should we show the files? ... Maybe `.@/my-file/outline.md`
   instead of `my-file@/outline.md`", then "Switch to .@/" (Teague, 2026-12-10). `.@/` is
-  listed; each companion in it lists nothing at its top; a folder's own views are in its
-  parent's `.@/`, and the mount root's are in `.@/.@/` (section 3).
+  listed; a folder's own views are in its parent's `.@/`, and the mount root's are in
+  `.@/.@/` (section 3). Changed the same day: companions list their views by default ("The
+  .@/ lists nothing seems like an unnecessary limitation now", Teague, 20:45). `--hide`
+  replaces `--show` and gives the empty listing. Cost: a `find` or `grep -r` walk of the
+  tree now parses every file, and `grep -r` repeats matches from the views.
 
 Known conflict, kept on purpose:
 

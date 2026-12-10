@@ -644,8 +644,8 @@ mount, one fresh agent each. Results in `bench/round11/results-rerun2.tsv`.
 
 - **G2 passes:** 16 of 16 right in 19 calls, against 22.
 - **The key fix was not what saved the calls.** The Rc agent (5.6) used `bin/search strong_count` this
-  time, not a section key. The 4 calls saved were 3.5 (3 to 1), 3.8 (2 to 1), 5.6 (2 to 1) and 3.1 to 3.4
-  unchanged; the same prompt on the same files gave 23 and then 19. That spread is noise.
+  time, not a section key. The 4 calls saved were 3.5 (3 to 1), 3.8 (2 to 1) and 5.6 (2 to 1).
+  The same prompt on the same files gave 23 and then 19. That spread is noise.
 - **Time and tokens are not a fair comparison.** All 16 ran at once and each took about 7 s even for one
   call, against 3 to 5 s in 11b, so the machine was busier. 3.5 read a 12.7k search result in one call
   where 11b read less over three.

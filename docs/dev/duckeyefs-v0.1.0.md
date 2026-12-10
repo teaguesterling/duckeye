@@ -202,10 +202,12 @@ Rules:
   its own mount point, `/proc`, `/sys` and `/dev`. `bin/` and `dynamic/` behave as in
   section 11.
 
-#### From the duckeye CLI (decision D10, open)
+#### From the duckeye CLI (decision D10)
 
-Open: flags on `duckeye`, as below, or a separate tool ("Or should that be a separate
-tool", Teague, 21:14). The spike thread answers him; this part changes with his answer.
+duckeyefs is a separate program in the duckeye repo ("Separate, same repo", Teague,
+21:50). It has its own binary and its own tag, and `install.sh` installs it only when
+asked. `duckeye` itself does not depend on FUSE or on the server, so its macOS and Windows
+builds do not change: `--mount` and `--unmount` only call the `duckeyefs` binary.
 
 ```sh
 duckeye --mount [DIR]      # DIR defaults to .
@@ -832,8 +834,11 @@ Decided:
   (Teague, 21:14). In v0.1.0: `--mount`, `--unmount` and the optional `eyesup` (section
   3.1). Later: `--mount-standalone`, `--mount-shared` (section 13). Open: `--mount` writes
   links and does not mount over `DIR`, so the name may surprise someone who knows FUSE;
-  the help text says what it does. Also open: flags on `duckeye` or a separate tool
-  (Teague, 21:14, "Or should that be a separate tool").
+  the help text says what it does. Decided: duckeyefs is a separate program in the
+  duckeye repo, with its own binary and tag; `duckeye --mount` and `--unmount` are the
+  way in from the CLI ("Separate, same repo", Teague, 21:50, in answer to "Or should that
+  be a separate tool", 21:14). Today duckeyefs builds its views with its own DuckDB code,
+  not with `duckeye-core`; release step 1 moves it.
 
 Known conflict, kept on purpose:
 
@@ -847,11 +852,15 @@ Known conflict, kept on purpose:
 (No questions are open. The old question on the default of `--bin` went away when
 `dynamic/` became listed under both options.)
 
-## 16. Release steps (none done)
+## 16. Release steps (none released)
 
-1. Move `prototypes/duckeyefs` to `crates/duckeyefs` on `duckeye-core`.
+1. Move `prototypes/duckeyefs` to `crates/duckeyefs` on `duckeye-core`, as its own binary
+   (D10). Not done: PR #86 keeps it in `prototypes/` with its own DuckDB code.
 2. Build sections 3 to 8, mount mode and linked mode (3.1), and `duckeye --mount`,
    `--unmount` and the optional `eyesup` in the CLI and `install.sh`; pass T1 to T9.
-3. Run G2; record results in `docs/dev/duckeyefs-results.md`.
+   Built on branches, not merged: PR #86 (duckeyefs, 73 tests pass, T2 waits on PR #85)
+   and PR #87 (`duckeye --mount`, `install.sh`).
+3. Run G2; record results in `docs/dev/duckeyefs-results.md`. G2 in linked mode passed
+   on the PR #86 branch: 16 of 16 in 21 calls, limit 22.
 4. Merge the CLI changes in G3.
 5. Tag `duckeyefs-v0.1.0-beta.1` and publish, only on Teague's yes (G5).

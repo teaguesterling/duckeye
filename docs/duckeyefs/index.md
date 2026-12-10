@@ -1,0 +1,48 @@
+# duckeyefs (beta)
+
+!!! warning "Beta, Linux only"
+    duckeyefs v0.1.0 is a beta. Paths and options can change in a minor version until
+    1.0; the change log names each change.
+
+duckeyefs shows duckeye's views of your files as plain files. Each folder gets a hidden
+entry, `.@`. In it, each document, source file, log and data file has a folder of views:
+an outline, each section, each function, each table, each column. Any tool that reads
+files can use them: `ls`, `cat`, shell globs, editors and coding agents.
+
+```sh
+cat docs/.@/installation.md/outline.tsv                  # one row per section
+cat docs/.@/installation.md/doc/sec/installer-options.md # one section
+cat .@/server.go/ast/fn/conn.serve.md                    # one function, with its code
+cat .@/users.csv/data/col/email                          # one column
+cat .@/*.rs/outline.tsv                                  # every Rust file's outline
+```
+
+duckeyefs runs the same SQL as the `duckeye` CLI on the same core, so its tables have the
+CLI's columns, and a pipeline works on either.
+
+## Two modes
+
+| Mode | Command | Use it for |
+|---|---|---|
+| Linked | `duckeyefs serve`, then `duckeyefs link ~/proj` | Your own projects. `.@` appears in the real folders, and the files stay editable |
+| Mount | `duckeyefs ~/proj ~/mnt/proj` | Containers and remote hosts, or a read-only copy for an agent |
+
+Both modes give the same bytes for every view. See [Modes and safety](modes.md).
+
+## Quick start
+
+```sh
+duckeyefs serve
+duckeyefs link ~/proj
+cd ~/proj
+cat .@/README.md          # what is here, with real paths from your files
+```
+
+Each companion folder has a `README.md` that lists its folders, with two or three real
+paths from that file. An agent that reads it first needs no other documentation.
+
+## Next
+
+- [Paths](paths.md): the folder names, keys and formats.
+- [Queries and verbs](queries.md): `dynamic/` and `bin/`.
+- [Modes and safety](modes.md): linked mode, mount mode, options, what walks skip.

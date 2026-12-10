@@ -23,6 +23,10 @@ $ duckeye -s photosynthesis wikipedia.zim   # search 19M offline articles
 One bash script. No build step and no runtime beyond `duckdb` — every format is a DuckDB
 extension. `pandoc(1)` is not needed.
 
+## duckeyefs (beta): duckeye views as plain files
+
+duckeyefs is a separate program for Linux, in [`prototypes/duckeyefs/`](prototypes/duckeyefs/). It puts a hidden `.@` folder in each folder, with duckeye's views of each file: outlines, sections, functions and columns, so `cat`, `ls` and coding agents can read them. See the [duckeyefs docs](docs/duckeyefs/index.md).
+
 ## Install & Update
 
 Quick install via `curl`:

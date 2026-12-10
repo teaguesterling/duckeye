@@ -1,0 +1,22 @@
+app: shop
+version: 3.2.1
+services:
+  - name: web
+    port: 8080
+    replicas: 3
+    env: {LOG_LEVEL: info}
+  - name: api
+    port: 9000
+    replicas: 4
+    env: {LOG_LEVEL: debug, CACHE: redis}
+  - name: auth
+    port: 8443
+    replicas: 2
+    env: {LOG_LEVEL: warn, TLS: "on"}
+  - name: worker
+    port: 9100
+    replicas: 6
+    env: {LOG_LEVEL: info}
+database:
+  host: db.internal
+  pool: 20

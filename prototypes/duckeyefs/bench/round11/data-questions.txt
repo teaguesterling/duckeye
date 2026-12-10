@@ -1,0 +1,12 @@
+D1 In sales.csv, which rep has the highest revenue in the East region? Revenue per row = qty x unit_price x (1 - discount_pct/100). | Chen Wei (2964.53)
+D2 Which order in sales.csv has a note about invoicing in euros, and what is its date? | 1042, 2026-05-31
+D3 Which order in sales.csv has no unit price? | 1091
+D4 In sales.csv, which order has the largest quantity, and who approved it? | 1078 (qty 500), J. Park
+D5 In inventory.tsv, how many units per case does SKU-027 come in, and is its on-hand stock below its reorder point? | 144; yes, 40 < 120
+D6 In suppliers.csv, which supplier is in Zürich? Give its id. | S04, Huber & Söhne
+D7 In events.parquet, how many distinct users made a purchase from Germany (country DE)? | 10
+D8 What columns does events.parquet have, with their types? | ts TIMESTAMP, user_id BIGINT, event VARCHAR, duration_ms BIGINT, country VARCHAR
+D9 In users.json, which user lives in Lisbon, and what are their tags? | mara.silva (id 17): vip, beta
+D10 In logs.jsonl, how many requests returned HTTP 503, and which path had the most of them? | 38; /api/search (27)
+D11 In config.yaml, which service listens on port 8443, and how many replicas does it run? | auth, 2
+D12 In budget.xlsx, sheet Q2: which department went most over budget, and what is the Q2 total of actual_k? | R&D (+26); 598

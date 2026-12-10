@@ -1,0 +1,17 @@
+q	arm	ok	calls	subtok	ms	note
+3.1	mountD	1	1	7978	3642	
+3.2	mountD	1	2	9626	6917	
+3.3	mountD	1	2	6758	4666	
+3.4	mountD	1	1	6251	3839	
+3.5	mountD	1	3	8873	8836	
+3.6	mountD	1	1	6712	3105	
+3.7	mountD	1	1	6344	3606	
+3.8	mountD	1	2	6857	5467	9 fields, read from the type view header
+5.1	mountD	1	1	6317	4573	
+5.2	mountD	1	2	7165	5891	
+5.3	mountD	1	1	6060	3469	
+5.4	mountD	1	1	6382	3729	
+5.5	mountD	1	1	7264	4064	
+5.6	mountD	1	2	7944	5597	first guess rc<t>,-the-reference missed; fixed after the run
+5.7	mountD	1	1	6169	3440	
+5.8	mountD	1	1	6733	3935	

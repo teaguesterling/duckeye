@@ -202,6 +202,28 @@ Rules:
   its own mount point, `/proc`, `/sys` and `/dev`. `bin/` and `dynamic/` behave as in
   section 11.
 
+#### From the duckeye CLI (decision D10)
+
+```sh
+duckeye --mount [DIR]      # DIR defaults to .
+duckeye --unmount [DIR]
+eyesup [DIR]               # optional alias for duckeye --mount
+eyesup -d [DIR]            # optional alias for duckeye --unmount
+```
+
+- `duckeye --mount DIR` starts `duckeyefs serve` if it is not running, then runs
+  `duckeyefs link DIR`. Run again, it links new folders and changes nothing else.
+- `duckeye --unmount DIR` runs `duckeyefs unlink DIR`. It does not stop the server, which
+  other linked folders may use.
+- Both print what they did: the server state and the number of links added or removed.
+- They need `duckeyefs` on the `PATH`. If it is missing, they say so, with the install
+  line, and exit 127.
+- `eyesup` is a short name that `install.sh` adds only when asked, like the `de`, `dep`
+  and `der` names. `eyesup -d` takes the links out.
+- In v0.1.0, `--mount` means linked mode with the shared per-user server. The names
+  `--mount-shared` (the same, said explicitly) and `--mount-standalone` (a separate
+  duckeyefs process for this folder only) are reserved for a later version (section 13).
+
 ## 4. Path grammar
 
 ```text
@@ -673,7 +695,10 @@ Tests in the repo:
   exclude line is added once; `git status` shows no `.@`; a stopped server gives
   `No such file or directory` and real files still read and write; `serve` refuses root;
   the server's root and folders list nothing but `README.md` and `.@`; `find`,
-  `grep -r` and `rg --hidden` over `SRC` build no view.
+  `grep -r` and `rg --hidden` over `SRC` build no view. `duckeye --mount` starts a
+  stopped server and links; run twice it changes nothing; `duckeye --unmount` removes the
+  links and leaves the server running; with no `duckeyefs` on the `PATH` both exit 127;
+  `eyesup` and `eyesup -d` do the same as `--mount` and `--unmount`.
 
 Gates before the beta is published (decision D3):
 
@@ -716,6 +741,7 @@ G1 is not used again.)
 | `F@.ext` short names | Not listed, so no glob matches them; a second name for each view; an agent cannot find them |
 | `F@/` beside the file, or a `🦆` name | Replaced by `.@/` (decision D8): `F@/` could not be listed without every tool walking it, and `🦆` is hard to type and costs agents more tokens per path |
 | Writing through the mount | Out of scope |
+| `duckeye --mount-standalone` (a separate duckeyefs process for one folder) and `--mount-shared` (the shared server, said explicitly) | Teague, 2026-12-10: "eventually". v0.1.0's `--mount` is the shared form; a standalone process per folder needs its own design for where it mounts and how it stops |
 | A watcher that links new folders, and a systemd user unit for `serve` | `link` again does the first; a unit file is a packaging choice |
 | A mirror of `/`, or a mount over the source (13.1 B and C) | Every file operation, or every write, would go through the daemon |
 | macOS (macFUSE, FUSE-T) and Windows (WinFsp) | Linux first |
@@ -796,6 +822,14 @@ Decided:
   companion list and its own views do not collide and no `%2F` key is needed. Mount mode
   keeps relative links into `.__duckeye/` for containers.
 
+- **D10 `duckeye --mount` and `eyesup`.** "Let's also add a `duckeye --mount [.]` and
+  --unmount option and to set it up... and maybe --mount-standalone and --mount-shared
+  eventually. Lastly, maybe an optional eyesup alias to add or remove directory links"
+  (Teague, 21:14). In v0.1.0: `--mount`, `--unmount` and the optional `eyesup` (section
+  3.1). Later: `--mount-standalone`, `--mount-shared` (section 13). Open: `--mount` writes
+  links and does not mount over `DIR`, so the name may surprise someone who knows FUSE;
+  the help text says what it does.
+
 Known conflict, kept on purpose:
 
 - **`type/` against sitting_duck's `.type`.** In sitting_duck, `.type` selects type
@@ -811,7 +845,8 @@ Known conflict, kept on purpose:
 ## 16. Release steps (none done)
 
 1. Move `prototypes/duckeyefs` to `crates/duckeyefs` on `duckeye-core`.
-2. Build sections 3 to 8, mount mode and linked mode (3.1); pass T1 to T9.
+2. Build sections 3 to 8, mount mode and linked mode (3.1), and `duckeye --mount`,
+   `--unmount` and the optional `eyesup` in the CLI and `install.sh`; pass T1 to T9.
 3. Run G2; record results in `docs/dev/duckeyefs-results.md`.
 4. Merge the CLI changes in G3.
 5. Tag `duckeyefs-v0.1.0-beta.1` and publish, only on Teague's yes (G5).

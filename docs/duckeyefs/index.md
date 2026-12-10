@@ -17,8 +17,12 @@ cat .@/users.csv/data/col/email                          # one column
 cat .@/*.rs/outline.tsv                                  # every Rust file's outline
 ```
 
-duckeyefs runs the same SQL as the `duckeye` CLI on the same core, so its tables have the
-CLI's columns, and a pipeline works on either.
+duckeyefs gives the same tables as the `duckeye` CLI, with the CLI's columns, so a
+pipeline works on either.
+
+duckeyefs is a separate program from `duckeye`, in the same repository, with its own
+release. `duckeye` does not need it. `duckeye --mount` and `duckeye --unmount` call it
+when it is installed.
 
 ## Two modes
 

@@ -18,7 +18,8 @@ eyesup [DIR]               # optional short name for duckeye --mount
 eyesup -d [DIR]            # optional short name for duckeye --unmount
 ```
 
-These command names may change before the beta is released. `install.sh` adds `eyesup` only if you ask. `--mount-standalone` and `--mount-shared`
+These commands only call the `duckeyefs` program, which you install separately. If it is
+missing, they say so and exit with status 127. `install.sh` adds `eyesup` only if you ask. `--mount-standalone` and `--mount-shared`
 are planned for a later version.
 
 `serve` starts one server for your user at `$XDG_RUNTIME_DIR/duckeyefs`

@@ -203,6 +203,38 @@ Things found in duckeye along the way, worth fixing whatever happens to the moun
    an EPUB from the Rust book's raw HTML; 22 of 26 chapters failed a strict parse. Readers
    such as e-book apps are lenient, so real-world EPUBs will hit this.
 
+### Agent A/B, round 4: questions with no word to search for
+
+Teague asked two things after round 3: whether the tasks favoured grep, and whether the
+agents were using the tools well. Round 4 asks four questions that need structure, not a
+search term, and each agent lists every command it ran.
+
+The mount gained `search/WORDS`: `cat 'X@/search/reference+count'` lists the lines that hold
+all the words, each tagged with its section (documents) or innermost definition (code). The
+mount prompt said to search when a word is known and read the outline only for structure.
+
+| Task | File | Plain | Mount | CLI |
+|---|---|---|---|---|
+| chapter with the most headings | rust-book.docx | 3 / 6,000 | 2 / 5,322 | 2 / 5,216 |
+| sections of chapter 15 | rust-book.epub | 3 / 20,838 | 3 / 6,567 | 3 / 7,179 |
+| 3 longest ArgumentParser methods | argparse.py | 2 / 5,723 | 3 / 5,737 | 3 / 6,419 |
+| 3 longest functions | server.go | 1 / 4,809 | 1 / 4,865 | 3 / 5,983 |
+| **Total** | | **9 / 37,370** | **9 / 22,491** | **11 / 24,797** |
+
+All 12 answers were right. What the command lists showed:
+
+- Nobody read a whole outline. Every mount and CLI agent piped the outline into grep or awk.
+  Plain agents did the same with `awk` on the source and got the Go answer in one call.
+- The mount's lead comes almost all from the EPUB task. The plain agent printed the EPUB's
+  `nav.xhtml` (about 15k tokens). Without that task the three arms are within 7%.
+- The CLI agents lost calls to my cheat sheet. It said to always add `-t md`, and
+  `-T -t md` is an error, so 4 of 4 CLI agents spent a call on it. `-T` on code also shows
+  no line numbers, so the Go agent fell back to awk.
+- The mount beat the CLI by 9%. The kill line is 20%.
+
+Two more duckeye fixes from this round: let `-t` go with `-T` (or ignore it), and print line
+ranges in `-T` for code, as the mount's outline does.
+
 ## Limits of this spike
 
 - extensions.duckdb.org and community-extensions.duckdb.org are blocked from this
@@ -217,6 +249,10 @@ Things found in duckeye along the way, worth fixing whatever happens to the moun
 - Single-threaded FUSE session: one slow parse blocks every other request on the mount.
 
 ## Next steps
+
+Round 4 does not change the verdict. On structure questions the mount beat plain tools,
+mostly on one EPUB task, and beat the CLI by 9%, under the 20% line. The useful part of the
+mount is its outline with line ranges, and the CLI can give that with a small change.
 
 1. Stop work on the mount.
 2. Ship a short cheat-sheet form of the duckeye skill, and fix items 2 to 5 in the list

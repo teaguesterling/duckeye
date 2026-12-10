@@ -175,6 +175,7 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<BTreeMap<Strin
         .and_then(|mut s| s.query_row([path], |r| r.get(0)))
         .map_err(|e| e.to_string())?;
     files.insert("as/md".into(), whole.unwrap_or_default().into_bytes());
+    files.insert("search/README".into(), SEARCH_README.as_bytes().to_vec());
     Ok(files)
 }
 
@@ -213,6 +214,7 @@ fn build_code(db: &Connection, path: &str, lang: &str, ext: &str) -> Result<BTre
     let mut outline = String::new();
     let mut used = HashMap::new();
     let mut stack: Vec<String> = Vec::new();
+    let mut defs = String::new();
     for (name, kind, sig, start, end, nest) in rows {
         let nest = nest.max(0) as usize;
         if !worth_a_file(&kind, nest) {
@@ -226,6 +228,7 @@ fn build_code(db: &Connection, path: &str, lang: &str, ext: &str) -> Result<BTre
         let mut body = lines.get(a..b).unwrap_or(&[]).join("\n");
         body.push('\n');
         files.insert(format!("functions/{file}"), body.into_bytes());
+        defs += &format!("{qual}\t{start}\t{end}\n");
         let short = kind.replace("_definition", "").replace("_declaration", "").replace("_item", "");
         if compact() {
             let sig: String = sig.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
@@ -240,7 +243,78 @@ fn build_code(db: &Connection, path: &str, lang: &str, ext: &str) -> Result<BTre
         outline = format!("Open functions/<first word of a line>{ext} for that definition's source.\n{outline}");
     }
     files.insert("outline.md".into(), outline.into_bytes());
+    files.insert("search/README".into(), SEARCH_README.as_bytes().to_vec());
+    files.insert("search/.defs".into(), defs.into_bytes());
+    files.insert("search/.src".into(), text.into_bytes());
     Ok(files)
+}
+
+const SEARCH_README: &str = "cat search/WORDS (words joined by +, any case) lists each line that holds all the words, \
+with the section or definition it is in. Example: cat 'search/reference+count'\n";
+const SEARCH_MAX: usize = 60;
+
+/// `search/<words>`: the lines that hold every word, each tagged with the section (documents)
+/// or the innermost definition (code) it sits in, so one read finds and places the matches.
+fn search(files: &BTreeMap<String, Vec<u8>>, q: &str) -> Vec<u8> {
+    let words: Vec<String> = q.split(['+', ' ']).filter(|w| !w.is_empty()).map(|w| w.to_lowercase()).collect();
+    if words.is_empty() {
+        return SEARCH_README.as_bytes().to_vec();
+    }
+    let hit = |l: &str| {
+        let l = l.to_lowercase();
+        words.iter().all(|w| l.contains(w.as_str()))
+    };
+    let clip = |l: &str| -> String { l.trim().chars().take(160).collect() };
+    let mut out: Vec<String> = Vec::new();
+    if let Some(src) = files.get("search/.src") {
+        let src = String::from_utf8_lossy(src);
+        let defs: Vec<(String, usize, usize)> = String::from_utf8_lossy(files.get("search/.defs").map(|v| v.as_slice()).unwrap_or(b""))
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split('\t');
+                Some((it.next()?.to_string(), it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            })
+            .collect();
+        for (i, l) in src.lines().enumerate() {
+            let n = i + 1;
+            if hit(l) {
+                let inner = defs.iter().filter(|(_, a, z)| *a <= n && n <= *z).min_by_key(|(_, a, z)| z - a);
+                let at = inner.map(|(q, _, _)| q.as_str()).unwrap_or("(top level)");
+                out.push(format!("L{n} {at}: {}", clip(l)));
+            }
+        }
+    } else {
+        for (k, v) in files.range("sections/".to_string()..) {
+            let Some(id) = k.strip_prefix("sections/") else { break };
+            let text = String::from_utf8_lossy(v);
+            let mut lines = text.lines();
+            let title = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim_start_matches('#').trim().split(" {#").next().unwrap_or("").to_string();
+            let mut fence = false;
+            let mut first = true;
+            for l in lines.by_ref() {
+                if l.trim_start().starts_with("```") {
+                    fence = !fence;
+                }
+                if !fence && l.starts_with('#') {
+                    if first {
+                        first = false;
+                    } else {
+                        break;
+                    }
+                }
+                if hit(l) {
+                    out.push(format!("{} {}: {}", id.trim_end_matches(".md"), title.chars().take(50).collect::<String>(), clip(l)));
+                }
+            }
+        }
+    }
+    let total = out.len();
+    out.truncate(SEARCH_MAX);
+    let mut s = if total == 0 { "no matches\n".to_string() } else { out.join("\n") + "\n" };
+    if total > SEARCH_MAX {
+        s += &format!("... {} more; add a word to narrow it\n", total - SEARCH_MAX);
+    }
+    s.into_bytes()
 }
 
 struct DuckeyeFs {
@@ -299,6 +373,19 @@ impl DuckeyeFs {
         self.views.get(rel)
     }
 
+    /// Views, with `search/<words>` made on first use.
+    fn view(&mut self, rel: &Path, p: &str) -> Option<&Views> {
+        self.ensure(rel)?;
+        let v = self.views.get_mut(rel)?;
+        if let Some(q) = p.strip_prefix("search/") {
+            if !q.contains('/') && !v.files.contains_key(p) {
+                let b = search(&v.files, q);
+                v.files.insert(p.to_string(), b);
+            }
+        }
+        self.views.get(rel)
+    }
+
     fn attr_real(&self, ino: u64, md: &fs::Metadata) -> FileAttr {
         let kind = if md.is_dir() { FileType::Directory } else { FileType::RegularFile };
         FileAttr {
@@ -349,7 +436,7 @@ impl DuckeyeFs {
             }
             Node::View(rel, p) => {
                 let m = fs::metadata(self.abs(rel)).ok()?.modified().ok()?;
-                let v = self.ensure(rel)?;
+                let v = self.view(rel, p)?;
                 if let Some(b) = v.files.get(p) {
                     let len = b.len() as u64;
                     Some(self.attr_view(ino, false, len, m))
@@ -400,7 +487,7 @@ impl Filesystem for DuckeyeFs {
                     Err(e) => reply.error(e.raw_os_error().unwrap_or(libc::EIO)),
                 }
             }
-            Node::View(rel, p) => match self.ensure(&rel).and_then(|v| v.files.get(&p)) {
+            Node::View(rel, p) => match self.view(&rel, &p).and_then(|v| v.files.get(&p)) {
                 Some(b) => {
                     let a = (offset as usize).min(b.len());
                     let z = (a + size as usize).min(b.len());

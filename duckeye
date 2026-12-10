@@ -394,7 +394,8 @@ EOF
 # bind only when query() runs, so only the extensions of the chosen path must be loaded.
 # MEASURED on v2.0.1: a table macro FROM query(f(args)) runs SQL that f built, when the
 # arguments are constants; query() takes one SELECT, so LOAD stays outside.
-# Scope today: a markdown, HTML or DOCX file, read whole, written as any -t format. This is the first
+# Scope today: a markdown, HTML or panduck block-reader file (docx odt epub org tex rtf
+# textile mediawiki), read whole, written as any -t format. This is the first
 # path of the script moved into SQL (Teague, 2026-12-09: "SQL macros").
 #   duckeye_exts(path, fmt)  the extensions the run needs, in LOAD order (base first)
 #   duckeye_sql(path, fmt)   the statement; NULL when the planner does not cover the path
@@ -404,9 +405,16 @@ CREATE OR REPLACE MACRO duckeye_sqlq(s) AS replace(s, '''', '''''');
 CREATE OR REPLACE MACRO duckeye_reader(path) AS CASE
   WHEN lower(path) LIKE '%.md' OR lower(path) LIKE '%.markdown' THEN 'markdown'
   WHEN lower(path) LIKE '%.html' OR lower(path) LIKE '%.htm' THEN 'html'
-  WHEN lower(path) LIKE '%.docx' THEN 'docx' END;
-CREATE OR REPLACE MACRO duckeye_reader_ext(reader) AS CASE reader
-  WHEN 'markdown' THEN 'markdown' WHEN 'html' THEN 'webbed' WHEN 'docx' THEN 'panduck' END;
+  WHEN lower(path) LIKE '%.docx' THEN 'docx'
+  WHEN lower(path) LIKE '%.odt' THEN 'odt'
+  WHEN lower(path) LIKE '%.epub' THEN 'epub'
+  WHEN lower(path) LIKE '%.org' THEN 'org'
+  WHEN lower(path) LIKE '%.tex' THEN 'latex'
+  WHEN lower(path) LIKE '%.rtf' THEN 'rtf'
+  WHEN lower(path) LIKE '%.textile' THEN 'textile'
+  WHEN lower(path) LIKE '%.mediawiki' THEN 'mediawiki' END;
+CREATE OR REPLACE MACRO duckeye_reader_ext(reader) AS CASE
+  WHEN reader = 'markdown' THEN 'markdown' WHEN reader = 'html' THEN 'webbed' WHEN reader IS NOT NULL THEN 'panduck' END;
 CREATE OR REPLACE MACRO duckeye_doc_sql(path) AS
   'SELECT list(b) AS blocks FROM read_' || duckeye_reader(path) || '_blocks('''
   || duckeye_sqlq(path) || ''') b';
@@ -3449,14 +3457,14 @@ else
   esac
 fi
 
-# The planner (group "plan") covers a markdown, HTML or DOCX file read whole: when
+# The planner (group "plan") covers a markdown, HTML or panduck-read file whole: when
 # nothing above wrapped the reader arm's doc, the statement comes from duckeye_run()
 # instead of being built here. The bytes must not change (scripts/parity.sh).
 if [[ -z ${DUCKEYE_NO_PLAN:-} && $mode == full && -z $json_out && -z $rank_criterion &&
       -z $md_text && -z $premacro && -z $nosfx && -z $html_args &&
       ( $doc == "SELECT list(b) AS blocks FROM read_markdown_blocks('$src') b" ||
         $doc == "SELECT list(b) AS blocks FROM read_html_blocks('$src') b" ||
-        $doc == "SELECT list(b) AS blocks FROM read_docx_blocks('$src') b" ) ]]; then
+        $doc =~ ^"SELECT list(b) AS blocks FROM read_"(docx|odt|epub|org|latex|rtf|textile|mediawiki)"_blocks('$src') b"$ ) ]]; then
   planned=1
   premacro=$DUCKEYE_SQL_PLAN
   sql="FROM duckeye_run('$(q "$f")', '$out_fmt');"

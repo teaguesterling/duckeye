@@ -28,7 +28,7 @@ Android app, must run the same SQL as the CLI. The design is in
 | pure | `DUCKEYE_SQL_PURE` | DuckDB core only | mode is `section` or `search` (`-S`, `-s`), and in the zim `-s` corpus query |
 | blocks | `DUCKEYE_SQL_BLOCKS` | duck_block_utils | every code source (sitting_duck reader), with `pure` before it |
 | toc | `DUCKEYE_SQL_TOC` | duck_block_utils | mode is `toc` (`-T`) |
-| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only | a markdown, HTML or DOCX file read whole (no `-S`, `-s`, `-T`, `-Q`, `--reader`, `--sheet`, `-n`, `--json`, `-R`); the planner, see below |
+| plan | `DUCKEYE_SQL_PLAN` | DuckDB core only | a markdown, HTML or panduck block-reader file read whole (no `-S`, `-s`, `-T`, `-Q`, `--reader`, `--sheet`, `-n`, `--json`, `-R`); the planner, see below |
 
 `--reader` has no group. panduck owns reading mode: duckeye calls `doc_reader_blocks`,
 the blocks-list form of `doc_reader`, and a host calls the same panduck functions.
@@ -309,7 +309,7 @@ which makes `element_order` unique (measured: 10 distinct from 5).
 
 ### The planner: `duckeye_run(path VARCHAR, fmt VARCHAR)`
 
-Group: plan. Status: branch `sql-plan-md`, three readers.
+Group: plan. Status: branch `sql-plan-md`, ten readers.
 
 The planner builds the SQL for a run as text, and `duckeye_run` runs that text with
 `query()`. Because the group only builds text, it binds with no extension loaded: the
@@ -324,9 +324,11 @@ with the caller, and `duckeye_exts(path, fmt)` names what to load.
 | `duckeye_sql(path, fmt)` | the statement, or NULL when the planner does not cover the path |
 | `duckeye_run(path, fmt)` | the rows of that statement |
 
-Covered today: a `.md`, `.markdown`, `.html`, `.htm` or `.docx` file read whole, written
-as any `-t` format but `unparse`. The suffix picks the reader (`duckeye_reader`) and its
-extension (`duckeye_reader_ext`: markdown, webbed, panduck). The script routes the case
+Covered today: a `.md`, `.markdown`, `.html`, `.htm`, `.docx`, `.odt`, `.epub`, `.org`,
+`.tex`, `.rtf`, `.textile` or `.mediawiki` file read whole, written as any `-t` format but
+`unparse`. The suffix picks the reader (`duckeye_reader`; `.tex` is `latex`) and its
+extension (`duckeye_reader_ext`: markdown, webbed, or panduck for the rest). `.ipynb` and
+`.rst` stay in the script: the first loads markdown too, the second needs the notes group. The script routes the case
 through `duckeye_run` only when it built the plain read itself: no `--sheet` (its
 `capture_attributes`), and no `-f` on a file whose suffix differs.
 

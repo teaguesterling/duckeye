@@ -100,15 +100,19 @@ Rules:
   a tree do not follow a symbolic link they meet on the way down, so `find`, `grep -r`,
   `rg` (also with `--hidden`), `fd`, `du`, `tar` and Python's `os.walk` see one link per
   folder and never enter it. `ls .@/`, `cd .@`, `cat .@/F/outline.tsv` and shell globs go
-  through it. (Tested 2026-12-10 with GNU find, grep, tar, du, ripgrep and bash on a plain
-  file system; T4 tests it on the mount.) Only `find -L`, `grep -R` and other
-  link-following modes walk companions.
+  through it. (Tested 2026-12-10 on a FUSE mount served by fuser 0.15.1, the spike's
+  version and mount code, with GNU find, grep, tar and du, ripgrep, Python and bash.)
+  Only `find -L`, `grep -R`, `rg -L` and other link-following modes walk companions;
+  editors that follow links in their search (VS Code does by default) do too.
 - The companion store `MOUNT/.@@/` answers a lookup by name and is not listed, so no walk
   reaches it except through a link. `KEY` is `P` relative to the mount root, with `/`
   written `%2F` and `%` written `%25`, after a leading `%2F`: the root is `.@@/%2F`, `docs`
   is `.@@/%2Fdocs`. Each link is relative, so the mount works at any mount point:
   `docs/.@ -> ../.@@/%2Fdocs`. Nobody types a store path; it shows only in `ls -l` and
-  `realpath`.
+  `realpath`. The links stay relative and the store stays inside the mount, so a bind
+  mount, a container that mounts only the project, or an export to another host still
+  resolves them. An absolute target such as `/run/duckeyefs/...` was tested and does not
+  resolve in a container that mounts only the project (D8).
 - `P/.@/` lists one folder for each file in `P` whose type duckeye supports (section 5)
   and one for each subfolder of `P`, by the child's own name: `P/.@/server.go/`,
   `P/.@/docs/`. It lists nothing else. Names starting with `.` are left out.
@@ -681,7 +685,12 @@ Decided:
   .@/ lists nothing seems like an unnecessary limitation now", Teague, 20:45), and `--hide`
   replaces `--show`. Then, to keep `find` and `grep -r` out ("Is there a way to stop find
   and grep -r from descending by default", 20:46), each `.@` is a symbolic link into an
-  unlisted store `.@@/` (suggested by the coordinator session; tool behaviour tested).
+  unlisted store `.@@/` (Teague, 20:48: "Let's do that!"). He suggested a target such as
+  `/run/duckeyefs/root/absolute/path/to/file`. Kept relative instead: an absolute target
+  needs a second served tree at a fixed runtime path, and in a test it did not resolve in
+  a mount namespace that had only the project, which is what a container or a bind mount
+  gives. A relative link into `.@@/` resolved in both. Tool behaviour tested on a FUSE
+  mount.
 
 Known conflict, kept on purpose:
 

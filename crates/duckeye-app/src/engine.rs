@@ -140,14 +140,15 @@ pub fn open(ca_file: Option<&str>, allowed: &[String]) -> Result<Connection, Str
 /// duckeye's output of type `output` for the file at `path`.
 pub fn render(conn: &Connection, reader: Reader, output: Output, path: &str, reading: bool) -> Result<String, String> {
     let sql = render_sql(reader, output, reading).ok_or("no DuckDB reader for plain text")?;
-    conn.query_row(&sql, [path], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())
+    // The path goes in as the reader takes it: escaped for the readers that glob (data::reader_path).
+    conn.query_row(&sql, [duckeye_core::data::reader_path(reader, path).as_ref()], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())
 }
 
 /// A document cut at `cap` blocks (Teague, 2026-11-12), and how many blocks are left out (0 when it
 /// fits). One scan gives both.
 pub fn render_capped(conn: &Connection, reader: Reader, output: Output, path: &str, reading: bool, cap: usize) -> Result<(String, u64), String> {
     let sql = duckeye_core::reader::render_and_count_sql(reader, output, reading, cap).ok_or("no DuckDB reader for plain text")?;
-    let (body, n) = conn.query_row(&sql, [path], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(|e| e.to_string())?;
+    let (body, n) = conn.query_row(&sql, [duckeye_core::data::reader_path(reader, path).as_ref()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(|e| e.to_string())?;
     Ok((body, (n.max(0) as u64).saturating_sub(cap as u64)))
 }
 
@@ -198,7 +199,8 @@ pub fn events(conn: &Connection, path: &str) -> Option<Vec<duckeye_core::classes
 /// (prose, code), and for a log duck_hunt cannot read.
 pub fn log_summary(conn: &Connection, path: &str) -> Option<duckeye_core::logs::Summary> {
     use duckeye_core::logs::{is_log, Summary, COUNTS_SQL, DETECT_SQL, ISSUES_SQL};
-    let format: String = conn.query_row(DETECT_SQL, [path], |r| r.get(0)).ok()?;
+    // read_text globs its path (data::glob_literal); read_duck_hunt_log and read_ast take it literally (measured).
+    let format: String = conn.query_row(DETECT_SQL, [duckeye_core::data::glob_literal(path).as_ref()], |r| r.get(0)).ok()?;
     if !is_log(&format) { return None; }
     let rows = |sql: &str| -> Option<Vec<(i64, String, String)>> {
         let mut st = conn.prepare(sql).ok()?;
@@ -216,7 +218,7 @@ pub fn toc(conn: &Connection, reader: Reader, path: &str, reading: bool) -> Resu
     // Source code (#23): its classes and functions. A language without a grammar in the engine,
     // or a file sitting_duck cannot parse, has no Contents rather than an error.
     let Some(sql) = toc_sql(reader, reading) else { return Ok(vec![]) };
-    let json: Option<String> = match conn.query_row(&sql, [path], |r| r.get(0)) {
+    let json: Option<String> = match conn.query_row(&sql, [duckeye_core::data::reader_path(reader, path).as_ref()], |r| r.get(0)) {
         Ok(j) => j,
         Err(duckdb::Error::QueryReturnedNoRows) => None,
         Err(e) => return Err(e.to_string()),
@@ -368,6 +370,41 @@ pub fn yaml(conn: &Connection, table: &str, scratch: &std::path::Path, limit: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file name is not a glob (B1): `a[1]`, `a*` and `a?` are files, each with its own marker, beside
+    /// `a1`. Every engine call that binds a path must open the file it was given, under the file lock.
+    #[test]
+    fn a_file_name_is_not_a_glob_at_every_bind_site() {
+        let cache = std::env::temp_dir().join(format!("duckeye-glob-{}", std::process::id())).join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let conn = open(None, &[cache.display().to_string()]).unwrap();
+        let names = [("a1", "MKONE"), ("a[1]", "MKBRK"), ("a*", "MKSTAR"), ("a?", "MKQM")];
+        for (stem, m) in names {
+            std::fs::write(cache.join(format!("{stem}.html")), format!("<html><body><h1>top</h1><h2>{m}</h2><h2>{m} two</h2></body></html>")).unwrap();
+            std::fs::write(cache.join(format!("{stem}.md")), format!("# {m}\n")).unwrap();
+            // a1 is prose, which duck_hunt does not read as a log: a glob that opens it gives a[1], a* and a? no summary.
+            let log = if stem == "a1" { "nothing to see\n".to_string() } else { format!("src/main.c:3:5: error: {m} undeclared\n") };
+            std::fs::write(cache.join(format!("{stem}.log")), log).unwrap();
+        }
+        let mut wrong = vec![];
+        let mut check = |what: &str, stem: &str, own: &str, seen: Result<String, String>| {
+            let seen = seen.unwrap_or_else(|e| format!("error: {e}"));
+            let others: Vec<&str> = names.iter().map(|n| n.1).filter(|m| *m != own && seen.contains(m)).collect();
+            if !seen.contains(own) || !others.is_empty() { wrong.push(format!("{what} {stem}: wanted {own}, got {}", seen.chars().take(100).collect::<String>())); }
+        };
+        for (stem, own) in names {
+            let p = |ext: &str| cache.join(format!("{stem}.{ext}")).display().to_string();
+            check("render html", stem, own, render(&conn, Reader::Html, Output::Text, &p("html"), false));
+            check("render_capped html", stem, own, render_capped(&conn, Reader::Html, Output::Text, &p("html"), false, 10).map(|r| r.0));
+            check("toc html", stem, own, toc(&conn, Reader::Html, &p("html"), false).map(|t| t.iter().map(|e| e.title.clone()).collect::<String>()));
+            check("load html", stem, own, load(&conn, Reader::Html, &p("html"), false).and_then(|_| text(&conn, "SELECT to_json(list(t)) FROM duckeye_data t")));
+            if stem != "a1" { check("log summary", stem, own, Ok(format!("{:?}", log_summary(&conn, &p("log")).map(|s| s.issues)))); }
+            // read_markdown_blocks takes its path literally: it must stay as it was.
+            check("render markdown", stem, own, render(&conn, Reader::Markdown, Output::Text, &p("md"), false));
+        }
+        let _ = std::fs::remove_dir_all(cache.parent().unwrap());
+        assert!(wrong.is_empty(), "{} calls opened the wrong file:\n{}", wrong.len(), wrong.join("\n"));
+    }
 
     /// A folder the engine may use, beside a canary it may not (cosmic-duckeye#10, F1's reach).
     #[test]

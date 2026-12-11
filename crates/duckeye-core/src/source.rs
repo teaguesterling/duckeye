@@ -105,7 +105,8 @@ pub fn suffix(kind: DbKind) -> &'static str {
 fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 fn ident(s: &str) -> String { format!("\"{}\"", s.replace('"', "\"\"")) }
 
-/// Attaches the file READ_ONLY. Never USE'd: see the module comment.
+/// Attaches the file READ_ONLY. Never USE'd: see the module comment. The path stays as it is: ATTACH
+/// takes a path literally, and the escape of data::glob_literal makes it fail (measured).
 pub fn attach_sql(path: &str, kind: DbKind) -> String {
     let opts = match kind { DbKind::DuckDb => "READ_ONLY", DbKind::Sqlite => "TYPE sqlite, READ_ONLY", DbKind::Workbook | DbKind::Document => return String::new() };
     format!("ATTACH {} AS {DB} ({opts})", quote(path))
@@ -156,7 +157,7 @@ impl Table {
     }
     /// A sheet of a workbook.
     pub fn sheet(path: &str, name: &str) -> Table {
-        Table { schema: "main".into(), name: name.into(), kind: "sheet".into(), rows: None, from: format!("read_xlsx({}, sheet := {})", quote(path), quote(name)) }
+        Table { schema: "main".into(), name: name.into(), kind: "sheet".into(), rows: None, from: format!("read_xlsx({}, sheet := {})", quote(&crate::data::glob_literal(path)), quote(name)) }
     }
     /// A document's table (#63): the app knows how to run it by name, so `from` stays empty.
     pub fn doc(name: &str, kind: &str) -> Table {

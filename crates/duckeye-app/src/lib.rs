@@ -774,7 +774,8 @@ fn doc_source(state: &AppState, opened: &Opened, reading: bool) -> Result<Option
     let p = path.display().to_string();
     let found: Vec<docsource::Found> = with_conn(state, |c| {
         let mut st = c.prepare(&list).map_err(|e| e.to_string())?;
-        let rows = st.query_map([&p], |r| Ok(docsource::Found { order: r.get(0)?, kind: r.get(1)?, heading: r.get(2)?, headers: r.get(3)?, heading_id: r.get(4)? }))
+        let rp = data::reader_path(*reader, &p);
+        let rows = st.query_map([rp.as_ref()], |r| Ok(docsource::Found { order: r.get(0)?, kind: r.get(1)?, heading: r.get(2)?, headers: r.get(3)?, heading_id: r.get(4)? }))
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     })?;
@@ -828,7 +829,7 @@ fn open_doc_table(state: &AppState, db: &Db, text: &str, reading_now: bool, dir:
         _ => {
             let (_, f) = doc.found.iter().find(|(n, _)| *n == name).ok_or("not a table of this document")?;
             let content: String = with_conn(state, |c| c.query_row(&docsource::block_content_sql(*reader, doc.reading).ok_or("no blocks")?,
-                duckdb::params![p, f.order], |r| r.get(0)).map_err(|e| e.to_string()))?;
+                duckdb::params![data::reader_path(*reader, &p).as_ref(), f.order], |r| r.get(0)).map_err(|e| e.to_string()))?;
             let (text, ext) = match f.kind.as_str() {
                 "table" => (docsource::table_csv(&content)?, "csv"),
                 k @ ("csv" | "tsv") => { docsource::check_csv(&content, if k == "tsv" { '\t' } else { ',' }).map_err(|e| format!("{name}: {e}"))?; (content, k) }
@@ -873,7 +874,7 @@ fn open_sql(state: &AppState, text: &str, dir: &std::path::Path, gen: u64) -> Re
         statements::one(&copy)?;   // the batch would run a second statement too (review A #1)
         c.execute_batch(&copy).map_err(|e| e.to_string())?;
         let cols: Vec<String> = c.prepare(&format!("SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet({}))",
-                format!("'{}'", path.display().to_string().replace('\'', "''"))))
+                format!("'{}'", data::glob_literal(&path.display().to_string()).replace('\'', "''"))))
             .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>())
             .map_err(|e| e.to_string())?;
         Ok(if data::is_block_shaped(&cols.iter().map(|c| c.as_str()).collect::<Vec<_>>()) { Reader::Blocks } else { Reader::Parquet })
@@ -1176,7 +1177,7 @@ pub fn extract_query(state: &AppState, path: String, kind: String, table: Option
     with_conn(&state, |c| {
         let sql = format!("WITH c AS (SELECT unnest(html_extract_table_rows(content), recursive := true) FROM read_text({})) \
             SELECT column_index, max(cell_value) FILTER (WHERE row_type = 'header') FROM c WHERE table_index = {t} \
-            GROUP BY column_index ORDER BY column_index", format!("'{}'", path.replace('\'', "''")));
+            GROUP BY column_index ORDER BY column_index", format!("'{}'", data::glob_literal(&path).replace('\'', "''")));
         let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
         let headers = st.query_map([], |r| Ok(r.get::<_, Option<String>>(1)?.unwrap_or_default()))
             .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;

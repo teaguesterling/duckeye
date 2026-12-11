@@ -10,6 +10,32 @@ pub enum Mode {
     Viz,
 }
 
+/// A file name is not a glob (B1). DuckDB's `read_csv`, `read_json`, `read_parquet`, `read_lines`,
+/// `read_text`, `read_html_blocks` and `read_xlsx` read their path as a glob when it holds `[`, `*`
+/// or `?`: `a[1].csv` opens `a1.csv`, and `a*` opens every file that starts with `a` (measured).
+/// `[[]`, `[*]` and `[?]` match those characters themselves, so the path names its own file.
+/// A path with a backslash stays as it is: a glob reads `\` as an escape, so the escape does not
+/// find the file (measured), and DuckDB opens the file named by the plain path.
+pub fn glob_literal(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.contains('\\') || !path.contains(['[', '*', '?']) { return path.into(); }
+    path.chars().map(|c| match c { '[' => "[[]".to_string(), '*' => "[*]".to_string(), '?' => "[?]".to_string(), c => c.to_string() }).collect::<String>().into()
+}
+
+/// `path` as `reader`'s DuckDB function takes it: escaped for the readers that glob (above), as it
+/// is for the ones that open the path literally. Measured: `read_markdown_blocks`, panduck's
+/// `read_<format>_blocks` (docx, odt, epub, rtf, ipynb, latex, rst, org, mediawiki, textile),
+/// `read_ast`, `read_duck_hunt_log` and `ATTACH` take a path literally, and the escape makes the
+/// pandoc readers and ATTACH fail with "file not found".
+pub fn reader_path(reader: Reader, path: &str) -> std::borrow::Cow<'_, str> {
+    match reader {
+        Reader::Html | Reader::Lines | Reader::Csv | Reader::Json | Reader::Parquet | Reader::Blocks => glob_literal(path),
+        _ => path.into(),
+    }
+}
+
+/// `read_text` globs its path too: the quoted literal of `path`, escaped.
+pub(crate) fn read_text_lit(path: &str) -> String { lit(&glob_literal(path)) }
+
 /// The SQL that loads `path` into `duckeye_data`. None for plain text. `CREATE` cannot be
 /// prepared, so the path is a quoted literal.
 pub fn load_sql(reader: Reader, path: &str, reading: bool) -> Option<String> {
@@ -24,7 +50,7 @@ pub fn needs_latin1(error: &str) -> bool {
 
 /// load_sql with a CSV encoding.
 pub fn load_sql_encoding(reader: Reader, path: &str, reading: bool, encoding: Option<&str>) -> Option<String> {
-    let lit = format!("'{}'", path.replace('\'', "''"));
+    let lit = lit(&reader_path(reader, path));
     let from = match reader {
         Reader::Csv => match encoding {
             Some(e) => format!("SELECT * FROM read_csv({lit}, encoding = {})", self::lit(e)),
@@ -81,7 +107,7 @@ pub fn extract_sql(kind: &str, path: &str) -> String {
         "meta" => meta_sql(path),
         _ => {
             let f = if kind == "images" { "html_extract_images" } else { "html_extract_links" };
-            format!("SELECT unnest({f}(content), recursive := true) FROM read_text({})", lit(path))
+            format!("SELECT unnest({f}(content), recursive := true) FROM read_text({})", read_text_lit(path))
         }
     }
 }
@@ -99,7 +125,7 @@ fn structured_sql(path: &str) -> String {
              SELECT CASE WHEN json_type(item, '$.\"@type\"') = 'ARRAY' \
                          THEN array_to_string(from_json(json_extract(item, '$.\"@type\"'), '[\"VARCHAR\"]'), ',') \
                          ELSE json_extract_string(item, '$.\"@type\"') END AS type, \
-                    json_extract_string(item, '$.name') AS name, item AS json FROM items", lit(path))
+                    json_extract_string(item, '$.name') AS name, item AS json FROM items", read_text_lit(path))
 }
 
 /// The page's own description of itself as key and value rows: the title, each meta tag that
@@ -110,7 +136,7 @@ fn meta_sql(path: &str) -> String {
              SELECT 'title' AS key, unnest({}) AS value FROM c \
              UNION ALL SELECT unnest({}), unnest({}) FROM c \
              UNION ALL SELECT unnest({}), unnest({}) FROM c \
-             UNION ALL SELECT 'canonical', unnest({}) FROM c", lit(path),
+             UNION ALL SELECT 'canonical', unnest({}) FROM c", read_text_lit(path),
         x("//title"),
         x("//meta[@name and @content]/@name"), x("//meta[@name and @content]/@content"),
         x("//meta[@property and @content]/@property"), x("//meta[@property and @content]/@content"),
@@ -122,7 +148,7 @@ pub fn tables_sql(path: &str) -> String {
     format!("WITH c AS (SELECT unnest(html_extract_table_rows(content), recursive := true) FROM read_text({})) \
              SELECT table_index, max(num_columns) AS columns, count(DISTINCT row_index) FILTER (WHERE row_type = 'data') AS rows, \
              coalesce(string_agg(cell_value, ' · ' ORDER BY column_index) FILTER (WHERE row_type = 'header'), '') AS headers \
-             FROM c GROUP BY table_index ORDER BY table_index", lit(path))
+             FROM c GROUP BY table_index ORDER BY table_index", read_text_lit(path))
 }
 
 /// One table rebuilt from its cells: a row per data row, a column per header (an empty
@@ -133,7 +159,7 @@ pub fn table_sql(path: &str, table: i64, headers: &[String]) -> String {
         format!("max(cell_value) FILTER (WHERE column_index = {i}) AS {}", ident(&name))
     }).collect::<Vec<_>>().join(", ");
     format!("WITH c AS (SELECT unnest(html_extract_table_rows(content), recursive := true) FROM read_text({})) \
-             SELECT {cols} FROM c WHERE table_index = {table} AND row_type = 'data' GROUP BY row_index ORDER BY row_index", lit(path))
+             SELECT {cols} FROM c WHERE table_index = {table} AND row_type = 'data' GROUP BY row_index ORDER BY row_index", read_text_lit(path))
 }
 
 /// The names a query uses (phase 2f, Teague: "SELECT * FROM doc|data"). Both are the loaded table.
@@ -540,6 +566,17 @@ mod tests {
     #[test] fn cards_stack_the_name_and_tag_above_the_value() {
         let h = cards_html(&sample());
         assert!(h.contains("<div class=\"field\"><span class=\"name\" data-col=\"b, c\" title=\"VARCHAR\">b, c<small>abc</small></span>"), "{h}");
+    }
+    #[test] fn glob_characters_in_a_path_name_themselves() { // B1: a[1].csv is a file, not the pattern for a1.csv
+        assert_eq!(glob_literal("/c/a[1]*?.csv"), "/c/a[[]1][*][?].csv");
+        assert_eq!(glob_literal("/c/it's {x}.csv"), "/c/it's {x}.csv");
+        assert_eq!(glob_literal("/c/a\\[1].csv"), "/c/a\\[1].csv", "a backslash keeps the path as it is: the escape fails with one (measured)");
+        assert_eq!(load_sql(Reader::Csv, "/c/a[1].csv", false).unwrap(), "CREATE OR REPLACE TEMP TABLE duckeye_data AS SELECT * FROM read_csv('/c/a[[]1].csv')");
+        assert!(extract_sql("links", "/c/a*.html").ends_with("FROM read_text('/c/a[*].html')"));
+        for r in [Reader::Markdown, Reader::Text, Reader::Docx, Reader::Odt, Reader::Epub, Reader::Rtf, Reader::Ipynb, Reader::Latex, Reader::Rst, Reader::Org, Reader::MediaWiki, Reader::Textile] {
+            assert_eq!(reader_path(r, "/c/a[1]"), "/c/a[1]", "{r:?} takes its path literally (measured), so it is not escaped");
+        }
+        for r in [Reader::Html, Reader::Lines, Reader::Csv, Reader::Json, Reader::Parquet, Reader::Blocks] { assert_eq!(reader_path(r, "/c/a[1]"), "/c/a[[]1]", "{r:?}"); }
     }
     #[test] fn a_typed_table_expression_becomes_a_query() { // Teague: a call such as read_parquet('…') in the address bar
         assert_eq!(sql_source("read_parquet('a.pq')").unwrap(), "SELECT * FROM read_parquet('a.pq')");

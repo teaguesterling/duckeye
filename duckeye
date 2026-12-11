@@ -885,6 +885,11 @@ lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 # SQL single-quoted literal: double the quotes.
 q() { printf '%s' "${1//\'/\'\'}"; }
+# glob_lit PATH: PATH as a name, for the readers that read a path as a glob (read_csv, read_json,
+# read_parquet, read_xlsx, read_text, read_lines, read_html_blocks, a bare 'file'): [ * ? match
+# themselves as [[] [*] [?]. A backslash keeps the path as it is: the escape fails with one
+# (measured in #94). The caller escapes only a path that exists as written (B1).
+glob_lit() { local s=$1; [[ $s == *\\* ]] || { s=${s//\[/\[\[\]}; s=${s//\*/\[*\]}; s=${s//\?/\[?\]}; }; printf '%s' "$s"; }
 
 # cap CMD...: run CMD and keep its stdout in cap_out, its stderr in cap_err and its exit
 # status in cap_rc, with no file. The stream from the process substitution is stderr,
@@ -1448,7 +1453,7 @@ search_blocks() {
       *) reader=read_text ;;
     esac
     if [[ $reader == read_text ]]; then
-      parts+=("(WITH l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$q'))
+      parts+=("(WITH l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$(glob_lit "$q")'))
  SELECT '$base' AS file, n AS o, 'L' || n || ': ' || left(trim(txt), 200) AS hit FROM l WHERE true$cond)")
     elif [[ -n $reader ]]; then
       parts+=("(WITH r AS MATERIALIZED (SELECT * FROM $reader('$q')),
@@ -1464,7 +1469,7 @@ search_blocks() {
  d AS (SELECT name, replace(replace(replace(type, '_definition', ''), '_declaration', ''), '_item', '') AS kind, start_line, end_line FROM a
        WHERE is_definition(semantic_type) AND is_construct(flags) AND coalesce(name, '') <> '' AND depth > 0
          AND semantic_type_to_string(semantic_type) <> 'DEFINITION_VARIABLE'),
- l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$q')),
+ l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$(glob_lit "$q")')),
  m AS (SELECT * FROM l WHERE true$cond)
  SELECT '$base' AS file, m.n AS o, 'L' || m.n || ' ' ||
    coalesce((SELECT arg_min(d.kind || ' ' || d.name || ' (L' || d.start_line || '-' || d.end_line || ')', d.end_line - d.start_line)
@@ -2153,10 +2158,13 @@ if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f 
 fi
 
 src=$(q "$f")
+# gsrc: for the readers that glob. A name that exists as written opens that file; one that does not
+# stays a glob (`-d 'data/*.parquet'`).
+gsrc=$src; [[ -e $f ]] && gsrc=$(glob_lit "$src")
 # The markdown reader as a table: one duck_block per row, by name or (md_text) by text.
 md_reader="read_markdown_blocks('$src')"
 [[ -n $md_text ]] &&
-  md_reader="(SELECT unnest(parse_markdown_to_duck_blocks(content), max_depth := 2) FROM read_text('$src'))"
+  md_reader="(SELECT unnest(parse_markdown_to_duck_blocks(content), max_depth := 2) FROM read_text('$gsrc'))"
 # ast:X names sitting_duck's language; empty keeps sitting_duck's own detection.
 ast_lang_arg=; [[ -n $ast_lang ]] && ast_lang_arg=", '$(q "$ast_lang")'"
 # -T on code ends a line with the lines it spans, "parse(s) -> u32  L8-10". A line
@@ -2567,16 +2575,16 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
         from="read_yaml('$src')"
         exts="yaml"
       elif [[ $key == *.toml ]]; then
-        from="(SELECT parse_toml(content) AS toml FROM read_text('$src'))"
+        from="(SELECT parse_toml(content) AS toml FROM read_text('$gsrc'))"
         exts="toml"
       elif [[ $key == *.xlsx || $key == *.xls ]]; then
-        from="read_xlsx('$src')"
+        from="read_xlsx('$gsrc')"
         exts="excel"
       elif [[ $key == *.zip ]]; then
         from="zip_contents('$src')"
         exts="zipfs"
       elif [[ $key == *.json || $key == *.ndjson || $key == *.jsonl ]]; then
-        from="read_json('$src')"
+        from="read_json('$gsrc')"
       # All three data modes (-d, -z, -Z) share this one reader selection, so a document
       # routed here is readable by all three. That was guarded to `mode == raw` when #27
       # landed, because Teague had deferred the document profile ("a future state",
@@ -2595,7 +2603,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       elif [[ $key == *.md || $key == *.markdown ]]; then
         from=$md_reader; exts="markdown"
       elif [[ $key == *.htm || $key == *.html ]]; then
-        from="read_html_blocks('$src')"; exts="webbed"
+        from="read_html_blocks('$gsrc')"; exts="webbed"
       elif [[ $key == *.docx || $key == *.odt || $key == *.epub || $key == *.org || \
               $key == *.tex || $key == *.rtf || $key == *.textile || \
               $key == *.mediawiki || $key == *.ipynb ]]; then
@@ -2646,27 +2654,27 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
             from="read_text('$src')"
           fi
         else
-          from="'$src'"
+          from="'$gsrc'"
         fi
       fi ;;
-    csv|tsv|txt|text)  from="read_csv('$src')" ;;
-    parquet|pq)        from="read_parquet('$src')" ;;
-    json|ndjson|jsonl) from="read_json('$src')" ;;
+    csv|tsv|txt|text)  from="read_csv('$gsrc')" ;;
+    parquet|pq)        from="read_parquet('$gsrc')" ;;
+    json|ndjson|jsonl) from="read_json('$gsrc')" ;;
     pdf)               from="read_pdf('$src')"; exts="pdf" ;;
     yaml|yml)          from="read_yaml('$src')"; exts="yaml" ;;
-    toml)              from="(SELECT parse_toml(content) AS toml FROM read_text('$src'))"; exts="toml" ;;
-    excel|xlsx|xls)    from="read_xlsx('$src')"; exts="excel" ;;
+    toml)              from="(SELECT parse_toml(content) AS toml FROM read_text('$gsrc'))"; exts="toml" ;;
+    excel|xlsx|xls)    from="read_xlsx('$gsrc')"; exts="excel" ;;
     zip)               from="zip_contents('$src')"; exts="zipfs" ;;
     # Documents by name, so stdin can be read as blocks too (stdin under -d needs -f).
     md|markdown)       from=$md_reader; exts="markdown" ;;
-    html|htm)          from="read_html_blocks('$src')"; exts="webbed" ;;
+    html|htm)          from="read_html_blocks('$gsrc')"; exts="webbed" ;;
     # One table block's content on its own, {"headers": [...], "rows": [[...]]} -- what
     # `-t blocks` writes in a table's content field. panduck reads it back, typed.
-    table)             data_pre+="SET VARIABLE __duckeye_x = (SELECT content FROM read_text('$src')); "
+    table)             data_pre+="SET VARIABLE __duckeye_x = (SELECT content FROM read_text('$gsrc')); "
                        from="panduck_table_read(getvariable('__duckeye_x'))"; exts="panduck" ;;
     git)               local_repo=${src%/.git}; local_repo=${local_repo%.git}
                        from="git_log('${local_repo:-.}')"; exts="duck_tails" ;;
-    lines)             from="read_lines('$src')"; exts="read_lines" ;;
+    lines)             from="read_lines('$gsrc')"; exts="read_lines" ;;
     ast|code)          if [[ -n ${selector:-} ]]; then
                          from="ast_select('$src', '$(q "$selector")'${ast_lang:+, language := '$(q "$ast_lang")'})"
                        else
@@ -3196,7 +3204,7 @@ case "$case_key" in                # NB: patterns unquoted, or globbing is disab
     doc="SELECT list(b) AS blocks FROM $md_reader b" ;;
   *.htm|*.html)
     exts="webbed"
-    doc="SELECT list(b) AS blocks FROM read_html_blocks('$src'$html_args) b" ;;
+    doc="SELECT list(b) AS blocks FROM read_html_blocks('$gsrc'$html_args) b" ;;
   *.pdf)
     exts="markdown pdf"
     # Both paths go through read_pdf, which is the only reader that knows where the
@@ -3476,7 +3484,7 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
   http*://*)
     # Assume http(s):// with no extension is HTML
     exts="webbed"
-    doc="SELECT list(b) AS blocks FROM read_html_blocks('$src'$html_args) b" ;;
+    doc="SELECT list(b) AS blocks FROM read_html_blocks('$gsrc'$html_args) b" ;;
   *)
     die "unsupported extension: ${f##*/}" 2 ;;
 esac

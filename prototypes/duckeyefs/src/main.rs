@@ -2677,7 +2677,10 @@ const USAGE: &str = "usage:
   duckeyefs serve [--foreground] [--log FILE] [--cache-mb N] [--max-file-mb N] [--bin|--no-bin] [--hide]
   duckeyefs link [--all] [--no-git-exclude] SRC
   duckeyefs unlink SRC
-  duckeyefs status";
+  duckeyefs mount [--all] [--no-git-exclude] [serve options] [SRC]   serve if needed, then link SRC (default .)
+  duckeyefs unmount [SRC]                                            unlink SRC (default .)
+  duckeyefs status
+A source folder named serve, link, unlink, mount, unmount or status is written ./NAME.";
 
 fn fail(msg: &str) -> ! {
     eprintln!("duckeyefs: {msg}");
@@ -3022,6 +3025,51 @@ fn cmd_status() {
     }
 }
 
+/// `mount [SRC]`: start the server if it is not running, then link SRC (default `.`).
+/// The server is started as `serve` with the serve options given here, so it detaches as usual.
+fn cmd_up(mut o: Opts) {
+    if o.pos.len() > 1 {
+        fail(USAGE);
+    }
+    if o.foreground {
+        fail("mount starts the server in the background; run `duckeyefs serve --foreground` to watch it");
+    }
+    if !mounted(&server_mnt()) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| fail("cannot find my own program"));
+        let mut cmd = Command::new(exe);
+        cmd.arg("serve")
+            .args(["--cache-mb", &o.cache_mb.to_string(), "--max-file-mb", &o.max_file_mb.to_string()]);
+        if !o.bin {
+            cmd.arg("--no-bin");
+        }
+        if o.hide {
+            cmd.arg("--hide");
+        }
+        if let Some(l) = &o.log {
+            cmd.arg("--log").arg(l);
+        }
+        let st = cmd.status().unwrap_or_else(|e| fail(&format!("cannot start the server: {e}")));
+        if !st.success() {
+            std::process::exit(st.code().unwrap_or(1));
+        }
+    }
+    if o.pos.is_empty() {
+        o.pos.push(".".into());
+    }
+    cmd_link(o);
+}
+
+/// `unmount [SRC]`: unlink SRC (default `.`). The server keeps running for other linked folders.
+fn cmd_down(mut o: Opts) {
+    if o.pos.len() > 1 {
+        fail(USAGE);
+    }
+    if o.pos.is_empty() {
+        o.pos.push(".".into());
+    }
+    cmd_unlink(o);
+}
+
 fn main() {
     // A closed pipe (status | head) ends the program quietly, as other Unix tools do.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
@@ -3031,6 +3079,8 @@ fn main() {
         Some("link") => cmd_link(parse(&args[1..])),
         Some("unlink") => cmd_unlink(parse(&args[1..])),
         Some("status") => cmd_status(),
+        Some("mount") => cmd_up(parse(&args[1..])),
+        Some("unmount") => cmd_down(parse(&args[1..])),
         _ => cmd_mount(parse(&args)),
     }
 }

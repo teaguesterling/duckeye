@@ -6,21 +6,28 @@
 duckeyefs serve [--foreground] [--log FILE] [--cache-mb N] [--max-file-mb N] [--bin | --no-bin] [--hide]
 duckeyefs link [--all] [--no-git-exclude] SRC
 duckeyefs unlink SRC
+duckeyefs mount [link and serve options] [DIR]
+duckeyefs unmount [DIR]
 duckeyefs status
 ```
 
 The short way, from the `duckeye` CLI:
 
 ```sh
-duckeye --mount [DIR]      # DIR defaults to .; starts the server if needed, then links
-duckeye --unmount [DIR]    # removes the links; the server keeps running
-eyesup [DIR]               # optional short name for duckeye --mount
-eyesup -d [DIR]            # optional short name for duckeye --unmount
+duckeye --fs mount [DIR]     # DIR defaults to .; starts the server if needed, then links
+duckeye --fs unmount [DIR]   # removes the links; the server keeps running
+eyesup [DIR]                 # optional short name for duckeye --fs mount
+eyesup -d [DIR]              # optional short name for duckeye --fs unmount
 ```
 
-These commands only call the `duckeyefs` program, which you install separately. If it is
-missing, they say so and exit with status 127. `install.sh` adds `eyesup` only if you ask. `--mount-standalone` and `--mount-shared`
+`duckeye --fs` gives everything after it to the `duckeyefs` program, unchanged, so
+`duckeye --fs mount` is `duckeyefs mount` and `duckeye --fs status` is `duckeyefs status`.
+You install `duckeyefs` separately. If it is missing, `--fs` says so and exits with
+status 127. `install.sh` adds `eyesup` only if you ask. `--mount-standalone` and `--mount-shared`
 are planned for a later version.
+
+`duckeyefs mount [DIR]` does `serve` when no server runs, then `link DIR`. It takes the
+options of both. `duckeyefs unmount [DIR]` is `unlink DIR`.
 
 `serve` starts one server for your user at `$XDG_RUNTIME_DIR/duckeyefs`
 (`/run/user/UID/duckeyefs`). `link` puts a symbolic link in each folder of `SRC`:
@@ -51,6 +58,9 @@ duckeyefs [--bin | --no-bin] [--hide] [--cache-mb N] [--max-file-mb N] [--log FI
 This mounts a read-only copy of `SOURCE`. Real files pass through unchanged. Each
 folder's `.@` is a relative link into a hidden store, `.__duckeye/`, at the mount root,
 so the mount works at any path, in a bind mount and in a container.
+
+A `SOURCE` folder with the name of a command (`serve`, `link`, `unlink`, `mount`,
+`unmount` or `status`) is written `./mount`, for example, so duckeyefs reads it as a folder.
 
 ## Options
 

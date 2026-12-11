@@ -572,6 +572,10 @@ Options:
       --update           update DuckDB extensions and duckeye, then exit
       --emit-sql         print duckeye's SQL macros, grouped by the extensions
                          each group needs, then exit
+      --fs ARGS...       run duckeyefs ARGS... (a separate program, Linux only):
+                         --fs mount [DIR] links DIR's duckeye views as .@ folders,
+                         --fs unmount [DIR] takes them out. Every argument
+                         after --fs goes to duckeyefs unchanged
   -V, --version          print duckeye's version, then exit
   -h, --help             show this help
 
@@ -813,24 +817,14 @@ init() {
   return $rc
 }
 
-# --mount / --unmount: duckeyefs's linked mode. duckeyefs is its own program (it needs FUSE
-# and runs on Linux only), so these only start it; duckeye itself never mounts anything.
-# Run as `eyesup`, duckeye does --mount, and `eyesup -d` does --unmount.
-fs_mount() {
-  local verb=$1 dir=${2:-.}
+# --fs ARGS...: hands everything after --fs to duckeyefs, unchanged. duckeyefs is its own
+# program (it needs FUSE and runs on Linux only); duckeye itself never mounts anything.
+# `duckeye --fs mount [DIR]` serves if needed and links DIR; `duckeye --fs unmount [DIR]` unlinks.
+# Run as `eyesup`, duckeye does --fs mount, and `eyesup -d` does --fs unmount.
+fs_pass() {
   command -v duckeyefs >/dev/null 2>&1 ||
-    die "--$verb needs duckeyefs, a separate program (Linux, with FUSE); it is not on the PATH" 127
-  [[ -d $dir ]] || die "--$verb: $dir is not a folder" 66
-  if [[ $verb == mount ]]; then
-    # Read status whole first: under pipefail an early grep -q exit can fail the pipe.
-    local st; st=$(duckeyefs status 2>/dev/null) || true
-    if [[ $st != *$'\n'"server: running"* && $st != "server: running"* ]]; then
-      duckeyefs serve || return $?
-    fi
-    duckeyefs link "$dir"
-  else
-    duckeyefs unlink "$dir"
-  fi
+    die "--fs needs duckeyefs, a separate program (Linux, with FUSE); it is not on the PATH" 127
+  exec duckeyefs "$@"
 }
 
 update() {
@@ -970,9 +964,9 @@ invoked=${DUCKEYE_ARGV0:-$0}; invoked=${invoked##*/}; unset DUCKEYE_ARGV0
 [[ $invoked == der ]] && mode=raw || mode=full
 if [[ $invoked == eyesup ]]; then
   case ${1:-} in
-    -d|--down)    fs_mount unmount "${2:-.}"; exit $? ;;
+    -d|--down)    shift; fs_pass unmount "$@" ;;
     -h|--help)    printf 'usage: eyesup [DIR]     link DIR (default .) to its duckeye views\n       eyesup -d [DIR]  remove those links\n'; exit 0 ;;
-    *)            fs_mount mount "${1:-.}"; exit $? ;;
+    *)            fs_pass mount "$@" ;;
   esac
 fi
 arg= where= limit= fmt= color=auto out_fmt=ansi pages=
@@ -1572,9 +1566,7 @@ while (( $# )); do
     -h|--help)     usage; exit 0 ;;
     --init)        init; exit $? ;;
     --update)      update; exit $? ;;
-    --mount|--unmount)
-                   v=${1#--}; [[ $# -ge 2 && $2 != -* ]] && { fs_mount "$v" "$2"; exit $?; }
-                   fs_mount "$v" .; exit $? ;;
+    --fs)          shift; fs_pass "$@" ;;
     -T|--toc)      setmode toc ;;
     # -r is a deprecated alias for -d. Its old spelling is unambiguous, so failing it
     # would cost users for no safety gain -- unlike -o, whose old spelling stays valid

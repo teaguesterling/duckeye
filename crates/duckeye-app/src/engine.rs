@@ -369,6 +369,41 @@ pub fn yaml(conn: &Connection, table: &str, scratch: &std::path::Path, limit: us
 mod tests {
     use super::*;
 
+    /// A file name is not a glob (B1): `a[1]`, `a*` and `a?` are files, each with its own marker, beside
+    /// `a1`. Every engine call that binds a path must open the file it was given, under the file lock.
+    #[test]
+    fn a_file_name_is_not_a_glob_at_every_bind_site() {
+        let cache = std::env::temp_dir().join(format!("duckeye-glob-{}", std::process::id())).join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let conn = open(None, &[cache.display().to_string()]).unwrap();
+        let names = [("a1", "MKONE"), ("a[1]", "MKBRK"), ("a*", "MKSTAR"), ("a?", "MKQM")];
+        for (stem, m) in names {
+            std::fs::write(cache.join(format!("{stem}.html")), format!("<html><body><h1>top</h1><h2>{m}</h2><h2>{m} two</h2></body></html>")).unwrap();
+            std::fs::write(cache.join(format!("{stem}.md")), format!("# {m}\n")).unwrap();
+            // a1 is prose, which duck_hunt does not read as a log: a glob that opens it gives a[1], a* and a? no summary.
+            let log = if stem == "a1" { "nothing to see\n".to_string() } else { format!("src/main.c:3:5: error: {m} undeclared\n") };
+            std::fs::write(cache.join(format!("{stem}.log")), log).unwrap();
+        }
+        let mut wrong = vec![];
+        let mut check = |what: &str, stem: &str, own: &str, seen: Result<String, String>| {
+            let seen = seen.unwrap_or_else(|e| format!("error: {e}"));
+            let others: Vec<&str> = names.iter().map(|n| n.1).filter(|m| *m != own && seen.contains(m)).collect();
+            if !seen.contains(own) || !others.is_empty() { wrong.push(format!("{what} {stem}: wanted {own}, got {}", seen.chars().take(100).collect::<String>())); }
+        };
+        for (stem, own) in names {
+            let p = |ext: &str| cache.join(format!("{stem}.{ext}")).display().to_string();
+            check("render html", stem, own, render(&conn, Reader::Html, Output::Text, &p("html"), false));
+            check("render_capped html", stem, own, render_capped(&conn, Reader::Html, Output::Text, &p("html"), false, 10).map(|r| r.0));
+            check("toc html", stem, own, toc(&conn, Reader::Html, &p("html"), false).map(|t| t.iter().map(|e| e.title.clone()).collect::<String>()));
+            check("load html", stem, own, load(&conn, Reader::Html, &p("html"), false).and_then(|_| text(&conn, "SELECT to_json(list(t)) FROM duckeye_data t")));
+            if stem != "a1" { check("log summary", stem, own, Ok(format!("{:?}", log_summary(&conn, &p("log")).map(|s| s.issues)))); }
+            // read_markdown_blocks takes its path literally: it must stay as it was.
+            check("render markdown", stem, own, render(&conn, Reader::Markdown, Output::Text, &p("md"), false));
+        }
+        let _ = std::fs::remove_dir_all(cache.parent().unwrap());
+        assert!(wrong.is_empty(), "{} calls opened the wrong file:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     /// A folder the engine may use, beside a canary it may not (cosmic-duckeye#10, F1's reach).
     #[test]
     fn the_engine_reads_only_its_own_folders() {

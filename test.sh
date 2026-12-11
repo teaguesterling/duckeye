@@ -3876,6 +3876,18 @@ families has '-f log --tsv: one row per entry'  $'c.log\t2\t2026-11-07T10:00:01\
     $DUCKEYE -f log --tsv "$TMP/mt/c.log"
 families has '-f log --jsonl: one object a row' '"level":"ERROR"' $DUCKEYE -f log --jsonl "$TMP/mt/c.log"
 exits_with '-f log --tsv with no duck_hunt installed' 2 'needs duck_hunt' env HOME="$TMP/home-bare" $DUCKEYE -f log --tsv "$TMP/mt/c.log"
+# A file no log format reads (a plain JSON object) is exit 1 and one line that names it, in
+# the view and the table, not two blank lines, or a "No matches found" row, and exit 0
+# (Teague's JSON test, 2026-12-11).
+printf '{\n  "name": "demo",\n  "level": "debug",\n  "servers": [{"host": "a", "port": 1}]\n}\n' > "$TMP/mt/config.json"
+families exits_with '-f log on a plain JSON object is an error' 1 "$TMP/mt/config.json: no log entries" \
+    $DUCKEYE -f log "$TMP/mt/config.json"
+families exits_with '-f log --tsv on a plain JSON object is an error' 1 'no log entries' \
+    $DUCKEYE -f log --tsv "$TMP/mt/config.json"
+families ok '-f log --tsv: no "No matches found" row and no stdout' bash -c \
+    "out=\$($DUCKEYE -f log --tsv '$TMP/mt/config.json' 2>/dev/null); [[ -z \$out ]]"
+families has '-f log --tsv: a log among other files still gives its rows' $'c.log\t2\t2026-11-07T10:00:01\tERROR' \
+    $DUCKEYE -f log --tsv "$TMP/mt/c.log" "$TMP/mt/config.json"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

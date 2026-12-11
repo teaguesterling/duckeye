@@ -1530,13 +1530,20 @@ log_table() {
   coalesce(nullif(regexp_extract(log_content, '^\\S+\\s+(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|FATAL|CRITICAL)\\b', 1), ''), upper(status)) AS level,
   coalesce(nullif(category, ''), nullif(tool_name, '')) AS source, message FROM ("
   for p in "${parts[@]}"; do (( first )) || sql+=" UNION ALL "; sql+="$p"; first=0; done
-  sql+=") ORDER BY file, line"
+  # duck_hunt's regexp parser adds a "No matches found" row when it found nothing: not an entry.
+  sql+=") WHERE coalesce(category, '') <> 'regexp_summary' ORDER BY file, line"
   local mode=tabs; [[ $out == jsonl ]] && mode=jsonlines
   # The same refusal as -f log: exit 2 and the fix, not DuckDB's LOAD error (#61 F1).
   duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt)" >/dev/null 2>&1 ||
     die "-f log --$out needs duck_hunt, which is not installed; run \`duckeye --update\`" 2
-  duckdb -no-agent -cmd ".mode $mode" -cmd ".nullvalue ''" -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt) $sql;" ||
+  # A table with no entries is exit 1 and one line, not a bare header and exit 0 (Teague's
+  # JSON test, 2026-12-11). The rows are held to count them; a log table is one per entry.
+  local rows n
+  rows=$(duckdb -no-agent -cmd ".mode $mode" -cmd ".nullvalue ''" -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt) $sql;") ||
     die 'the log table query failed' 1
+  n=$(grep -c . <<<"$rows"); [[ $mode == tabs ]] && n=$((n - 1))
+  (( n > 0 )) || die "no log entries in $* (no duck_hunt format read them as a log; name one with -f log:FORMAT)"
+  printf '%s\n' "$rows"
 }
 _lfmt=; _islog=0; _prev=
 for _a in "$@"; do
@@ -2031,6 +2038,16 @@ elif [[ -n $fam_fmt ]]; then
       SELECT count(*) FROM duck_hunt_formats() WHERE format = '$(q "$fam_log")';" 2>/dev/null) == 0 ]] &&
       die "-f $fam_fmt: duck_hunt has no log format '$fam_log' (see duck_hunt_formats())" 64
   fi
+  # A file no format reads (a plain JSON object, a config file) printed two blank lines and
+  # exit 0 (Teague's JSON test, 2026-12-11). It is exit 1 and one line that names the file,
+  # as a transcript with no session is. The count leaves out duck_hunt's regexp parser's
+  # "No matches found" row, which it adds only when it found nothing. A read that fails
+  # (a pytest_json file with no tests array) is left to the main run's own error.
+  fam_name=$f; [[ -n ${from_stdin:-} ]] && fam_name='standard input'
+  fam_n=$(duckdb -list -noheader -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt)
+    SELECT count(*) FROM (SELECT 1 FROM read_duck_hunt_log('$(q "$f")', '$(q "$fam_log")')
+      WHERE coalesce(category, '') <> 'regexp_summary' LIMIT 1);" 2>/dev/null) || fam_n=
+  [[ $fam_n == 0 ]] && die "$fam_name: no log entries (no duck_hunt format read it as a log; name one with -f log:FORMAT, see duck_hunt_formats())"
 fi
 
 f_no_ref=$(strip_ref "$f")

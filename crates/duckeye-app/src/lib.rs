@@ -433,8 +433,8 @@ fn class_view(state: &AppState, path: &PathBuf, text: &str, language: &str, ch: 
 fn show_front_matter(html: &str) -> String {
     let split = html.strip_prefix("<script type=\"application/vnd.frontmatter+yaml\">").and_then(|rest| rest.split_once("</script>"));
     let Some((text, body)) = split else { return html.to_string() };
-    // The writer puts `<\/` for `</`, so that the text cannot end the script.
-    let text = text.trim_matches('\n').replace("<\\/", "</").replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    // The writer puts `<\/` for `</` and `<\!--` for `<!--`, so that the text cannot end the script.
+    let text = text.trim_matches('\n').replace("<\\/", "</").replace("<\\!--", "<!--").replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
     format!("<pre class=\"frontmatter\">{text}</pre>{body}")
 }
 

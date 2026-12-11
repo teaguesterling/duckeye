@@ -38,7 +38,12 @@ fn front_matter_shows_in_the_doc_view() {
     assert!(!view["document"].as_str().unwrap().contains("vnd.frontmatter"), "shown once, as the pre");
     assert!(view["document"].as_str().unwrap().contains(">Head</h1>"), "the body follows");
 
-    let view = open(&state, &dir, "t.md", "+++\ntitle = \"Teal\"\n+++\n\n# Head\n", "view");
+    // The writer also escapes a comment opener; the page shows what the file says.
+    let view = open(&state, &dir, "c.md", "---\nnote: \"<!--x\"\n---\n\n# Head\n", "view");
+    let fm = shown_front_matter(&view);
+    assert!(fm.contains("note: &quot;&lt;!--x&quot;"), "{fm}");
+
+    let view = open(&state, &dir, "t.md","+++\ntitle = \"Teal\"\n+++\n\n# Head\n", "view");
     assert!(shown_front_matter(&view).contains("title = &quot;Teal&quot;"), "{}", view["document"]);
 
     // The HTML format is duckeye's HTML as code: it keeps the script.

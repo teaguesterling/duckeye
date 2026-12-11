@@ -568,7 +568,7 @@ the same day. Today code views (`ast/KIND/KEY`, `doc/code/KEY`) and markdown sec
 |---|---|---|
 | CLI `-n` on a document | refused ("code views only") | numbers a markdown or text file by its file lines, like `cat -n`, in the plain view and with `-S` / `-Q` |
 | `doc` whole document in the mount | only `doc.FMT`, no numbers | a bare `doc` view: the plain view with `-n` |
-| DOCX, EPUB, HTML (no source lines) | nothing to cite | block numbers: each block starts with `¶N`, its place in the document from 1; `outline.tsv` gives `start`/`end` as block numbers for these files and says so in a `unit` column note |
+| DOCX, EPUB, HTML (no source lines) | nothing to cite | block numbers: each block starts with `¶N`, its place in the document from 1; `outline.tsv` gives `start` and `end` as block numbers for these files, and the file's `README.md` says so |
 | `data.FMT`, `data/sheet/NAME` | rows with no number | a `row` column first, from 1 (the file's data row, header not counted) |
 | `doc/table/KEY` | rows with no number | a `row` column first, and the table's source lines in the `.json` row where the file has lines |
 

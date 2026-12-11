@@ -456,9 +456,12 @@ Teague, 2026-12-11, against `.@/.@/`: "I don't like .@/.@ maybe its
   view of the pins in effect for this folder (the `--list` output).
 - The command itself is `duckeyefs set`, since duckeyefs is a separate program (D10). The
   script in `.@/.duckeye/bin/` only calls it, and it works with no mount.
-- `duckeye fs set ...` as the way in from the CLI: today `duckeye fs` reads a file named
-  `fs`, so a subcommand would change what that line means. A flag, as for `--mount`, does
-  not: `duckeye --set-format FMT FILE...`. Open: which of the two.
+- From the CLI: `duckeye --fs ARGS...` runs `duckeyefs ARGS...` (Teague, 2026-12-11:
+  "Maybe `duckeye --fs` passes to `duckeyefs` thus `duckeye --fs set -f log '*.json'` is
+  `duckeyefs set -f log '*.json'`"). Everything after `--fs` goes to duckeyefs unchanged,
+  so its `-f` is never read as duckeye's own `-f`. Without duckeyefs on the `PATH`, it
+  exits 127 with the install line, as `--mount` does (3.1). A flag does not change what
+  `duckeye fs` means today (a file named `fs`).
 
 Where the pin is stored, compared:
 
@@ -973,8 +976,8 @@ Open:
 
 - **D11 `as/` (proposed for beta.2).** Teague, 2026-12-11, section 4.6. Waits on his yes.
 - **D12 `set-format` (proposed for beta.2).** Teague, 2026-12-11, section 4.7: where the
-  verb lives (`.@/.duckeye/bin/` and `duckeyefs set`; `duckeye fs set` or a flag from
-  the CLI), where the pin is stored (a `.duckeye-formats` file
+  verb lives (`.@/.duckeye/bin/`, `duckeyefs set` and `duckeye --fs set`), where the pin
+  is stored (a `.duckeye-formats` file
   recommended), and the CLI reading it. Waits on his yes.
 
 (The old question on the default of `--bin` went away when `dynamic/` became listed under

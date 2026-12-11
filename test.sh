@@ -3877,6 +3877,20 @@ families has '-f log --tsv: one row per entry'  $'c.log\t2\t2026-11-07T10:00:01\
 families has '-f log --jsonl: one object a row' '"level":"ERROR"' $DUCKEYE -f log --jsonl "$TMP/mt/c.log"
 exits_with '-f log --tsv with no duck_hunt installed' 2 'needs duck_hunt' env HOME="$TMP/home-bare" $DUCKEYE -f log --tsv "$TMP/mt/c.log"
 
+# --fs hands every argument after it to duckeyefs unchanged; eyesup is --fs mount, and
+# eyesup -d is --fs unmount. A stand-in duckeyefs prints what it got and exits 3.
+mkdir -p "$TMP/fsbin"
+printf '#!/bin/sh\nprintf "fs:"; for a in "$@"; do printf " [%%s]" "$a"; done; echo; exit 3\n' >"$TMP/fsbin/duckeyefs"
+chmod +x "$TMP/fsbin/duckeyefs"
+ln -sf "$(realpath "$SCRIPT")" "$TMP/fsbin/eyesup"
+exits_with '--fs: no duckeyefs is exit 127' 127 'needs duckeyefs' env PATH=/usr/bin:/bin "$SCRIPT" --fs mount
+has '--fs mount passes through' 'fs: [mount]' env PATH="$TMP/fsbin:$PATH" "$SCRIPT" --fs mount
+has '--fs passes every argument unchanged' 'fs: [set] [-f] [log] [*.json]' env PATH="$TMP/fsbin:$PATH" "$SCRIPT" --fs set -f log '*.json'
+exits_with '--fs keeps duckeyefs exit status' 3 '' env PATH="$TMP/fsbin:$PATH" "$SCRIPT" --fs status
+has 'eyesup is --fs mount' 'fs: [mount] [src]' env PATH="$TMP/fsbin:$PATH" "$TMP/fsbin/eyesup" src
+has 'eyesup -d is --fs unmount' 'fs: [unmount]' env PATH="$TMP/fsbin:$PATH" "$TMP/fsbin/eyesup" -d
+exits_with '--mount is gone (use --fs mount)' 64 'unknown option' "$SCRIPT" --mount
+
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then
   printf ', %d known-broken upstream' "$known"

@@ -297,6 +297,18 @@ if want T9; then
   check "T9 unlink removes its links" test "$(find "$F" -name .@ -type l | wc -l)" = 0
   check "T9 unlink leaves a real .@" $GREP -qx mine "$F/own/.@"
   check "T9 unlink leaves the exclude line" $GREP -qx '.@' "$F/.git/info/exclude"
+  # mount and unmount: what `duckeye --fs mount|unmount` and eyesup run.
+  (cd "$F" && DUCKEYEFS_TEST_ALLOW_ROOT=$ROOTOK "$B" mount --log "$T/m.log") >/dev/null
+  check "T9 mount starts the server" bash -c "'$B' status | $GREP -q 'server: running'"
+  check "T9 mount links . by default" test -L "$F/docs/.@"
+  check "T9 mount's links give views" test -s "$F/docs/.@/guide.md/outline.tsv"
+  (cd "$F" && "$B" mount) >/dev/null
+  check "T9 mount again uses the running server" bash -c "'$B' status | $GREP -q 'server: running'"
+  (cd "$F" && "$B" unmount) >/dev/null
+  check "T9 unmount removes its links" test "$(find "$F" -name .@ -type l | wc -l)" = 0
+  check "T9 unmount leaves the server running" bash -c "'$B' status | $GREP -q 'server: running'"
+  check "T9 mount refuses two folders" bash -c "! '$B' mount '$F' '$F' 2>/dev/null"
+  stop_server
 fi
 
 echo "passed $PASS, failed $FAIL, skipped $SKIP"

@@ -21,14 +21,14 @@ duckeyefs gives the same tables as the `duckeye` CLI, with the CLI's columns, so
 pipeline works on either.
 
 duckeyefs is a separate program from `duckeye`, in the same repository, with its own
-release. `duckeye` does not need it. `duckeye --mount` and `duckeye --unmount` call it
-when it is installed.
+release. `duckeye` does not need it. `duckeye --fs ...` calls it when it is
+installed.
 
 ## Two modes
 
 | Mode | Command | Use it for |
 |---|---|---|
-| Linked | `duckeye --mount` in the project (or `duckeyefs serve`, then `duckeyefs link ~/proj`) | Your own projects. `.@` appears in the real folders, and the files stay editable |
+| Linked | `duckeye --fs mount` in the project (or `duckeyefs mount ~/proj`) | Your own projects. `.@` appears in the real folders, and the files stay editable |
 | Mount | `duckeyefs ~/proj ~/mnt/proj` | Containers and remote hosts, or a read-only copy for an agent |
 
 Both modes give the same bytes for every view. See [Modes and safety](modes.md).
@@ -54,9 +54,9 @@ Do not run duckeyefs as root. `duckeyefs serve` refuses to.
 
 ```sh
 cd ~/proj
-duckeye --mount           # starts the server if needed, and links every folder here
+duckeye --fs mount        # starts the server if needed, and links every folder here
 cat .@/README.md          # what is here, with real paths from your files
-duckeye --unmount         # takes the links out again
+duckeye --fs unmount      # takes the links out again
 ```
 
 Each companion folder has a `README.md` that lists its folders, with two or three real

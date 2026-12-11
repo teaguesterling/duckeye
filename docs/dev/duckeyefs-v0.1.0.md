@@ -515,6 +515,49 @@ Open before beta.2:
 - Whether `link` adds `.duckeye-formats` to `.git/info/exclude`, as it does `.@`. Proposal:
   no, because a pin is often worth sharing.
 
+### 4.8 Kind folders linked at the companion's top (proposed for beta.2, D13)
+
+Teague, 2026-12-11: "Should we symlink in the files/folders from a file's default domain
+to the .@ root? (E.g. .@/foo.html/sec/ -> .@/foo.html/doc/sec/)". Decided yes the same
+day, as below.
+
+```text
+.@/guide.md/sec  -> doc/sec          a relative symlink, listed
+.@/guide.md/code -> doc/code
+.@/server.go/fn  -> ast/fn
+.@/app.log/level -> log/level
+```
+
+- **What is linked.** Each kind folder of the file's default model (4.2), and nothing
+  else. The model's fixed tables (`links.tsv`, `schema.tsv`, ...) stay under the model
+  folder. A kind folder that would be empty gets no link, as it gets no listing.
+- **Symlinks, not copies.** `ls -l` shows where each one points. `find` and `grep -r` do
+  not follow symlinks, so a search inside `.@/F/` finds each unit once. `grep -R` and
+  `find -L` follow them and see each unit twice; that is the caller's choice.
+- **One canonical path.** `outline.tsv`, `README.md`, `bin/search` hits and every error
+  message give the full `MODEL/KIND/KEY` path. The link is a shorter way in, not a second
+  name to cite.
+- **Only the default model.** A model read through `as/` (4.6) gets no links at the top.
+  A pin from `set-format` (4.7) changes the default model, so it changes the links too.
+
+The rule for names:
+
+1. These names at a companion's top are reserved and always win: `README.md`,
+   `outline.tsv`, `outline.json`, `outline.md`, `error.txt`, `dynamic`, `bin`, `as`
+   (if D11 goes in), `.duckeye` (if D12 goes in), each model name (`doc`, `ast`, `log`,
+   `data`), and each whole-file view (`doc.md`, `log.tsv`, `data.csv`, ...).
+2. A kind folder whose name is reserved gets no link. It is still read through its model
+   folder.
+3. No kind folder takes a reserved name. Today none does: `sec code table`, `fn type var
+   mod`, `level source`, `col sheet`. A test (T3) checks every model's kinds against the
+   reserved list, so a new kind or a new top-level name that clashes fails CI.
+
+Cost: a markdown file's top lists 3 more entries, a code file's up to 4. The FUSE server
+already serves symlinks (linked mode). Evidence: rounds 10 and 11 kept results, not the
+paths agents typed, so there is no count of agents tripping on the model folder. Their
+one-call answers came mostly from `bin/search` and `outline.tsv`. The gain is a shorter
+path; the cost is a few entries in each listing.
+
 ## 5. Models, file types and formats
 
 | Model | File types in v0.1.0 | Reader | Extension needed |
@@ -809,6 +852,8 @@ Tests in the repo:
   `Response.json` case, kind folder against short form, and a unit named `README`.
   Query terms: each field, term order, `%2F` and `%25`, a bare word (error), a bad selector
   (error).
+  Beta.2 (D13): each top-level kind link reads the same bytes as its `MODEL/KIND` path,
+  and no model's kind folder has a reserved top-level name (4.8).
 - **T4 Mount safety.** Every write call returns `EROFS`; `find`, `grep -r`, `rg --hidden`,
   `du` and `tar` over the mount see the source plus one `.@` link per folder, and build no
   view; `.__duckeye/` is not listed; `ls .@/`, `cd .@` and `cat .@/F/outline.tsv` work through
@@ -992,6 +1037,12 @@ Open:
   verb lives (`.@/.duckeye/bin/`, `duckeyefs set` and `duckeye --fs set`), where the pin
   is stored (a `.duckeye-formats` file
   recommended), and the CLI reading it. Waits on his yes.
+
+Decided (beta.2):
+
+- **D13 Kind folders linked at the top (proposed for beta.2).** Teague, 2026-12-11,
+  section 4.8: yes. Relative symlinks from `.@/F/KIND` to `MODEL/KIND` for the default
+  model's kind folders only; reserved top-level names win, and no kind may take one.
 
 (The old question on the default of `--bin` went away when `dynamic/` became listed under
 both options.)

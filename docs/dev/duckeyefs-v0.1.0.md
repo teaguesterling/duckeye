@@ -207,27 +207,37 @@ Rules:
 duckeyefs is a separate program in the duckeye repo ("Separate, same repo", Teague,
 21:50). It has its own binary and its own tag, and `install.sh` installs it only when
 asked. `duckeye` itself does not depend on FUSE or on the server, so its macOS and Windows
-builds do not change: `--mount` and `--unmount` only call the `duckeyefs` binary.
+builds do not change: `--fs` only calls the `duckeyefs` binary.
+
+Teague, 2026-12-11, 04:27: "Maybe `duckeye --fs mount|unmount` instead of `--mount` to
+keep the namespaces clean?", then "Rename before v0.28.0". `--mount` and `--unmount` were
+never in a duckeye release (v0.27.0 does not have them), so the rename breaks no one.
 
 ```sh
-duckeye --mount [DIR]      # DIR defaults to .
-duckeye --unmount [DIR]
-eyesup [DIR]               # optional alias for duckeye --mount
-eyesup -d [DIR]            # optional alias for duckeye --unmount
+duckeye --fs mount [DIR]     # DIR defaults to .
+duckeye --fs unmount [DIR]
+duckeye --fs ARGS...         # any duckeyefs command: status, link, serve, set (4.7)
+eyesup [DIR]                 # optional alias for duckeye --fs mount
+eyesup -d [DIR]              # optional alias for duckeye --fs unmount
 ```
 
-- `duckeye --mount DIR` starts `duckeyefs serve` if it is not running, then runs
-  `duckeyefs link DIR`. Run again, it links new folders and changes nothing else.
-- `duckeye --unmount DIR` runs `duckeyefs unlink DIR`. It does not stop the server, which
+- `duckeye --fs ARGS...` runs `duckeyefs ARGS...`, with every argument after `--fs`
+  unchanged, and exits with its status.
+- `duckeyefs mount DIR` starts `duckeyefs serve` if it is not running, then runs
+  `duckeyefs link DIR`. It takes the options of both. Run again, it links new folders
+  and changes nothing else.
+- `duckeyefs unmount DIR` runs `duckeyefs unlink DIR`. It does not stop the server, which
   other linked folders may use.
 - Both print what they did: the server state and the number of links added or removed.
-- They need `duckeyefs` on the `PATH`. If it is missing, they say so, with the install
-  line, and exit 127.
+- `--fs` needs `duckeyefs` on the `PATH`. If it is missing, it says so and exits 127.
 - `eyesup` is a short name that `install.sh` adds only when asked, like the `de`, `dep`
   and `der` names. `eyesup -d` takes the links out.
-- In v0.1.0, `--mount` means linked mode with the shared per-user server. The names
-  `--mount-shared` (the same, said explicitly) and `--mount-standalone` (a separate
-  duckeyefs process for this folder only) are reserved for a later version (section 13).
+- Because `mount` and `unmount` are now duckeyefs commands, mount mode reads a source
+  folder with one of the command names (`serve`, `link`, `unlink`, `mount`, `unmount`,
+  `status`) as that command. Write it `./mount`.
+- `mount` means linked mode with the shared per-user server. The names `mount --shared`
+  (the same, said explicitly) and `mount --standalone` (a separate duckeyefs process for
+  this folder only) are reserved for a later version (section 13).
 
 ## 4. Path grammar
 
@@ -460,7 +470,7 @@ Teague, 2026-12-11, against `.@/.@/`: "I don't like .@/.@ maybe its
   "Maybe `duckeye --fs` passes to `duckeyefs` thus `duckeye --fs set -f log '*.json'` is
   `duckeyefs set -f log '*.json'`"). Everything after `--fs` goes to duckeyefs unchanged,
   so its `-f` is never read as duckeye's own `-f`. Without duckeyefs on the `PATH`, it
-  exits 127 with the install line, as `--mount` does (3.1). A flag does not change what
+  exits 127, as section 3.1 says. A flag does not change what
   `duckeye fs` means today (a file named `fs`).
 
 Where the pin is stored, compared:
@@ -823,10 +833,11 @@ Tests in the repo:
   exclude line is added once; `git status` shows no `.@`; a stopped server gives
   `No such file or directory` and real files still read and write; `serve` refuses root;
   the server's root and folders list nothing but `README.md` and `.@`; `find`,
-  `grep -r` and `rg --hidden` over `SRC` build no view. `duckeye --mount` starts a
-  stopped server and links; run twice it changes nothing; `duckeye --unmount` removes the
-  links and leaves the server running; with no `duckeyefs` on the `PATH` both exit 127;
-  `eyesup` and `eyesup -d` do the same as `--mount` and `--unmount`.
+  `grep -r` and `rg --hidden` over `SRC` build no view. `duckeyefs mount` starts a
+  stopped server and links `.`; run twice it uses the running server; `duckeyefs unmount`
+  removes the links and leaves the server running. In the CLI's tests, `duckeye --fs`
+  passes every argument unchanged and keeps duckeyefs's exit status, with no `duckeyefs`
+  on the `PATH` it exits 127, and `eyesup` and `eyesup -d` run `mount` and `unmount`.
 
 Gates before the beta is published (decision D3):
 
@@ -869,7 +880,7 @@ G1 is not used again.)
 | `F@.ext` short names | Not listed, so no glob matches them; a second name for each view; an agent cannot find them |
 | `F@/` beside the file, or a `🦆` name | Replaced by `.@/` (decision D8): `F@/` could not be listed without every tool walking it, and `🦆` is hard to type and costs agents more tokens per path |
 | Writing through the mount | Out of scope |
-| `duckeye --mount-standalone` (a separate duckeyefs process for one folder) and `--mount-shared` (the shared server, said explicitly) | Teague, 2026-12-10: "eventually". v0.1.0's `--mount` is the shared form; a standalone process per folder needs its own design for where it mounts and how it stops |
+| `duckeyefs mount --standalone` (a separate duckeyefs process for one folder) and `mount --shared` (the shared server, said explicitly); first named `--mount-standalone` and `--mount-shared` | Teague, 2026-12-10: "eventually". `mount` is the shared form; a standalone process per folder needs its own design for where it mounts and how it stops |
 | Plug-ins: extra virtual executables in `bin/` or extra files in a companion, added the way duckdb_mcp adds tools | Teague, 2026-12-10: "for another day". No design yet |
 | A watcher that links new folders, and a systemd user unit for `serve` | `link` again does the first; a unit file is a packaging choice |
 | A mirror of `/`, or a mount over the source (13.1 B and C) | Every file operation, or every write, would go through the daemon |
@@ -951,15 +962,17 @@ Decided:
   companion list and its own views do not collide and no `%2F` key is needed. Mount mode
   keeps relative links into `.__duckeye/` for containers.
 
-- **D10 `duckeye --mount` and `eyesup`.** "Let's also add a `duckeye --mount [.]` and
+- **D10 `duckeye --fs mount` and `eyesup`.** "Let's also add a `duckeye --mount [.]` and
   --unmount option and to set it up... and maybe --mount-standalone and --mount-shared
   eventually. Lastly, maybe an optional eyesup alias to add or remove directory links"
-  (Teague, 21:14). In v0.1.0: `--mount`, `--unmount` and the optional `eyesup` (section
-  3.1). Later: `--mount-standalone`, `--mount-shared` (section 13). Open: `--mount` writes
-  links and does not mount over `DIR`, so the name may surprise someone who knows FUSE;
-  the help text says what it does. Decided: duckeyefs is a separate program in the
-  duckeye repo, with its own binary and tag; `duckeye --mount` and `--unmount` are the
-  way in from the CLI ("Separate, same repo", Teague, 21:50, in answer to "Or should that
+  (Teague, 21:14). Renamed before v0.28.0 to `duckeye --fs mount` and `--fs unmount`,
+  with `--fs` passing every argument to duckeyefs (Teague, 2026-12-11, 04:24 and 04:27:
+  "to keep the namespaces clean", "Rename before v0.28.0"); the optional `eyesup` stays
+  (section 3.1). Later: `mount --standalone`, `mount --shared` (section 13). Open:
+  `mount` writes links and does not mount over `DIR`, so the name may surprise someone
+  who knows FUSE; the help text says what it does. Decided: duckeyefs is a separate
+  program in the duckeye repo, with its own binary and tag; `duckeye --fs` is the way in
+  from the CLI ("Separate, same repo", Teague, 21:50, in answer to "Or should that
   be a separate tool", 21:14). Today duckeyefs builds its views with its own DuckDB code,
   not with `duckeye-core`; release step 1 moves it.
 
@@ -986,7 +999,9 @@ both options.)
 ## 16. Release steps
 
 `duckeyefs-v0.1.0-beta.1` was published as a prerelease on 2026-12-10, after PRs #85,
-#86 and #87 merged. The steps below are kept as they were written.
+#86 and #87 merged. The steps below are kept as they were written. After beta.1, `--mount` and
+`--unmount` became `duckeye --fs mount|unmount` on branch `feat/fs-mount`, before
+duckeye v0.28.0 (3.1).
 
 1. Move `prototypes/duckeyefs` to `crates/duckeyefs` on `duckeye-core`, as its own binary
    (D10). Not done: PR #86 keeps it in `prototypes/` with its own DuckDB code.

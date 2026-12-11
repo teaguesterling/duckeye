@@ -558,6 +558,64 @@ paths agents typed, so there is no count of agents tripping on the model folder.
 one-call answers came mostly from `bin/search` and `outline.tsv`. The gain is a shorter
 path; the cost is a few entries in each listing.
 
+### 4.9 Line numbers in every view (proposed for beta.2, D14)
+
+Teague, 2026-12-11: "We should support some way to get line numbers in things." Decided yes
+the same day. Today code views (`ast/KIND/KEY`, `doc/code/KEY`) and markdown sections
+(`doc/sec/KEY`) carry line numbers. These do not, and beta.2 adds them:
+
+| Where | Today | Beta.2 |
+|---|---|---|
+| CLI `-n` on a document | refused ("code views only") | numbers a markdown or text file by its file lines, like `cat -n`, in the plain view and with `-S` / `-Q` |
+| `doc` whole document in the mount | only `doc.FMT`, no numbers | a bare `doc` view: the plain view with `-n` |
+| DOCX, EPUB, HTML (no source lines) | nothing to cite | block numbers: each block starts with `¶N`, its place in the document from 1; `outline.tsv` gives `start`/`end` as block numbers for these files and says so in a `unit` column note |
+| `data.FMT`, `data/sheet/NAME` | rows with no number | a `row` column first, from 1 (the file's data row, header not counted) |
+| `doc/table/KEY` | rows with no number | a `row` column first, and the table's source lines in the `.json` row where the file has lines |
+
+- The numbers are the file's, not the view's: line 120 of a section view is line 120 of the
+  file, so `sed -n 120p FILE` finds it. A block number is the same in every view of a file.
+- Formats with a "no numbers" column (the source extension on code) stay without numbers,
+  so a copy still pastes clean.
+- CLI and mount give the same bytes (T2 grows by these views).
+
+### 4.10 Writing to documents (planned after beta, D15)
+
+Teague, 2026-12-11: "We really should consider planning the ability to write to documents
+too." Decided: plan it for after the beta. This is the plan, not a beta.2 item.
+
+A write is a splice by address: replace one unit (a section, a function, a table, a code
+block), named by its path, in the source file. The rest of the file is left byte for byte.
+
+```sh
+duckeye --replace 'sec#installer-options' new.md guide.md      # CLI first
+duckeye --replace '.func#serve' - server.go < serve.go          # from stdin
+.@/guide.md/bin/replace doc/sec/installer-options < new.md      # then the mount's bin/
+```
+
+- **Text formats only.** Markdown, source code, CSV and TSV, where the unit has a line
+  range. DOCX, EPUB, HTML, PDF and Parquet refuse (exit 64): a round trip through markdown
+  loses their formatting.
+- **No lost edits.** The verb reads the file, finds the unit's line range, and writes only
+  if the file is unchanged since that read (size, mtime and a hash). A changed file exits 1
+  and says so. `--expect HASH` takes the hash that `outline.tsv` gives (a new `hash`
+  column), so an agent can write against the version it read.
+- **Dry run first.** `--diff` prints the unified diff and writes nothing. The write itself
+  goes to a temp file in the same folder and is renamed over the original, so a reader never
+  sees half a file.
+- **Checked after.** The new file is parsed again; if the unit's key or kind changed (a
+  section that lost its heading, code that no longer parses), the write is undone and exits 1,
+  unless `--force`.
+- **CLI first, mount second.** The mount gets the same verb in `bin/` (D2), which calls the
+  CLI. It does not take writes to view files: editors save by writing a temp file and
+  renaming it, and a write arrives in pieces, so a write to `doc/sec/KEY` cannot tell a
+  half write from a whole one. The mount stays read-only (T4) unless started with `--write`,
+  and even then only `bin/replace` writes.
+- **Code.** For code, a later step can use sitting_duck's `ast_unparse_from` to check
+  that the new text parses as the same kind of definition before the splice.
+
+Open for the design: insert and delete (not only replace), several units in one call, and
+whether `set-format` (4.7) is the first writing verb or this is.
+
 ## 5. Models, file types and formats
 
 | Model | File types in v0.1.0 | Reader | Extension needed |
@@ -1043,6 +1101,13 @@ Decided (beta.2):
 - **D13 Kind folders linked at the top (proposed for beta.2).** Teague, 2026-12-11,
   section 4.8: yes. Relative symlinks from `.@/F/KIND` to `MODEL/KIND` for the default
   model's kind folders only; reserved top-level names win, and no kind may take one.
+- **D14 Line numbers in every view (proposed for beta.2).** Teague, 2026-12-11, section
+  4.9: yes. CLI `-n` on documents, a numbered bare `doc` view, block numbers (`¶N`) for
+  DOCX, EPUB and HTML, and a `row` column on data and table views.
+- **D15 Writing to documents (planned after beta).** Teague, 2026-12-11, section 4.10:
+  yes, as a plan. A splice by address through a CLI verb, then `bin/replace`; text formats
+  only; a hash check, a dry-run diff and a reparse; the mount stays read-only unless
+  `--write`.
 
 (The old question on the default of `--bin` went away when `dynamic/` became listed under
 both options.)

@@ -427,6 +427,17 @@ fn class_view(state: &AppState, path: &PathBuf, text: &str, language: &str, ch: 
     Some((class, Some(format!("<style>{CLASS_CSS}</style>{body}")), anchors))
 }
 
+/// A markdown file's front matter, made visible (as the CLI's plain view does). duckeye's HTML
+/// starts with it in a `<script>`, which a page does not show: that one leading script becomes a
+/// `<pre>`. HTML without it comes back unchanged. TOML front matter has the same `+yaml` type.
+fn show_front_matter(html: &str) -> String {
+    let split = html.strip_prefix("<script type=\"application/vnd.frontmatter+yaml\">").and_then(|rest| rest.split_once("</script>"));
+    let Some((text, body)) = split else { return html.to_string() };
+    // The writer puts `<\/` for `</`, so that the text cannot end the script.
+    let text = text.trim_matches('\n').replace("<\\/", "</").replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    format!("<pre class=\"frontmatter\">{text}</pre>{body}")
+}
+
 /// Builds the view of what was opened, in the chosen mode, output, style and theme.
 fn build(state: &AppState, opened: &Opened, ch: &Choice, t0: Instant) -> Result<View, String> {
     let detected = match opened { Opened::File { reader, .. } => *reader, Opened::Text { .. } => Reader::Text };
@@ -646,7 +657,9 @@ fn build(state: &AppState, opened: &Opened, ch: &Choice, t0: Instant) -> Result<
                 Ok((body, md, toc))
             })?;
             toc = t;
-            let fragment = if is_preformatted(output) || ch.code { text_fragment(&body) } else { body.clone() };
+            let fragment = if is_preformatted(output) || ch.code { text_fragment(&body) }
+                else if *reader == Reader::Markdown { show_front_matter(&body) }
+                else { body.clone() };
             let fragment = if doc_left > 0 {
                 fragment + &format!("<div class=\"gap\" data-skipped=\"{doc_left}\">⋮ {} more blocks not loaded</div>", data::thousands(doc_left))
             } else { fragment };

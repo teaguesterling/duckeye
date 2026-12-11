@@ -881,7 +881,9 @@ update() {
   return $rc
 }
 
-lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+# lower S: S in lower case, with bash's own ${1,,} (bash 4, which the script already
+# needs for ${x^^}). No tr process. Only format names, colours and suffixes pass here.
+lower() { printf '%s' "${1,,}"; }
 
 # SQL single-quoted literal: double the quotes.
 q() { printf '%s' "${1//\'/\'\'}"; }
@@ -1897,22 +1899,29 @@ fi
 # Normalise into a synthetic extension for the document table only. $fmt itself stays
 # as typed, because raw mode reads it as a DuckDB reader name where txt means csv, not
 # markdown.
-norm=$fmt
+# format_alias NAME: a format name as typed with -f, as the synthetic extension the
+# document table dispatches on. A name not listed comes back as given. Pure: no globals.
+format_alias() {
+  case $1 in
+    latex)          printf tex ;;
+    markdown)       printf md ;;
+    htm)            printf html ;;
+    text|txt|plain) printf md ;;    # plain text is legible markdown
+    python)         printf py ;;
+    bash|shell|zsh) printf sh ;;
+    javascript)     printf js ;;
+    typescript)     printf ts ;;
+    rust)           printf rs ;;
+    golang)         printf go ;;
+    ruby)           printf rb ;;
+    c++)            printf cpp ;;
+    pandoc|pandoc_ast) printf pandoc_ast ;;
+    log|transcript) printf family ;;   # the .family arm: duckeye's own log and transcript readers (no panduck)
+    *) printf '%s' "$1" ;;
+  esac
+}
+norm=$(format_alias "$fmt")
 case $norm in
-  latex)          norm=tex ;;
-  markdown)       norm=md ;;
-  htm)            norm=html ;;
-  text|txt|plain) norm=md ;;    # plain text is legible markdown
-  python)         norm=py ;;
-  bash|shell|zsh) norm=sh ;;
-  javascript)     norm=js ;;
-  typescript)     norm=ts ;;
-  rust)           norm=rs ;;
-  golang)         norm=go ;;
-  ruby)           norm=rb ;;
-  c++)            norm=cpp ;;
-  pandoc|pandoc_ast) norm=pandoc_ast ;;
-  log|transcript) norm=family ;;   # the .family arm: duckeye's own log and transcript readers (no panduck)
   ast|code)
     if [[ -n $ast_lang ]]; then
       norm=auto              # ast:X names the language; nothing to sniff

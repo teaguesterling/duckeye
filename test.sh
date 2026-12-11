@@ -3903,6 +3903,34 @@ has 'eyesup is --fs mount' 'fs: [mount] [src]' env PATH="$TMP/fsbin:$PATH" "$TMP
 has 'eyesup -d is --fs unmount' 'fs: [unmount]' env PATH="$TMP/fsbin:$PATH" "$TMP/fsbin/eyesup" -d
 exits_with '--mount is gone (use --fs mount)' 64 'unknown option' "$SCRIPT" --mount
 
+# B1, CLI: a file or folder that exists as written is opened as that file, not read as a glob.
+# Each name has a decoy that the glob reading of it would also match. A name that does not exist
+# stays a glob (last two cases).
+lp=$TMP/lit; mkdir -p "$lp/h[1]" "$lp/h1" "$lp/g"
+printf 'id\nLIT_BR\n' >"$lp/a[1].csv";  printf 'id\nDECOY_BR\n' >"$lp/a1.csv"
+printf 'id\nLIT_ST\n' >"$lp/b*.csv";    printf 'id\nDECOY_ST\n' >"$lp/bz.csv"
+printf 'id\nLIT_QM\n' >"$lp/c?.csv";    printf 'id\nDECOY_QM\n' >"$lp/cz.csv"
+printf 'id\nLIT_DIR\n' >"$lp/h[1]/f.csv"; printf 'id\nDECOY_DIR\n' >"$lp/h1/f.csv"
+printf '# LIT_MD\n\ntext\n' >"$lp/d[1].md";  printf '# DECOY_MD\n\ntext\n' >"$lp/d1.md"
+printf '<html><body><h1>LIT_HT</h1></body></html>\n' >"$lp/e[1].html"
+printf '<html><body><h1>DECOY_HT</h1></body></html>\n' >"$lp/e1.html"
+printf 'id\nG_ONE\n' >"$lp/g/x1.csv"; printf 'id\nG_TWO\n' >"$lp/g/x2.csv"
+printf 'id\nLIT_JS\n' >"$lp/j1.csv"
+for c in 'a[1].csv:LIT_BR:DECOY_BR' 'b*.csv:LIT_ST:DECOY_ST' 'c?.csv:LIT_QM:DECOY_QM' 'h[1]/f.csv:LIT_DIR:DECOY_DIR'; do
+  IFS=: read -r nm want decoy <<<"$c"
+  has     "literal path $nm opens that file"  "$want"  $DUCKEYE -d "$lp/$nm"
+  no_leak "literal path $nm is not a glob"    "$decoy" $DUCKEYE -d "$lp/$nm"
+done
+has     'literal path d[1].md opens that file'    LIT_MD   $DUCKEYE -d "$lp/d[1].md"
+no_leak 'literal path d[1].md is not a glob'      DECOY_MD $DUCKEYE -d "$lp/d[1].md"
+has     'literal path e[1].html opens that file'  LIT_HT   $DUCKEYE -d "$lp/e[1].html"
+no_leak 'literal path e[1].html is not a glob'    DECOY_HT $DUCKEYE -d "$lp/e[1].html"
+has     'literal path e[1].html renders that file'    LIT_HT   $DUCKEYE -t md "$lp/e[1].html"
+no_leak 'literal path e[1].html render is no glob'    DECOY_HT $DUCKEYE -t md "$lp/e[1].html"
+has     'a real glob still matches the first file'  G_ONE $DUCKEYE -d "$lp/g/*.csv"
+has     'a real glob still matches the second file' G_TWO $DUCKEYE -d "$lp/g/*.csv"
+has     'a glob that names no file stays a glob'    LIT_JS $DUCKEYE -d "$lp/j?.csv"
+
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then
   printf ', %d known-broken upstream' "$known"

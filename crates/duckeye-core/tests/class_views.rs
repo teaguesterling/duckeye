@@ -408,6 +408,42 @@ fn a_python_comment_joins_the_definition_and_its_decorator() {
     for want in at(&[("f", 2), ("g", 5), ("visit", 8)]) { assert!(rows.contains(&want), "{want:?} not in {rows:?}"); }
 }
 
+/// Asserts that each case lists each wanted (name, start_line), and reports every case that does not.
+fn each_starts(cases: &[(&str, &str, &str, &[(&str, u32)])]) {
+    let mut wrong = Vec::new();
+    for (language, file, src, want) in cases {
+        let rows = starts(language, file, src);
+        if !at(want).iter().all(|w| rows.contains(w)) { wrong.push(format!("{file} {src:?}: want {want:?}, got {rows:?}")); }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_comment_or_attribute_on_its_items_own_line_does_not_join_the_next_item() {
+    each_starts(&[
+        ("rust", "f1.rs", "#[inline] fn a() {}\nfn b() {}\n", &[("a", 1), ("b", 2)]),
+        ("rust", "f2.rs", "/** about a */ fn a() {}\nfn b() {}\n", &[("a", 1), ("b", 2)]),
+        ("rust", "f3.rs", "/* x */ const A: u32 = 1;\nfn b() {}\n", &[("A", 1), ("b", 2)]),
+        ("rust", "f4.rs", "#[cfg(unix)] use std::os;\nfn b() {}\n", &[("b", 2)]),
+        ("c", "f5.c", "/* a */ int a(void) { return 0; }\nint b(void) { return 0; }\n", &[("a", 1), ("b", 2)]),
+        ("go", "f6.go", "package p\n\n/* a */ func a() {}\nfunc b() {}\n", &[("a", 3), ("b", 4)]),
+        ("javascript", "f7.js", "/* a */ function a() {}\nfunction b() {}\n", &[("a", 1), ("b", 2)]),
+        // The comment or attribute starts higher up and ends on its item's line.
+        ("rust", "f8.rs", "/* One.\n   Two. */ fn a() {}\nfn b() {}\n", &[("a", 1), ("b", 3)]),
+        ("rust", "f9.rs", "#[allow(\n    dead_code\n)] fn a() {}\nfn b() {}\n", &[("a", 1), ("b", 4)]),
+    ]);
+}
+
+#[test]
+fn a_comment_on_its_own_line_still_joins_the_item_below() {
+    each_starts(&[
+        ("rust", "g1.rs", "/// Doc.\n#[inline] fn a() {}\nfn b() {}\n", &[("a", 1), ("b", 3)]),
+        ("c", "g2.c", "int x;\n// about f\nint f(void) { return 0; }\n", &[("f", 2)]),
+        ("go", "g3.go", "package p\n\n// about f\nfunc f() {}\n", &[("f", 3)]),
+        ("javascript", "g4.js", "// about f\nfunction f() {}\n", &[("f", 1)]),
+    ]);
+}
+
 #[test]
 fn the_contents_point_where_the_section_starts() {
     let dir = std::env::temp_dir().join(format!("duckeye-starts-toc-{}", std::process::id()));

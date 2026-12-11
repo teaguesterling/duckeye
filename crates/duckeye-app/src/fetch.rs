@@ -60,17 +60,66 @@ pub fn fetch(url: &str, dir: &Path, id: u64, link: bool, granted: bool) -> Resul
     Ok((path, what, final_url))
 }
 
+/// Whether a typed query may offer `url` (#134): checked before the user is asked.
+pub fn check_typed(url: &str) -> Result<(), String> {
+    let uri: ureq::http::Uri = url.parse().map_err(|_| format!("{url} is not a web address duckeye can read"))?;
+    let (Some(host), Some(authority)) = (uri.host(), uri.authority()) else { return Err(format!("{url} has no host")) };
+    // A name before @ reads as the host and is not (share::url_host drops it).
+    if authority.as_str().contains('@') { return Err(format!("{url}: an address with a user name is not read")); }
+    // No DNS before the yes: a literal address is checked as itself, a name by its spelling
+    // (192.0.2.1 stands for "not looked up yet"). The fetch looks it up and checks the result.
+    let unresolved = |netloc: &str| Ok(vec![netloc.parse().unwrap_or_else(|_| std::net::SocketAddr::from(([192, 0, 2, 1], 443)))]);
+    public(host, uri.port_u16().unwrap_or(443), unresolved).map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn lookup(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    std::net::ToSocketAddrs::to_socket_addrs(netloc).map(|a| a.collect())
+}
+
+/// share::public_addrs; an address is this device's own when a socket can bind to it.
+fn public(host: &str, port: u16, lookup: impl Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    duckeye_core::share::public_addrs(&format!("{host}:{port}"), lookup, |ip| std::net::UdpSocket::bind((ip, 0)).is_ok())
+}
+
+/// A confirmed URL's bytes, as a copy in `dir` (#134): DuckDB reads the copy, never the web.
+/// The resolver checks every connection, redirects included; https only, redirects included.
+pub fn fetch_typed(url: &str, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let host = url.parse::<ureq::http::Uri>().ok().and_then(|u| u.host().map(str::to_string)).ok_or_else(|| format!("{url} has no host"))?;
+    let resp = match build(true, LocalNetwork { granted: false, link: true, typed: Some(host) }).get(url).call() {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(code)) => return Err(format!("{url}: HTTP {code}")),
+        Err(ureq::Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(e.to_string()),
+        Err(e) => return Err(format!("fetch failed: {e}")),
+    };
+    let mut bytes = Vec::new();
+    resp.into_body().into_with_config().reader().take(MAX_BYTES + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("fetch failed while reading: {e}"))?;
+    check_size(bytes.len() as u64)?;
+    // DuckDB picks a reader by the file's suffixes (.csv, .csv.gz, .parquet): keep the address's.
+    let file = duckeye_core::reader::url_path(url).rsplit('/').next().unwrap_or("");
+    let ext: String = file.split_once('.').map(|(_, e)| e).unwrap_or("").chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
+    let path = dir.join(if ext.is_empty() || ext.len() > 40 { name.to_string() } else { format!("{name}.{ext}") });
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
 /// The one agent for every fetch: `link` is https only and never this phone itself; the resolver
 /// checks every connection, redirects included.
 fn agent(link: bool, granted: bool) -> ureq::Agent {
+    build(link, LocalNetwork { granted, link, typed: None })
+}
+
+fn build(https_only: bool, resolver: LocalNetwork) -> ureq::Agent {
     // No proxy from the environment: through a proxy, the resolver would check the proxy's address.
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .user_agent(UA)
         .proxy(None)
-        .https_only(link)
+        .https_only(https_only)
         .build();
-    ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::new(), LocalNetwork { granted, link })
+    ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::new(), resolver)
 }
 
 /// The gallery's Download (#75; #93 review F1, CISO S3): an image, with the guard kind of the
@@ -98,7 +147,7 @@ pub fn fetch_image(url: &str, link: bool, granted: bool) -> Result<(Vec<u8>, Str
 /// The resolver: every connection, redirects included, goes to a local-network address only with
 /// the permission (share::local_network_addrs), and only to the addresses it checked.
 #[derive(Debug)]
-struct LocalNetwork { granted: bool, link: bool }
+struct LocalNetwork { granted: bool, link: bool, typed: Option<String> }
 
 impl ureq::unversioned::resolver::Resolver for LocalNetwork {
     fn resolve(
@@ -110,7 +159,12 @@ impl ureq::unversioned::resolver::Resolver for LocalNetwork {
         let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
         let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("http") { 80 } else { 443 });
         let netloc = format!("{host}:{port}");
-        let addrs = duckeye_core::share::local_network_addrs(&netloc, self.granted, self.link, |n| std::net::ToSocketAddrs::to_socket_addrs(n).map(|a| a.collect()))
+        // The yes named one host (#134): a redirect may not leave it.
+        if let Some(asked) = self.typed.as_deref().filter(|asked| !asked.eq_ignore_ascii_case(host)) {
+            return Err(ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                format!("{asked} sent a redirect to {host}: duckeye reads only from the host you said yes to"))));
+        }
+        let addrs = if self.typed.is_some() { public(host, port, lookup) } else { duckeye_core::share::local_network_addrs(&netloc, self.granted, self.link, lookup) }
             .map_err(ureq::Error::Io)?;
         let mut out = self.empty();
         // ResolvedSocketAddrs holds 16 addresses; push past that would panic.
@@ -118,5 +172,29 @@ impl ureq::unversioned::resolver::Resolver for LocalNetwork {
             out.push(a);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ureq::unversioned::{resolver::Resolver, transport::{time, NextTimeout}};
+
+    /// ureq asks the resolver for every hop of a redirect (#134): the yes named one host.
+    #[test]
+    fn a_confirmed_fetch_stays_on_its_host() {
+        let resolve = |url: &str| LocalNetwork { granted: false, link: true, typed: Some("a.invalid".into()) }
+            .resolve(&url.parse().unwrap(), &Default::default(), NextTimeout { after: time::Duration::NotHappening, reason: ureq::Timeout::Global, per_read: None, per_write: None })
+            .err().map(|e| e.to_string()).unwrap_or_default();
+        let e = resolve("https://b.invalid/x");
+        assert!(e.contains("a.invalid") && e.contains("b.invalid") && e.contains("redirect"), "{e}");
+        for same in ["https://a.invalid/other", "https://A.INVALID:8443/x"] { assert!(!resolve(same).contains("redirect"), "{same}"); }
+    }
+
+    /// No DNS before the yes (#134): a name is looked up only by the fetch.
+    #[test]
+    fn the_check_before_the_ask_looks_nothing_up() {
+        check_typed("https://no-such-name.invalid/a.csv").unwrap();
+        for url in ["https://10.0.0.1/a", "https://[::1]/a", "https://localhost/a", "https://nas.local/a"] { assert!(check_typed(url).is_err(), "{url}"); }
     }
 }

@@ -371,6 +371,14 @@ pub fn yaml(conn: &Connection, table: &str, scratch: &std::path::Path, limit: us
 mod tests {
     use super::*;
 
+    /// Self-test lists the extensions on the engine the app uses, which is locked (#135).
+    #[test]
+    fn a_locked_engine_still_lists_its_extensions() {
+        let conn = open(None, &[]).unwrap();
+        let list = loaded(&conn).unwrap();
+        assert!(list.iter().any(|x| x.starts_with("parquet ")), "{list:?}");
+    }
+
     /// A file name is not a glob (B1): `a[1]`, `a*` and `a?` are files, each with its own marker, beside
     /// `a1`. Every engine call that binds a path must open the file it was given, under the file lock.
     #[test]

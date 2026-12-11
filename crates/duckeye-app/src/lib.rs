@@ -79,7 +79,8 @@ pub enum ShareIn {
     Page { path: String, url: String },
     /// A table expression typed in the address bar (phase 2j). Only the page's address form
     /// sends this; a share from another app never does, so a share cannot run SQL.
-    Sql { sql: String },
+    /// `web`: the addresses the user said yes to, for this run (#134).
+    Sql { sql: String, #[serde(default)] web: Vec<String> },
     /// A link from another app (duckeye://open?url=…): Bridge.kt passes the url as it came;
     /// share::link_target checks it, and it only ever opens as a page.
     Link { url: String },
@@ -91,7 +92,7 @@ pub enum ShareIn {
     Read { path: String },
     /// The table box (sources, phase A): a table of the database at `path`, or a query in it.
     /// Only the page's table box sends this, so it is typed SQL too, never shared text.
-    Table { path: String, name: String, table: String, #[serde(default)] confirm: bool },
+    Table { path: String, name: String, table: String, #[serde(default)] confirm: bool, #[serde(default)] web: Vec<String> },
 }
 
 impl From<ShareIn> for Share {
@@ -101,7 +102,7 @@ impl From<ShareIn> for Share {
             ShareIn::File { path, mime, name } => Share::File { path, mime, name },
             ShareIn::Page { path, url } => Share::Page { path, url },
             // open_share runs a typed expression itself, before it classifies a share.
-            ShareIn::Sql { sql } => Share::Text { text: sql },
+            ShareIn::Sql { sql, .. } => Share::Text { text: sql },
             ShareIn::Table { table, .. } => Share::Text { text: table },
             ShareIn::Read { path } => Share::Text { text: path },
             ShareIn::Link { url } => Share::Link { url },
@@ -741,13 +742,13 @@ fn detach_db(state: &AppState) -> Result<(), String> {
 fn open_db(state: &AppState, path: &str, kind: source::DbKind, name: &str, dir: &std::path::Path, gen: u64) -> Result<(Opened, String), String> {
     let db = attach_db(state, path, kind, name)?;
     let start = source::first(&db.tables).map(|i| db.tables[i].label()).unwrap_or_else(source::list_sql);
-    let (o, label) = open_db_table(state, &db, &start, false, dir, gen)?;
+    let (o, label) = open_db_table(state, &db, &start, false, &[], dir, gen)?;
     Ok((o, if source::first(&db.tables).is_none() { "tables".to_string() } else { label }))
 }
 
 /// The table box: a table of `db` or a query in it, run as a typed expression (open_sql:
 /// one statement, its result saved as parquet). Returns the page and the box's label.
-fn open_db_table(state: &AppState, db: &Db, text: &str, confirmed: bool, dir: &std::path::Path, gen: u64) -> Result<(Opened, String), String> {
+fn open_db_table(state: &AppState, db: &Db, text: &str, confirmed: bool, web: &[String], dir: &std::path::Path, gen: u64) -> Result<(Opened, String), String> {
     let (select, label) = match source::pick(text, &db.tables) {
         // A view is the file's own SQL: it runs only once the reader confirms (security review).
         // So does a table with a generated column: its expression runs on every read (CISO ruling 1).
@@ -759,7 +760,9 @@ fn open_db_table(state: &AppState, db: &Db, text: &str, confirmed: bool, dir: &s
         source::Pick::Query => (text.trim().to_string(), "query".to_string()),
         source::Pick::Unknown => return Err(format!("No table named \"{}\" in {}. Pick one from the list, or type a query (FROM …, SELECT …).", text.trim(), db.name)),
     };
-    let opened = match open_sql(state, &select, dir, gen)? {
+    // Only the user's own query may ask for the web (#134); a table of the list is not typed.
+    let run = if label == "query" { open_typed(state, &select, web, dir, gen, &fetch::check_typed, &fetch::fetch_typed) } else { open_sql(state, &select, dir, gen) };
+    let opened = match run? {
         Opened::File { path, reader, base_url, .. } => Opened::File { path, reader, base_url, title: format!("{} › {label}", db.name) },
         o => o,
     };
@@ -883,6 +886,47 @@ fn open_sql(state: &AppState, text: &str, dir: &std::path::Path, gen: u64) -> Re
     Ok(Opened::File { path, reader, base_url: None, title })
 }
 
+/// A query the user typed (#134). `yes`: the addresses the user said yes to, for this run only.
+/// The engine stays locked (DuckDB follows a redirect out of an allowed https prefix, measured):
+/// when it refuses an address the user typed, the app fetches that address itself, through the
+/// guard, and the query reads the copy. SQL stored in a file names its address in no typed
+/// literal, so it stays refused.
+fn open_typed(state: &AppState, text: &str, yes: &[String], dir: &std::path::Path, gen: u64,
+    check: &dyn Fn(&str) -> Result<(), String>, get: &dyn Fn(&str, &std::path::Path, &str) -> Result<PathBuf, String>) -> Result<Opened, String> {
+    // Only the literals the query reads: they alone are checked, listed, fetched and replaced.
+    let mut typed = data::https_literals(text);
+    typed.retain(|(at, _)| data::is_read_path(text, at));
+    let (mut sql, mut copies) = (text.to_string(), Vec::<(String, PathBuf)>::new());
+    let result = loop {
+        let refusal = match open_sql(state, &sql, dir, gen) { Err(e) => e, ok => break ok };
+        // The address DuckDB refused, if the user typed it.
+        let Some((_, url)) = typed.iter().find(|(_, u)| refusal.contains(&format!("Cannot access file \"{u}\""))) else { break Err(refusal) };
+        let mut urls: Vec<&String> = typed.iter().map(|(_, u)| u).collect();
+        urls.sort();
+        urls.dedup();
+        if !yes.contains(url) {
+            if let Err(e) = urls.iter().try_for_each(|u| check(u)) { break Err(e); }
+            let mut hosts: Vec<String> = urls.iter().map(|u| host_of(u)).collect();
+            hosts.dedup();
+            break Err(format!("confirm-web: {}", serde_json::json!({ "hosts": hosts, "urls": urls, "refusal": refusal })));
+        }
+        // Already read from its copy: this refusal is from SQL that is not the typed literal.
+        if copies.iter().any(|(c, _)| c == url) { break Err(refusal); }
+        let copy = match get(url, dir, &format!("web-{gen}-{}", copies.len())) { Ok(p) => p, Err(e) => break Err(e) };
+        copies.push((url.clone(), copy));
+        // From the typed text each time: the copy's path in place of each literal fetched so far.
+        sql = text.to_string();
+        for (at, u) in typed.iter().rev() {
+            if let Some((_, p)) = copies.iter().find(|(c, _)| c == u) {
+                sql.replace_range(at.clone(), &format!("'{}'", p.display().to_string().replace('\'', "''")));
+            }
+        }
+    };
+    for (_, p) in &copies { let _ = std::fs::remove_file(p); }
+    // The title is what was typed, not the copy's path.
+    result.map(|o| match o { Opened::File { path, reader, base_url, .. } => Opened::File { path, reader, base_url, title: text.trim().chars().take(60).collect() }, o => o })
+}
+
 /// For "Open with": the page URL, or the file's path and MIME type.
 fn target_of(opened: &Opened) -> (Option<String>, Option<String>) {
     match opened {
@@ -941,11 +985,11 @@ pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String
         *st.db.lock().unwrap() = Some(db);
         db_label = Some(label);
         o
-    } else if let ShareIn::Table { path, name, table, confirm } = &share {
+    } else if let ShareIn::Table { path, name, table, confirm, web } = &share {
         let kind = std::fs::File::open(path).ok().and_then(|mut f| { let mut h = [0u8; 16]; let n = std::io::Read::read(&mut f, &mut h).ok()?; source::sniff(&h[..n]) })
             .or_else(|| source::by_name(None, Some(name))).ok_or("this file is not a database")?;
         let db = attach_db(&st, path, kind, name)?;
-        let (o, label) = open_db_table(&st, &db, table, *confirm, &cache.join("sql"), gen)?;
+        let (o, label) = open_db_table(&st, &db, table, *confirm, web, &cache.join("sql"), gen)?;
         db_label = Some(label);
         o
     } else if let ShareIn::Read { path } = &share {
@@ -957,9 +1001,9 @@ pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String
         let title = real.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         // A file:// base makes it a page everywhere reading mode is decided (base_url.is_some()).
         Opened::File { base_url: Some(format!("file://{}", real.display())), path: real, reader: Reader::Html, title }
-    } else if let ShareIn::Sql { sql } = &share {
+    } else if let ShareIn::Sql { sql, web } = &share {
         detach_db(&st)?;   // the address's expression stands alone
-        open_sql(&st, sql, &cache.join("sql"), gen)?
+        open_typed(&st, sql, web, &cache.join("sql"), gen, &fetch::check_typed, &fetch::fetch_typed)?
     } else { match classify(share.into())? {
         Source::Database { path, kind, name } => {
             let name = name.unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
@@ -1292,5 +1336,149 @@ mod locked_flows {
         let e = open_sql(&state, "read_csv('https://127.0.0.1:9/a.csv')", &dir, 3).err().expect("a typed URL is refused");
         assert!(e.contains("Permission Error"), "{e}");
         std::fs::remove_dir_all(&cache).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod typed_urls {
+    use super::*;
+    use std::cell::RefCell;
+
+    const URL: &str = "https://example.test/d/a.csv";
+
+    struct T { state: AppState, root: PathBuf, cache: PathBuf, got: RefCell<Vec<String>>, gen: std::cell::Cell<u64> }
+    impl T {
+        fn new(name: &str) -> T {
+            let root = std::env::temp_dir().join(format!("duckeye-typed-{name}-{}", std::process::id()));
+            let cache = root.join("cache");
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(root.join("canary.txt"), "CANARY").unwrap();
+            let state = AppState::new(Ok(cache.clone()), None);
+            T { state, root, cache, got: Default::default(), gen: Default::default() }
+        }
+        /// open_typed with a stand-in for the web: every address answers one small CSV.
+        fn run(&self, sql: &str, yes: &[&str]) -> Result<Opened, String> {
+            self.gen.set(self.gen.get() + 1);
+            let yes: Vec<String> = yes.iter().map(|s| s.to_string()).collect();
+            open_typed(&self.state, sql, &yes, &self.cache.join("sql"), self.gen.get(), &|_| Ok(()), &|url, dir, name| {
+                self.got.borrow_mut().push(url.to_string());
+                assert!(self.got.borrow().len() < 5, "the same address is fetched again and again");
+                let p = dir.join(format!("{name}.csv"));
+                std::fs::write(&p, "a,b\n1,2\n").map_err(|e| e.to_string())?;
+                Ok(p)
+            })
+        }
+        fn err(&self, sql: &str, yes: &[&str]) -> String { self.run(sql, yes).err().expect(sql) }
+    }
+    impl Drop for T { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); } }
+
+    #[test]
+    fn a_typed_https_read_asks_and_names_the_host() {
+        let t = T::new("ask");
+        let e = t.err(&format!("read_csv('{URL}')"), &[]);
+        let ask: serde_json::Value = serde_json::from_str(e.strip_prefix("confirm-web: ").expect(&e)).unwrap();
+        assert_eq!(ask["hosts"], serde_json::json!(["example.test"]));
+        assert_eq!(ask["urls"], serde_json::json!([URL]));
+        assert!(ask["refusal"].as_str().unwrap().contains("Permission Error"), "{e}");
+        assert!(t.got.borrow().is_empty(), "nothing is fetched before a yes");
+    }
+
+    #[test]
+    fn a_yes_runs_once_and_the_next_run_asks_again() {
+        let t = T::new("once");
+        let sql = format!("FROM '{URL}'");
+        let Ok(Opened::File { path, .. }) = t.run(&sql, &[URL]) else { panic!("{:?}", t.run(&sql, &[URL]).err()) };
+        assert!(path.exists());
+        assert_eq!(*t.got.borrow(), [URL]);
+        let left: Vec<_> = std::fs::read_dir(t.cache.join("sql")).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|n| n.starts_with("web-")).collect();
+        assert!(left.is_empty(), "the copy goes after the run: {left:?}");
+        assert!(t.err(&sql, &[]).starts_with("confirm-web: "), "no memory of the yes");
+        assert!(t.err("read_csv('https://other.test/b.csv')", &[URL]).starts_with("confirm-web: "), "a yes is for its own address");
+    }
+
+    #[test]
+    fn stored_sql_never_asks() {
+        let t = T::new("stored");
+        let db = t.cache.join("v.duckdb").display().to_string();
+        duckdb::Connection::open_in_memory().unwrap().execute_batch(&format!(
+            "ATTACH '{db}' AS w; CREATE MACRO w.main.m() AS TABLE SELECT * FROM read_text('{URL}')")).unwrap();
+        with_conn(&t.state, |c| c.execute_batch(&format!("ATTACH '{db}' AS d (READ_ONLY)")).map_err(|e| e.to_string())).unwrap();
+        for sql in ["FROM d.main.m()"] {
+            let e = t.err(sql, &[URL]);
+            assert!(e.contains("Permission Error") && !e.starts_with("confirm"), "{sql}: {e}");
+        }
+        assert!(t.got.borrow().is_empty());
+        // Typed beside it as data, the same address is not fetched (#136 F2); the stored read stays refused.
+        let e = t.err(&format!("SELECT '{URL}' AS u, * FROM d.main.m()"), &[URL]);
+        assert!(e.contains("Permission Error") && !e.starts_with("confirm"), "{e}");
+        assert!(t.got.borrow().is_empty());
+        // Typed, the same address does ask, so the refusal above is about where it is written.
+        assert!(t.err(&format!("read_text('{URL}')"), &[]).starts_with("confirm-web: "));
+        // The confirm is open_typed's alone: open_sql, which the app's own SQL uses, refuses.
+        assert!(open_sql(&t.state, &format!("read_csv('{URL}')"), &t.cache.join("sql"), 99).err().unwrap().contains("Permission Error"));
+    }
+
+    #[test]
+    fn only_https_is_ever_offered() {
+        let t = T::new("schemes");
+        for sql in ["read_csv('http://example.test/a.csv')", "read_csv('s3://b/a.csv')", "read_csv('data:text/csv,a')", "read_text('pathvariable:x')",
+            "SELECT getenv('HOME')", "INSTALL spatial", "LOAD spatial", "read_csv('ht' || 'tps://example.test/a.csv')"] {
+            let e = t.err(sql, &["http://example.test/a.csv", "s3://b/a.csv"]);
+            assert!(!e.starts_with("confirm"), "{sql}: {e}");
+        }
+        assert!(t.got.borrow().is_empty());
+        // The ask is there at all, so the refusals above mean something.
+        assert!(t.err(&format!("read_csv('{URL}')"), &[]).starts_with("confirm-web: "));
+    }
+
+    #[test]
+    fn a_yes_widens_no_file_access() {
+        let t = T::new("files");
+        let canary = t.root.join("canary.txt").display().to_string();
+        let e = t.err(&format!("SELECT * FROM read_csv('{URL}'), read_text('{canary}')"), &[URL]);
+        assert!(e.contains("Permission Error") && e.contains("canary") && !e.starts_with("confirm"), "{e}");
+        assert_eq!(*t.got.borrow(), [URL], "the yes did run the web part");
+    }
+
+    /// #136 F1: only the literal that is read becomes the copy. The same text as data stays.
+    #[test]
+    fn the_copy_replaces_only_the_literal_that_is_read() {
+        let t = T::new("data");
+        let sql = format!("SELECT '{URL}' AS u, * FROM read_csv('{URL}')");
+        let Ok(Opened::File { path, .. }) = t.run(&sql, &[URL]) else { panic!("{:?}", t.run(&sql, &[URL]).err()) };
+        let u: String = with_conn(&t.state, |c| c.query_row(&format!("SELECT u FROM read_parquet('{}')", path.display()), [], |r| r.get(0)).map_err(|e| e.to_string())).unwrap();
+        assert_eq!(u, URL);
+    }
+
+    /// #136 F2: a string the query never reads is not checked as an address and not listed.
+    #[test]
+    fn only_a_read_address_is_checked_and_listed() {
+        let t = T::new("pattern");
+        for filter in ["CAST(a AS VARCHAR) LIKE 'https://%'", "starts_with(CAST(a AS VARCHAR), 'https://')"] {
+            let sql = format!("FROM read_csv('{URL}') WHERE {filter}");
+            // The real check: it does not look a name up, and it refuses `https://%`.
+            let e = open_typed(&t.state, &sql, &[], &t.cache.join("sql"), 1, &fetch::check_typed, &fetch::fetch_typed).err().expect(&sql);
+            let ask: serde_json::Value = serde_json::from_str(e.strip_prefix("confirm-web: ").expect(&e)).unwrap();
+            assert_eq!(ask["hosts"], serde_json::json!(["example.test"]), "{sql}");
+            assert_eq!(ask["urls"], serde_json::json!([URL]), "{sql}");
+        }
+    }
+
+    /// The real guard, not the stand-in: refused before any ask, and by the fetch itself.
+    #[test]
+    fn a_local_address_is_refused_not_offered() {
+        let t = T::new("local");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
+        for host in [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}"), "10.0.0.1".into(), "192.168.1.1".into(), "0.0.0.0".into(), "[2002:7f00:1::]".into(), "[64:ff9b::a00:1]".into(), "nas.local".into()] {
+            let url = format!("https://{host}/a.csv");
+            let e = open_typed(&t.state, &format!("read_csv('{url}')"), &[url.clone()], &t.cache.join("sql"), 1, &fetch::check_typed, &fetch::fetch_typed).err().expect(&url);
+            assert!(!e.starts_with("confirm") && !e.starts_with("local-network") && !e.contains("Permission Error"), "{url}: {e}");
+            let e = fetch::fetch_typed(&url, &t.cache, "x").expect_err(&url);
+            assert!(e.contains("local network") || e.contains("this phone"), "{url}: {e}");
+        }
+        assert!(l.accept().is_err(), "no connection was made");
+        assert!(fetch::check_typed("https://user@example.test/a").is_err(), "no user name in an address: it hides the host");
     }
 }

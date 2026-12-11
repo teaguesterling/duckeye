@@ -2,6 +2,7 @@
 //! from the blocks it already loaded and run only when picked.
 //! Spec: docs/superpowers/specs/2026-11-13-documents-as-databases-design.md
 
+use crate::data::{glob_literal, reader_path};
 use crate::reader::{blocks_from, table_for, Reader};
 
 /// The tables every document lists, found or not. The caller adds `structured` for a web page.
@@ -52,7 +53,7 @@ fn lit(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 /// The blocks of the document at `path` as one row each (`x.b`), under `WITH RECURSIVE`, so a
 /// built-in table can add its own named parts after a comma.
 fn blocks_cte(reader: Reader, reading: bool, path: &str) -> Option<String> {
-    let blocks = blocks_from(table_for(reader)?, reading).replacen('?', &lit(path), 1);
+    let blocks = blocks_from(table_for(reader)?, reading).replacen('?', &lit(&reader_path(reader, path)), 1);
     Some(format!("WITH RECURSIVE d AS {blocks}, x AS (SELECT unnest(blocks) AS b FROM d)"))
 }
 
@@ -91,7 +92,7 @@ pub fn builtin_sql(name: &str, reader: Reader, reading: bool, path: &str) -> Opt
 /// The `tables` table: one row per found table, with the name name_tables gave it. `names` are
 /// in the listing's order.
 pub fn tables_sql(reader: Reader, reading: bool, path: &str, names: &[String]) -> Option<String> {
-    let list = list_sql(reader, reading)?.replacen('?', &lit(path), 1);
+    let list = list_sql(reader, reading)?.replacen('?', &lit(&reader_path(reader, path)), 1);
     let named = if names.is_empty() { "SELECT NULL::BIGINT AS i, NULL::VARCHAR AS name WHERE false".to_string() }
         else { format!("SELECT * FROM (VALUES {}) n(i, name)", names.iter().enumerate().map(|(i, n)| format!("({}, {})", i + 1, lit(n))).collect::<Vec<_>>().join(", ")) };
     Some(format!("SELECT n.name, l.kind, l.heading, l.headers, l.element_order FROM (SELECT *, row_number() OVER (ORDER BY element_order) AS i FROM ({list})) l \
@@ -134,11 +135,13 @@ pub fn check_csv(text: &str, delim: char) -> Result<(), String> {
 /// sniffing, as duck_block_utils#79 reads (final review: the sniffer took `|` and `;` for
 /// delimiters and numeric headers for data, measured). `ext` is csv, tsv, json or yaml.
 pub fn found_read_sql(ext: &str, file: &str) -> String {
+    // csv, tsv and json glob their path (data::glob_literal). read_yaml is left as it was (out of scope: not measured).
+    let g = lit(&glob_literal(file));
     let f = lit(file);
     match ext {
-        "csv" => format!("FROM read_csv({f}, delim = ',', quote = '\"', escape = '\"', header = true)"),
-        "tsv" => format!("FROM read_csv({f}, delim = '\t', quote = '\"', escape = '\"', header = true)"),
-        "json" => format!("FROM read_json_auto({f})"),
+        "csv" => format!("FROM read_csv({g}, delim = ',', quote = '\"', escape = '\"', header = true)"),
+        "tsv" => format!("FROM read_csv({g}, delim = '\t', quote = '\"', escape = '\"', header = true)"),
+        "json" => format!("FROM read_json_auto({g})"),
         _ => format!("FROM read_yaml({f})"),
     }
 }

@@ -61,7 +61,10 @@ pub fn definitions_sql(language: &str) -> Option<String> {
 /// - a variable inside a function: a local stays in its function's block;
 /// - a second node for the same thing (C's declarator, JavaScript's `const f = () => ...`), which has
 ///   its outer definition's name and first line. A class is not such an outer node: a constructor stays.
-/// A Python decorated definition starts at its decorator.
+/// A Python decorated definition starts at its decorator. Every definition starts at the comments and
+/// attributes directly above it, as the CLI's -Q shows it (#79): `cm` is those rows, `above` the lines
+/// they cover when no code shares their first line before them (so a comment that ends a line of code
+/// stays with that line), and `run` gives each such line the top of its unbroken run.
 pub(crate) fn definitions_cte(language: &str) -> String {
     format!("WITH a AS (SELECT * FROM read_ast(?, '{language}')), \
      d0 AS (SELECT node_id, parent_id, descendant_count, name, type, start_line, end_line, split_part(peek, chr(10), 1) AS sig, \
@@ -70,10 +73,19 @@ pub(crate) fn definitions_cte(language: &str) -> String {
      d1 AS (SELECT * FROM d0 c WHERE NOT EXISTS (SELECT 1 FROM d0 p WHERE p.node_id < c.node_id AND c.node_id <= p.node_id + p.descendant_count \
             AND ((c.st = 'DEFINITION_VARIABLE' AND p.st = 'DEFINITION_FUNCTION') \
               OR (p.name = c.name AND p.start_line = c.start_line AND p.st IN ('DEFINITION_VARIABLE', 'DEFINITION_FUNCTION'))))), \
-     d AS (SELECT c.* REPLACE (coalesce(w.start_line, c.start_line) AS start_line, \
+     cm AS (SELECT node_id, descendant_count, start_line::BIGINT AS first_line, \
+            CASE WHEN type = 'line_comment' THEN start_line ELSE end_line END::BIGINT AS last_line \
+            FROM a WHERE is_comment(semantic_type) OR type IN ('attribute_item', 'decorator')), \
+     code AS (SELECT line, min(node_id) AS node_id FROM (SELECT node_id, unnest([start_line, end_line])::BIGINT AS line FROM a WHERE depth > 0 \
+            AND node_id NOT IN (SELECT unnest(range(node_id::BIGINT, node_id::BIGINT + descendant_count::BIGINT + 1)) FROM cm)) GROUP BY line), \
+     above AS (SELECT DISTINCT unnest(range(m.first_line, m.last_line + 1)) AS line FROM cm m LEFT JOIN code k ON k.line = m.first_line \
+            WHERE k.node_id IS NULL OR k.node_id > m.node_id), \
+     run AS (SELECT line, min(line) OVER (PARTITION BY island) AS top FROM (SELECT line, line - row_number() OVER (ORDER BY line) AS island FROM above)), \
+     d AS (SELECT c.* REPLACE (coalesce(r.top, w.start_line, c.start_line) AS start_line, \
             (c.callable OR EXISTS (SELECT 1 FROM d0 x WHERE x.node_id > c.node_id AND x.node_id <= c.node_id + c.descendant_count \
                 AND x.name = c.name AND x.start_line = c.start_line AND x.callable AND c.st = 'DEFINITION_VARIABLE')) AS callable) \
-           FROM d1 c LEFT JOIN a w ON w.node_id = c.parent_id AND w.type = 'decorated_definition'), \
+           FROM d1 c LEFT JOIN a w ON w.node_id = c.parent_id AND w.type = 'decorated_definition' \
+           LEFT JOIN run r ON r.line = coalesce(w.start_line, c.start_line)::BIGINT - 1), \
      n AS (SELECT d.*, (SELECT count(*) FROM d p WHERE p.node_id < d.node_id AND d.node_id <= p.node_id + p.descendant_count) AS nest FROM d)")
 }
 

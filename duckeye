@@ -3673,7 +3673,11 @@ else
       #    person; the escapes go when it is piped, leaving a plain --- block on top.
       # -t text stays body only (it is what programs and indexers read), and -t md, html
       # and blocks already write front matter in their own form. None of them change.
-      fm="list_filter(blocks, lambda b: b.kind = 'block' AND b.element_type = 'metadata')"
+      # Front matter is the metadata block whose role is frontmatter. Other metadata blocks
+      # are not it: a code -Q that matches nothing yields a summary block (file_path,
+      # language, counts) with no role, and printing that hid the "no output" exit 1.
+      fm="list_filter(blocks, lambda b: b.kind = 'block' AND b.element_type = 'metadata'
+            AND list_contains(map_extract(b.attributes, 'role'), 'frontmatter'))"
       if [[ $out_fmt == ansi ]]; then
         body="CASE WHEN len($fm) = 0 THEN $body
               ELSE array_to_string(list_transform(string_split(array_to_string(

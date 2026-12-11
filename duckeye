@@ -881,9 +881,11 @@ update() {
   return $rc
 }
 
+#@rs lower($1:s) -> str
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 # SQL single-quoted literal: double the quotes.
+#@rs q($1:s) -> str
 q() { printf '%s' "${1//\'/\'\'}"; }
 
 # cap CMD...: run CMD and keep its stdout in cap_out, its stderr in cap_err and its exit
@@ -976,6 +978,7 @@ find_query= rank_criterion= rank_threshold= top_k= dialect= json_out= number_lin
 # ---------------------------------------------------------------- intelligence layer
 # gone_setting OLD NEW -- a setting that no longer exists refuses (64) and names its
 # replacement. It is never silently ignored.
+#@rs gone_setting($1:name, $2:var) -> bool!
 gone_setting() {
   [[ -z ${!1:-} ]] || die "$1 is gone: set $2 to the URL of an HTTP server (see --help)" 64; }
 # post_json KEY URL FILE -- POST the JSON in FILE to URL through DuckDB's http_client
@@ -1147,6 +1150,7 @@ rerank_candidates() {
 # Wrap an expression yielding LIST(duck_block) in whichever serializer -t asked for.
 # These are the duck_blocks pipeline's own writers, which is the whole point: they run
 # after -S/-s have already cut the document down, so a section can come out as markdown.
+#@rs emit($1:expr, %out_fmt) -> str!
 emit() {
   case $out_fmt in
     ansi)      printf 'duck_blocks_render_ansi(%s)' "$1" ;;
@@ -1192,6 +1196,7 @@ emit() {
 
 # Colour when a terminal will see the escapes: stdout is a tty, or -p is about to hand
 # the output to less -R, which reads them. Honours the NO_COLOR convention.
+#@rs want_color(%color, %NO_COLOR, %do_page, @tty1) -> bool!
 want_color() {
   case $color in
     always) return 0 ;;
@@ -1213,6 +1218,7 @@ want_color() {
 #
 # -o sits on the pipe side of the test: a file is read by programs just as a pipe is,
 # so a data mode writing to one writes data rather than a picture of data.
+#@rs want_box(%out_file, %do_page, @tty1) -> bool
 want_box() {
   [[ -n $out_file ]] && return 1
   [[ -n $do_page ]] && return 0
@@ -1228,7 +1234,9 @@ want_box() {
 #     turn a typo into an empty result indistinguishable from a successful query.
 #   - refusing the document formats by NAME, so `-t pandoc -d` says what is wrong
 #     instead of falling through to DuckDB's generic mode list.
+#@rs const
 DATA_FORMATS='box, csv, tsv, json, jsonl, md, html, latex, line, list, ascii, column, table, insert, quote'
+#@rs data_mode_for($1:name) -> str!
 data_mode_for() {
   case $1 in
     box|duckbox)       printf 'box' ;;
@@ -1290,6 +1298,7 @@ duckdb_color_mode() {
   echo "-dark-mode"
 }
 
+#@rs setmode($1:m, %mode) -> bool!
 setmode() { [[ $mode == full || $mode == "$1" ]] || die 'use only one of -T, -S, -s, -d, -z, -Z' 64; mode=$1
   # A data mode after -D supersedes it, as -d -D is undone by a later -d.
   [[ $1 == raw || $1 == summary || $1 == profile ]] && explicit_doc=; }
@@ -1932,6 +1941,7 @@ esac
 # Only a git:// path has a revision. Anywhere else @ is part of the name: a duckeyefs
 # mount path `book.epub@/sections/349.md` is markdown, and cutting at the @ read it as
 # an EPUB (duckeyefs spike, round 4).
+#@rs strip_ref($1:path) -> str
 strip_ref() { if [[ $1 == git://* ]]; then printf '%s' "${1%@*}"; else printf '%s' "$1"; fi; }
 
 # With no -f, panduck names the format from the name and the first bytes. Not asked:
@@ -2109,6 +2119,7 @@ fi
 # matching suffix (nosfx) it is doc_reader(..., format := NAME), which needs no symlink and so
 # no temp folder (measured: panduck 0.15.0 reads a no-suffix file for all of them); else the
 # named reader, as before. Differs on a docx only in one dcterms:created row (measured).
+#@rs blk_reader($1:format, %nosfx, %src) -> str
 blk_reader() {
   local x=; [[ $1 == ipynb ]] && x=', expand_embedded := true'
   if [[ -n $nosfx ]]; then printf "doc_reader('%s', format := '%s'%s)" "$src" "$1" "$x"
@@ -2338,6 +2349,7 @@ css_alias() {
 # __qs (the matched node ids) to $premacro, and replaces $doc with the selection.
 # The dialect -F names to the model for a source file: --dialect, else the file's
 # extension. Shared by the code view and by -d, which reads code as AST rows.
+#@rs code_lang_hint(%dialect, %key) -> str
 code_lang_hint() {
   local lang_hint=${dialect:-auto}
   if [[ $lang_hint == auto ]]; then

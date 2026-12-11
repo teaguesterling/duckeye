@@ -1,0 +1,203 @@
+{
+ "sigs": {
+  "lower": {
+   "params": [
+    [
+     "1",
+     "s",
+     "pos"
+    ]
+   ],
+   "kind": "str",
+   "die": false
+  },
+  "q": {
+   "params": [
+    [
+     "1",
+     "s",
+     "pos"
+    ]
+   ],
+   "kind": "str",
+   "die": false
+  },
+  "gone_setting": {
+   "params": [
+    [
+     "1",
+     "name",
+     "pos"
+    ],
+    [
+     "2",
+     "var",
+     "pos"
+    ]
+   ],
+   "kind": "bool",
+   "die": true
+  },
+  "emit": {
+   "params": [
+    [
+     "1",
+     "expr",
+     "pos"
+    ],
+    [
+     "out_fmt",
+     "out_fmt",
+     "global"
+    ]
+   ],
+   "kind": "str",
+   "die": true
+  },
+  "want_color": {
+   "params": [
+    [
+     "color",
+     "color",
+     "global"
+    ],
+    [
+     "NO_COLOR",
+     "no_color",
+     "global"
+    ],
+    [
+     "do_page",
+     "do_page",
+     "global"
+    ],
+    [
+     "tty1",
+     "tty1",
+     "tty"
+    ]
+   ],
+   "kind": "bool",
+   "die": true
+  },
+  "want_box": {
+   "params": [
+    [
+     "out_file",
+     "out_file",
+     "global"
+    ],
+    [
+     "do_page",
+     "do_page",
+     "global"
+    ],
+    [
+     "tty1",
+     "tty1",
+     "tty"
+    ]
+   ],
+   "kind": "bool",
+   "die": false
+  },
+  "data_mode_for": {
+   "params": [
+    [
+     "1",
+     "name",
+     "pos"
+    ]
+   ],
+   "kind": "str",
+   "die": true
+  },
+  "setmode": {
+   "params": [
+    [
+     "1",
+     "m",
+     "pos"
+    ],
+    [
+     "mode",
+     "mode",
+     "global"
+    ]
+   ],
+   "kind": "bool",
+   "die": true
+  },
+  "strip_ref": {
+   "params": [
+    [
+     "1",
+     "path",
+     "pos"
+    ]
+   ],
+   "kind": "str",
+   "die": false
+  },
+  "blk_reader": {
+   "params": [
+    [
+     "1",
+     "format",
+     "pos"
+    ],
+    [
+     "nosfx",
+     "nosfx",
+     "global"
+    ],
+    [
+     "src",
+     "src",
+     "global"
+    ]
+   ],
+   "kind": "str",
+   "die": false
+  },
+  "code_lang_hint": {
+   "params": [
+    [
+     "dialect",
+     "dialect",
+     "global"
+    ],
+    [
+     "key",
+     "key",
+     "global"
+    ]
+   ],
+   "kind": "str",
+   "die": false
+  }
+ },
+ "blockers": {
+  "lower": [
+   "line 885: statement pipeline: 'printf \\'%s\\' \"$1\" | tr \\'[:upper:]\\' \\'[:low'"
+  ],
+  "q": [],
+  "gone_setting": [
+   "line 983: indirect expansion ${!...}"
+  ],
+  "emit": [],
+  "want_color": [],
+  "want_box": [],
+  "data_mode_for": [],
+  "setmode": [
+   "line 1302: assigns global mode",
+   "line 1304: assigns global explicit_doc"
+  ],
+  "strip_ref": [],
+  "blk_reader": [],
+  "code_lang_hint": []
+ },
+ "consts": [
+  "DATA_FORMATS"
+ ]
+}

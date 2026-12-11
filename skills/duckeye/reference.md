@@ -74,8 +74,9 @@ duckeye -t blocks FILE              # duck_blocks JSON
 ```
 
 `-t` applies **after** `-S`/`-s`/`-Q`, so it converts only the selected content.
-It does not apply to `-T` (the outline is already plain text) or to an archive's
-corpus listings.
+On `-T` it writes the outline in that format (`-T -t md` is a markdown outline). It does
+not apply to an archive's corpus listings. On code, each `-T` line ends with the lines
+the definition spans (`parse(s) -> u32  L8-10`); `-S` takes the line with or without it.
 
 **`-t` and `-o` are different things.** `-t FMT` names the output *format*; `-o FILE`
 names an output *file*. Writing to a file strips ANSI escapes, so `-o out.txt` and

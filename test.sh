@@ -920,9 +920,16 @@ no  '-t csv is refused on a document'       $DUCKEYE -t csv "$TMP/doc.md"
 # .mode trash is a real DuckDB mode that emits NOTHING with exit 0, so accepting it
 # would turn a typo into an empty result that looks like a successful query.
 no  '-t trash is refused under -d'          $DUCKEYE -t trash -d "$TMP/d.parquet"
-no  '-t rejects -T'                         $DUCKEYE -t md -T "$TMP/doc.md"
-has '-t/-T conflict names -T'   '-t does not apply to -T' \
-    bash -c "$DUCKEYE -t md -T '$TMP/doc.md' 2>&1 >/dev/null"
+# -T takes -t: the outline's headings go through the same writers (duckeyefs spike,
+# round 4: an agent told to add -t md everywhere spent a call on the old refusal).
+has '-T -t md is a markdown outline'        $'## Alpha\n\n### Alpha Child' $DUCKEYE -t md -T "$TMP/doc.md"
+no_leak '-T -t md has no body text'         'alpha body'  $DUCKEYE -T -t md "$TMP/doc.md"
+has '-T -t text is the plain outline'       $'  Alpha\n    Alpha Child' $DUCKEYE -T -t text "$TMP/doc.md"
+has '-T -t blocks is heading blocks'        '"element_type":"heading","content":"Beta"' $DUCKEYE -T -t blocks "$TMP/doc.md"
+no_leak '-T -t blocks has only headings'    '"paragraph"' $DUCKEYE -T -t blocks "$TMP/doc.md"
+no  '-T -t unparse is refused'              $DUCKEYE -T -t unparse "$TMP/doc.md"
+has '-T -t md with no headings says so'     'no headings in' \
+    bash -c "printf 'just text\n' >'$TMP/nohead.md'; $DUCKEYE -T -t md '$TMP/nohead.md' 2>&1"
 no  '-t rejects an unknown format'          $DUCKEYE -t bogus "$TMP/doc.md"
 has 'unknown -t format lists the valid ones' 'ansi, text, md, html, pandoc, blocks' \
     bash -c "$DUCKEYE -t bogus '$TMP/doc.md' 2>&1 >/dev/null"
@@ -1514,6 +1521,16 @@ impl Worker {
 RS
 has 'rust renders'     'Worker'         $DUCKEYE "$TMP/test_code.rs"
 has 'rust toc'         'process'        $DUCKEYE -T "$TMP/test_code.rs"
+# On code each outline line ends with the lines its definition spans, as the
+# duckeyefs mount's outline does; the spike's Go agent fell back to awk without them.
+has 'rust toc has line ranges'   $'Worker: struct  L1-3\n  id  L2\nWorker: impl  L5-9\n  process(self: &self) -> bool  L6-8' \
+    $DUCKEYE -T "$TMP/test_code.rs"
+has 'rust toc --json has lines'  '"start_line":6,"end_line":8' $DUCKEYE -T --json "$TMP/test_code.rs"
+has 'rust toc -t md has lines'   '## process(self: &self) -> bool  L6-8' $DUCKEYE -T -t md "$TMP/test_code.rs"
+has 'a copied toc line feeds -S' 'true' $DUCKEYE -S 'process(self: &self) -> bool  L6-8' "$TMP/test_code.rs"
+no_leak 'md toc has no line ranges' '  L' $DUCKEYE -T "$TMP/doc.md"
+# A document's --json keeps its old keys: the app's toc_sql matches it byte for byte.
+no_leak 'md toc --json has no line keys' 'start_line' $DUCKEYE -T --json "$TMP/doc.md"
 has 'rust section'     'true'           $DUCKEYE -S process "$TMP/test_code.rs"
 has 'shebang sniffing' 'Worker'         bash -c "printf '#!/usr/bin/env python3\nclass Worker:\n    pass\n' | $DUCKEYE -T -"
 has 'python raw AST with peek' 'def execute' $DUCKEYE -r -w "name = 'execute'" "$TMP/test_code.py"

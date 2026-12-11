@@ -121,3 +121,5 @@ jobs:
           grep -q 'test result: ok. 1 passed' /tmp/nosqlite-test.txt
           cargo test -p duckeye-app --test dispatch -- --skip each_command_takes_the_object_app_js_sends | tee /tmp/dispatch-tests.txt
           grep -q 'test result: ok. 4 passed' /tmp/dispatch-tests.txt
+          cargo test -p duckeye-app --lib -- front_matter:: | tee /tmp/frontmatter-test.txt
+          grep -q 'test result: ok. 1 passed' /tmp/frontmatter-test.txt

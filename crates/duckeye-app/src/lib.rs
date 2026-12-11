@@ -1258,6 +1258,17 @@ pub fn dispatch(state: &AppState, cmd: &str, args: serde_json::Value) -> Result<
 }
 
 #[cfg(test)]
+mod front_matter {
+    /// CI runs this one: tests/frontmatter.rs needs an engine with the markdown extension linked in.
+    #[test]
+    fn the_leading_script_becomes_an_escaped_pre() {
+        let html = "<script type=\"application/vnd.frontmatter+yaml\">\na: \"<\\!--x & <\\/script>\"\n</script><h1>Head</h1>";
+        assert_eq!(super::show_front_matter(html), "<pre class=\"frontmatter\">a: &quot;&lt;!--x &amp; &lt;/script&gt;&quot;</pre><h1>Head</h1>");
+        assert_eq!(super::show_front_matter("<h1>Head</h1>"), "<h1>Head</h1>");
+    }
+}
+
+#[cfg(test)]
 mod locked_flows {
     use super::*;
 

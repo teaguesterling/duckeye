@@ -3363,7 +3363,9 @@ ok  '--emit-sql is silent on stderr' \
 # Compared against the most recent tag REACHABLE from HEAD, so ordinary commits after a
 # release still pass. CI checks out with fetch-depth: 0 so this RUNS there instead of
 # skipping, because a guard that always skips is the same as no guard.
-if t=$(git describe --tags --abbrev=0 2>/dev/null) && [[ -n $t ]]; then
+# Only release tags (vN...) count: the repo also carries tags like duckeyefs-v0.1.0-beta.1
+# for other parts, and comparing the pin with one of those is meaningless.
+if t=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null) && [[ -n $t ]]; then
   ok 'version is not older than the latest tag' ver_ge "$pin" "${t#v}"
 else
   skipping 'version is not older than the latest tag' 'no git tags reachable here'

@@ -382,6 +382,56 @@ rest is resolved as the key. So `ast/fn/Response.json` is the method, and
 A kind folder lists each unit once, by its bare key. The formats are not listed; a read
 of `KEY.fmt` builds them. (Listing every format would multiply each folder by about six.)
 
+### 4.6 `as/`: read a file as another model (proposed for beta.2, D11 open)
+
+Teague, 2026-12-11: "Every file gets an "as/" path that takes
+".@/<file>/as/<model>/{...,fmt/<format>/...}" Which would also support un or improperly
+typed or sniffed files too". Today the model comes only from the file extension
+(section 5), so a pytest report in `report.json` gets `data`, and a log with no `.log`
+extension gets no `log` views.
+
+```text
+as         = "as/" model "/" ( mview | "fmt/" sub "/" mview )
+mview      = the views of that model under a companion: README.md, MODEL.FMT, its
+             kind folders, mtable, error.txt (sections 4 to 6), with "model/" left out
+sub        = the CLI's -f sub-format: a duck_hunt format for log, a language for ast,
+             a document format for doc, a DuckDB reader for data
+```
+
+| Path | CLI it maps to |
+|---|---|
+| `.@/report.json/as/log/log.tsv` | `duckeye -f log --tsv report.json` |
+| `.@/report.json/as/log/fmt/pytest_json/log.tsv` | `duckeye -f log:pytest_json --tsv report.json` |
+| `.@/report.json/as/log/fmt/pytest_json/level/error.tsv` | the same table, rows with level `error` |
+| `.@/notes.txt/as/doc/fmt/markdown/sec/setup.md` | `duckeye -f doc:markdown -S setup -t md notes.txt` |
+| `.@/build/as/ast/fmt/py/fn/main` | `duckeye -f ast:py ... build` |
+| `.@/events.txt/as/data/fmt/jsonl/data.tsv` | `duckeye -f data:jsonl -d -t tsv events.txt` |
+
+Rules:
+
+- The CLI already has every mapping: `-f FAMILY:SUB` with the families `ast`, `log`,
+  `transcript`, `doc` and `data`. `as/` adds no reader and needs no CLI change.
+- `as/MODEL/` without `fmt/` uses the model's own detection: duck_hunt `auto` for `log`,
+  the sniffer for `doc` and `data`, sitting_duck's language guess for `ast`.
+- Every regular file gets a companion, also a file with no known type. Such a companion
+  lists `README.md` and `as/` only. (Today it does not exist: section 5.)
+- `as/` lists the four models. `as/MODEL/` lists its views and `fmt/`. `fmt/` lists the
+  formats the reader names (`duck_hunt_formats()` for `log`); a format it does not name
+  is `ENOENT`, as the CLI's exit 64.
+- Nothing under `as/` builds until it is read, as in all of `.@`.
+- When the forced reader finds no entries or fails, the folder holds `error.txt` with the
+  reader's message (section 8), and the tables are empty with a header.
+- `as/` is never the default view: `.@/F/` keeps the model from section 5.
+
+Open before beta.2:
+
+- `log/level/L` has no `.md` today (section 5), so Teague's example
+  `as/log/fmt/pytest_json/level/error.md` needs `.md` added to the log tables, or reads
+  `error.tsv`.
+- His example maps the level folder to `-w level=error`. The CLI's `-w` takes an SQL
+  expression, and `-f log --tsv` refuses `-w`. The level folder filters the `log.tsv`
+  table itself, so it needs no `-w`.
+
 ## 5. Models, file types and formats
 
 | Model | File types in v0.1.0 | Reader | Extension needed |
@@ -849,10 +899,17 @@ Known conflict, kept on purpose:
   class. A later change could make duckeye's selector accept `.type` for definitions; that
   is not in v0.1.0.
 
-(No questions are open. The old question on the default of `--bin` went away when
-`dynamic/` became listed under both options.)
+Open:
 
-## 16. Release steps (none released)
+- **D11 `as/` (proposed for beta.2).** Teague, 2026-12-11, section 4.6. Waits on his yes.
+
+(The old question on the default of `--bin` went away when `dynamic/` became listed under
+both options.)
+
+## 16. Release steps
+
+`duckeyefs-v0.1.0-beta.1` was published as a prerelease on 2026-12-10, after PRs #85,
+#86 and #87 merged. The steps below are kept as they were written.
 
 1. Move `prototypes/duckeyefs` to `crates/duckeyefs` on `duckeye-core`, as its own binary
    (D10). Not done: PR #86 keeps it in `prototypes/` with its own DuckDB code.

@@ -432,6 +432,68 @@ Open before beta.2:
   expression, and `-f log --tsv` refuses `-w`. The level folder filters the `log.tsv`
   table itself, so it needs no `-w`.
 
+### 4.7 `set-format`: pin a format to files (proposed for beta.2, D12 open)
+
+Teague, 2026-12-11: "Maybe there's a way to also add a bin file that sets the format for
+a files or files? .@/bin/set-format <format> file file glob..". `as/` (4.6) picks a model
+for one read. A pin changes what `.@/F/` itself shows, for every read, until it is cleared.
+
+```sh
+.@/.@/bin/set-format log:pytest_json report.json 'reports/*.json'
+.@/.@/bin/set-format --clear report.json
+.@/.@/bin/set-format --list
+```
+
+Where the verb lives. `.@/bin/` is the companion of a file or folder named `bin`, which
+many projects have, so the verb cannot be there (3: companions are named by file).
+Proposal: `.@/.@/` means "this folder" in every folder, as it already does at the mount
+root. It is never listed (its name starts with `.`) and never collides, because a real
+`.@` hides the companions anyway. The script only calls `duckeyefs set-format`, so the
+same verb is also in every companion's `bin/`, and `duckeyefs set-format` works with no
+mount.
+
+Where the pin is stored, compared:
+
+| Store | Survives a restart | Survives git, `cp`, an editor's save | duckeye CLI can read it | Cost |
+|---|---|---|---|---|
+| A. `.duckeye-formats` file in the folder (recommended) | Yes | Yes. Git shows it; commit it to share, or ignore it | Yes, the same file | Writes one small file into the project |
+| B. `.gitattributes`: `*.json duckeye-format=log:pytest_json` | Yes | Yes, in a Git repo only | Only through `git check-attr` | Edits a file people curate; nothing outside Git |
+| C. An xattr, `user.duckeye.format` | Yes | No: lost by `git`, `tar` without `--xattrs`, and editors that save by rename | Yes, per file | No glob for future files; some file systems have no xattrs |
+| D. State in the server (`.__duckeye/`), saved under `$XDG_STATE_HOME` | Only if saved | Tied to paths: a moved file loses its pin | Only if the CLI reads the server's file | Invisible to the user and to Git |
+
+The `.duckeye-formats` file (option A):
+
+- One rule a line, as in `.gitattributes`: a pattern, white space, a `-f` value.
+  `report.json log:pytest_json`, `reports/*.json log:pytest_json`, `*.txt doc:markdown`.
+- A pattern is relative to the folder of the file. The nearest file up the tree wins;
+  in one file, the last matching line wins.
+- `set-format FMT a b c` writes one line a file; the shell has already expanded an
+  unquoted glob. A quoted glob is written as a pattern, so it also pins files added later.
+- `--clear FILE...` takes out the lines that name those files or patterns. A file emptied
+  this way is deleted. `--list` prints the rules that apply in this folder.
+- The value is checked as the CLI checks `-f` (exit 64 for a family or a log format that
+  does not exist), before anything is written.
+- The server reads the file on a companion lookup, cached by mtime, so a change shows within
+  the 1 s attribute cache (section 3). There is no watcher.
+- In mount mode over a read-only source, `set-format` fails and says the source is
+  read-only.
+
+Order: `as/MODEL/` (4.6) and the CLI's `-f` win over a pin; a pin wins over the file
+extension and the sniffer (section 5). A pinned file whose reader fails gets `error.txt`
+(section 8), as any other file.
+
+The duckeye CLI reads the same file, so `bin/duckeye` and the views agree (D10). That is a
+CLI change. It does not need to be in v0.28.0: nothing reads the file until
+duckeyefs does.
+
+Open before beta.2:
+
+- `set-format` is the first verb that writes. It runs as the caller, so an agent with a
+  shell could already write the file; but the help text and section 11 must say that it
+  writes into the project.
+- Whether `link` adds `.duckeye-formats` to `.git/info/exclude`, as it does `.@`. Proposal:
+  no, because a pin is often worth sharing.
+
 ## 5. Models, file types and formats
 
 | Model | File types in v0.1.0 | Reader | Extension needed |
@@ -902,6 +964,9 @@ Known conflict, kept on purpose:
 Open:
 
 - **D11 `as/` (proposed for beta.2).** Teague, 2026-12-11, section 4.6. Waits on his yes.
+- **D12 `set-format` (proposed for beta.2).** Teague, 2026-12-11, section 4.7: where the
+  verb lives (`.@/.@/bin/`), where the pin is stored (a `.duckeye-formats` file
+  recommended), and the CLI reading it. Waits on his yes.
 
 (The old question on the default of `--bin` went away when `dynamic/` became listed under
 both options.)

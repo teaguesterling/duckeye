@@ -366,3 +366,91 @@ fn a_chip_stays_whole_and_old_webviews_keep_the_severity_colour() {
     let new = CLASS_CSS.find("@supports (color:light-dark(").expect("newer colours sit behind @supports");
     assert!(CLASS_CSS[..new].contains(".event-sev{color:#d33}") && !CLASS_CSS[..new].contains("light-dark("), "plain red first: {CLASS_CSS}");
 }
+
+// ---- A definition starts at the doc comments and attributes directly above it (the CLI's -Q, #79)
+
+/// (name, start_line) of each definition of `source`, in file order.
+fn starts(language: &str, file: &str, source: &str) -> Vec<(String, u32)> {
+    let dir = std::env::temp_dir().join(format!("duckeye-starts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(file);
+    std::fs::write(&path, source).unwrap();
+    let sql = format!("SELECT name, start_line FROM ({}) ORDER BY start_line", definitions_sql(language).unwrap());
+    run_sql(&sql, path.to_str().unwrap()).lines().map(|l| { let (n, s) = l.split_once(',').unwrap(); (n.to_string(), s.parse().unwrap()) }).collect()
+}
+
+fn at(rows: &[(&str, u32)]) -> Vec<(String, u32)> { rows.iter().map(|(n, s)| (n.to_string(), *s)).collect() }
+
+#[test]
+fn a_rust_definition_starts_at_its_doc_comment_and_attributes() {
+    let src = "use std::fmt;\n\n/// The most.\npub const MAX: u32 = 3;\n\n/// Parses.\n#[inline]\npub fn parse(s: &str) -> u32 {\n    s.len() as u32\n}\n";
+    assert_eq!(starts("rust", "a.rs", src), at(&[("MAX", 3), ("parse", 6)]));
+}
+
+#[test]
+fn a_comment_run_of_several_lines_joins_whole() {
+    let src = "fn a() {}\n\n/// One.\n/// Two.\n#[allow(\n    dead_code\n)]\n/* three\n   four */\nfn b() {}\n";
+    assert_eq!(starts("rust", "b.rs", src), at(&[("a", 1), ("b", 3)]));
+}
+
+#[test]
+fn a_comment_that_is_not_directly_above_stays_out() {
+    // A blank line after it; a comment that ends a line of code; one that follows an opening brace.
+    let src = "// loose\n\nfn lone() {}\nconst A: u32 = 1; // about A\nfn b() {}\nimpl S { // about the block\n    fn m(&self) {}\n}\n";
+    let rows = starts("rust", "c.rs", src);
+    for want in at(&[("lone", 3), ("A", 4), ("b", 5), ("m", 7)]) { assert!(rows.contains(&want), "{want:?} not in {rows:?}"); }
+}
+
+#[test]
+fn a_python_comment_joins_the_definition_and_its_decorator() {
+    let src = "x = 1  # about x\ndef f():\n    pass\n    # the end of f\ndef g():\n    pass\n\n# about visit\n@dec\n# between\ndef visit(d):\n    return d\n";
+    let rows = starts("python", "d.py", src);
+    for want in at(&[("f", 2), ("g", 5), ("visit", 8)]) { assert!(rows.contains(&want), "{want:?} not in {rows:?}"); }
+}
+
+/// Asserts that each case lists each wanted (name, start_line), and reports every case that does not.
+fn each_starts(cases: &[(&str, &str, &str, &[(&str, u32)])]) {
+    let mut wrong = Vec::new();
+    for (language, file, src, want) in cases {
+        let rows = starts(language, file, src);
+        if !at(want).iter().all(|w| rows.contains(w)) { wrong.push(format!("{file} {src:?}: want {want:?}, got {rows:?}")); }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_comment_or_attribute_on_its_items_own_line_does_not_join_the_next_item() {
+    each_starts(&[
+        ("rust", "f1.rs", "#[inline] fn a() {}\nfn b() {}\n", &[("a", 1), ("b", 2)]),
+        ("rust", "f2.rs", "/** about a */ fn a() {}\nfn b() {}\n", &[("a", 1), ("b", 2)]),
+        ("rust", "f3.rs", "/* x */ const A: u32 = 1;\nfn b() {}\n", &[("A", 1), ("b", 2)]),
+        ("rust", "f4.rs", "#[cfg(unix)] use std::os;\nfn b() {}\n", &[("b", 2)]),
+        ("c", "f5.c", "/* a */ int a(void) { return 0; }\nint b(void) { return 0; }\n", &[("a", 1), ("b", 2)]),
+        ("go", "f6.go", "package p\n\n/* a */ func a() {}\nfunc b() {}\n", &[("a", 3), ("b", 4)]),
+        ("javascript", "f7.js", "/* a */ function a() {}\nfunction b() {}\n", &[("a", 1), ("b", 2)]),
+        // The comment or attribute starts higher up and ends on its item's line.
+        ("rust", "f8.rs", "/* One.\n   Two. */ fn a() {}\nfn b() {}\n", &[("a", 1), ("b", 3)]),
+        ("rust", "f9.rs", "#[allow(\n    dead_code\n)] fn a() {}\nfn b() {}\n", &[("a", 1), ("b", 4)]),
+    ]);
+}
+
+#[test]
+fn a_comment_on_its_own_line_still_joins_the_item_below() {
+    each_starts(&[
+        ("rust", "g1.rs", "/// Doc.\n#[inline] fn a() {}\nfn b() {}\n", &[("a", 1), ("b", 3)]),
+        ("c", "g2.c", "int x;\n// about f\nint f(void) { return 0; }\n", &[("f", 2)]),
+        ("go", "g3.go", "package p\n\n// about f\nfunc f() {}\n", &[("f", 3)]),
+        ("javascript", "g4.js", "// about f\nfunction f() {}\n", &[("f", 1)]),
+    ]);
+}
+
+#[test]
+fn the_contents_point_where_the_section_starts() {
+    let dir = std::env::temp_dir().join(format!("duckeye-starts-toc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("e.rs");
+    std::fs::write(&path, "/// Doc.\nfn a() {}\n").unwrap();
+    let out = run_sql(&duckeye_core::reader::code_toc_sql("rust").unwrap(), path.to_str().unwrap());
+    // The CLI prints CSV, which doubles each quote.
+    assert!(out.contains("\"\"line\"\":1"), "the Contents and the code view share one rule: {out}");
+}

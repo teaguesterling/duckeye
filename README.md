@@ -27,6 +27,48 @@ extension. `pandoc(1)` is not needed.
 
 duckeyefs is a separate program for Linux, in [`prototypes/duckeyefs/`](prototypes/duckeyefs/). It puts a hidden `.@` folder in each folder, with duckeye's views of each file: outlines, sections, functions and columns, so `cat`, `ls` and coding agents can read them. See the [duckeyefs docs](docs/duckeyefs/index.md).
 
+```sh
+cd ~/proj
+duckeye --fs mount        # link this folder's views as .@ folders
+cat .@/README.md          # what is here
+duckeye --fs unmount      # take the links out
+```
+
+### Install duckeyefs
+
+duckeye does not need duckeyefs. Without it, `duckeye --fs` exits 127.
+
+You need:
+
+- Linux with FUSE (`/dev/fuse`) and `fusermount`
+- a Rust toolchain (`cargo`)
+- libduckdb 2.0.1 (the shared library, not only the CLI)
+- the extensions that duckeye uses: run `duckeye --init` first
+
+Build duckeyefs from the same checkout as your `duckeye`. `duckeye --fs mount` needs
+duckeyefs from duckeye v0.28.0 or later; the duckeyefs-v0.1.0-beta.1 tag does not have
+`mount` and `unmount`.
+
+```sh
+# libduckdb 2.0.1 (skip if you have it)
+mkdir -p ~/.local/lib/libduckdb
+curl -fsSL https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-linux-amd64.tar.gz \
+  | tar -xz -C ~/.local/lib/libduckdb
+
+export DUCKDB_LIB_DIR=~/.local/lib/libduckdb DUCKDB_INCLUDE_DIR=~/.local/lib/libduckdb
+export LD_LIBRARY_PATH=~/.local/lib/libduckdb${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+
+cd duckeye/prototypes/duckeyefs
+cargo build --release
+install target/release/duckeyefs ~/.local/bin/
+```
+
+duckeyefs loads libduckdb at run time, so keep `LD_LIBRARY_PATH` in your shell profile
+(or put `libduckdb.so` where the loader finds it). Do not run duckeyefs as root.
+
+`./install.sh --eyesup` also creates `eyesup`: `eyesup` is `duckeye --fs mount`, and
+`eyesup -d` is `duckeye --fs unmount`.
+
 ## Install & Update
 
 Quick install via `curl`:

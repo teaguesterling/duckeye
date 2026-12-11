@@ -415,5 +415,6 @@ fn the_contents_point_where_the_section_starts() {
     let path = dir.join("e.rs");
     std::fs::write(&path, "/// Doc.\nfn a() {}\n").unwrap();
     let out = run_sql(&duckeye_core::reader::code_toc_sql("rust").unwrap(), path.to_str().unwrap());
-    assert!(out.contains("\"line\":1"), "the Contents and the code view share one rule: {out}");
+    // The CLI prints CSV, which doubles each quote.
+    assert!(out.contains("\"\"line\"\":1"), "the Contents and the code view share one rule: {out}");
 }

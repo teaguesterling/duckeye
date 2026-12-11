@@ -39,14 +39,21 @@ duckeyefs needs Linux with FUSE (`/dev/fuse`), and the `fusermount` program for 
 by a normal user. It also needs libduckdb with the extensions duckeye uses (markdown,
 duck_block_utils, sitting_duck, panduck); `duckeye --init` installs them.
 
-Build it from the repository:
+Build it from the repository, from the same checkout as your `duckeye` (v0.28.0 or later
+for `duckeye --fs mount`). Point the build at libduckdb 2.0.1, for example the
+`duckdb-shared-libs-linux-amd64.tar.gz` from the DuckDB v2.0.1 release unpacked in
+`~/.local/lib/libduckdb`:
 
 ```sh
+export DUCKDB_LIB_DIR=~/.local/lib/libduckdb DUCKDB_INCLUDE_DIR=~/.local/lib/libduckdb
+export LD_LIBRARY_PATH=~/.local/lib/libduckdb${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 cd prototypes/duckeyefs
 cargo build --release
 cp target/release/duckeyefs ~/.local/bin/
 ./test.sh                     # optional: the test suite
 ```
+
+Keep `LD_LIBRARY_PATH` set when you run duckeyefs.
 
 Do not run duckeyefs as root. `duckeyefs serve` refuses to.
 

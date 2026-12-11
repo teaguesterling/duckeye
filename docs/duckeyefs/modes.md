@@ -23,7 +23,7 @@ eyesup -d [DIR]              # optional short name for duckeye --fs unmount
 `duckeye --fs` gives everything after it to the `duckeyefs` program, unchanged, so
 `duckeye --fs mount` is `duckeyefs mount` and `duckeye --fs status` is `duckeyefs status`.
 You install `duckeyefs` separately. If it is missing, `--fs` says so and exits with
-status 127. `install.sh` adds `eyesup` only if you ask. `--mount-standalone` and `--mount-shared`
+status 127. `install.sh` adds `eyesup` only if you ask. `mount --standalone` and `mount --shared`
 are planned for a later version.
 
 `duckeyefs mount [DIR]` does `serve` when no server runs, then `link DIR`. It takes the

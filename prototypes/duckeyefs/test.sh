@@ -155,6 +155,8 @@ if want T1; then
     check "T1 D16 schema linked at the top" test "$(readlink "$M/data/.@/shop.duckdb/sales")" = data/sales
     check "T1 D16 a .db that sniffs as DuckDB" test -f "$M/data/.@/shop-copy.db/data/overview.md"
     check "T1 D16 reading leaves the file unchanged" test "$(sha256sum < "$F/data/shop.duckdb")" = "$DBSUM"
+    check "T1 D16 the CLI overview matches overview.md" bash -c "diff -q <('${DUCKEYEFS_CLI:-$REPO/duckeye}' '$F/data/shop.duckdb') '$M/data/.@/shop.duckdb/data/overview.md'"
+    check "T1 D16 CLI --table matches the mount's rows" bash -c "diff -q <('${DUCKEYEFS_CLI:-$REPO/duckeye}' '$F/data/shop.duckdb' --table sales.totals -t tsv) <(cut -f2- '$M/data/.@/shop.duckdb/data/sales/totals/data.tsv')"
   else
     skip "T1 D16 .duckdb: no duckdb CLI to make the fixture (the unit test covers it)"
   fi
@@ -163,6 +165,12 @@ if want T1; then
   else
     check "T1 D16 .sqlite table rows" test "$(cat "$M/data/.@/shop.sqlite/data/main/items/data.tsv")" = "$(printf 'row\tid\tname\n1\t1\tpen\n2\t2\tink')"
     check "T1 D16 .sqlite view" test -f "$M/data/.@/shop.sqlite/data/main/cheap/schema.tsv"
+  fi
+  if [ -f "$M/docs/.@/guide.md/doc/lines" ]; then
+    check "T1 D14 doc/lines is cat -n of the file" bash -c "diff -q <(cat -n '$F/docs/guide.md') '$M/docs/.@/guide.md/doc/lines'"
+    check "T1 D14 doc/lines matches the CLI's -n" bash -c "diff -q <('${DUCKEYEFS_CLI:-$REPO/duckeye}' -n '$F/docs/guide.md') '$M/docs/.@/guide.md/doc/lines'"
+  else
+    skip "T1 D14 doc/lines: the doc model did not load here (needs the markdown extension)"
   fi
   check "T1 D14 data.tsv numbers its rows" bash -c "head -2 '$M/data/.@/latin1.csv/data.tsv' | cut -f1 | tr '\\n' , | $GREP -qx 'row,1,'"
 fi

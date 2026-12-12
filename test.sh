@@ -1917,8 +1917,9 @@ chmod 755 "$TMP/ro-tmpdir"
 # -n USED to be the row limit. Reading `-n 5` as "number lines, file 5" would fail far
 # from the cause, so a bare number after -n refuses and names the new flag.
 dies_with 'old -n N names -l'  'use -l' $DUCKEYE -r -n 2 "$TMP/test_code.py"
-# A document has no source lines to cite; ignoring -n there would be a silent no-op.
-dies_with '-n on a document refuses' 'source code' $DUCKEYE -n "$TMP/doc.md"
+# HTML has no source lines to cite (block numbers come later, D14); ignoring -n there
+# would be a silent no-op. Markdown and text files are numbered: see the D14 section.
+dies_with '-n on an HTML document refuses' 'block numbers' $DUCKEYE -n "$TMP/doc.html"
 
 echo 'code & document intelligence'
 has 'find ASTCSS mock'            'execute'        env DUCKEYE_MOCK_ASTCSS='.func#execute' $DUCKEYE --find "find execute function" "$TMP/test_code.py"
@@ -3930,6 +3931,83 @@ no_leak 'literal path e[1].html render is no glob'    DECOY_HT $DUCKEYE -t md "$
 has     'a real glob still matches the first file'  G_ONE $DUCKEYE -d "$lp/g/*.csv"
 has     'a real glob still matches the second file' G_TWO $DUCKEYE -d "$lp/g/*.csv"
 has     'a glob that names no file stays a glob'    LIT_JS $DUCKEYE -d "$lp/j?.csv"
+
+echo "database files (duckeyefs spec 4.11, D16 step 1)"
+db=$TMP/shop.duckdb
+duckdb -noheader -c "ATTACH '$db' AS s; USE s;
+  CREATE TABLE items(id INTEGER, name VARCHAR); INSERT INTO items VALUES (1, 'pen'), (2, 'ink');
+  COMMENT ON TABLE items IS 'what we | sell';
+  CREATE SCHEMA sales; CREATE TABLE sales.orders(item INTEGER, qty INTEGER); INSERT INTO sales.orders VALUES (1, 4), (2, 5);
+  CREATE VIEW sales.totals AS SELECT item, sum(qty)::INTEGER AS qty FROM sales.orders GROUP BY item ORDER BY item;
+  CREATE MACRO sales.top_n(n) AS TABLE SELECT * FROM sales.orders LIMIT n;
+  CREATE TABLE gone(x INTEGER); CREATE VIEW broken AS SELECT * FROM gone; DROP TABLE gone;" >/dev/null 2>&1
+dbsum=$(sha256sum <"$db")
+db_ov=$'# shop.duckdb\n\nDuckDB database, read only. 2 schema(s), 2 table(s), 2 view(s), 1 macro(s).\n\n## main\n\n| object | kind | rows | columns | comment |\n|---|---|---|---|---|\n| broken | view | - | ? |  |\n| items | table | 2 | 2 | what we \\| sell |\n\n## sales\n\n| object | kind | rows | columns | comment |\n|---|---|---|---|---|\n| orders | table | 2 | 2 |  |\n| totals | view | - | 2 |  |\n\nMacros (listed only; running them comes with catalog files):\n\n| macro | kind | parameters | comment |\n|---|---|---|---|\n| top_n | table macro | n |  |'
+_run $DUCKEYE "$db"
+if [[ $_rc == 0 && $_out == "$db_ov" ]]; then pass=$((pass+1)); echo '  ok   .duckdb: the overview, as the views write overview.md'
+else fail=$((fail+1)); printf '  FAIL .duckdb: the overview (rc %s)\n%s\n' "$_rc" "$_out"; fi
+_run $DUCKEYE -T "$db"
+if [[ $_rc == 0 && $_out == $'main\n  main.broken  view\n  main.items  table\nsales\n  sales.orders  table\n  sales.totals  view\n  sales.top_n(n)  table macro' ]]; then
+  pass=$((pass+1)); echo '  ok   .duckdb -T: schemas, then SCHEMA.OBJECT and kind'
+else fail=$((fail+1)); printf '  FAIL .duckdb -T (rc %s)\n%s\n' "$_rc" "$_out"; fi
+_run $DUCKEYE "$db" --table sales.totals -t tsv
+[[ $_rc == 0 && $_out == $'item\tqty\n1\t4\n2\t5' ]] && { pass=$((pass+1)); echo '  ok   --table SCHEMA.VIEW reads the view'; } ||
+  { fail=$((fail+1)); printf '  FAIL --table SCHEMA.VIEW (rc %s) %q\n' "$_rc" "$_out"; }
+_run $DUCKEYE "$db" --table items -w 'id > 1' -c name -t tsv
+[[ $_rc == 0 && $_out == $'name\nink' ]] && { pass=$((pass+1)); echo '  ok   --table OBJECT is schema main; -w and -c apply'; } ||
+  { fail=$((fail+1)); printf '  FAIL --table with -w -c (rc %s) %q\n' "$_rc" "$_out"; }
+_run $DUCKEYE "$db" -E table:sales.orders -l 1 -t tsv
+[[ $_rc == 0 && $_out == $'item\tqty\n1\t4' ]] && { pass=$((pass+1)); echo '  ok   -E table:SCHEMA.OBJECT is --table; -l applies'; } ||
+  { fail=$((fail+1)); printf '  FAIL -E table:NAME (rc %s) %q\n' "$_rc" "$_out"; }
+has       '--table with -z summarises that table'      'column_name'        $DUCKEYE "$db" --table items -z -t csv
+refuses64 'a name the file does not have lists the names' 'it has main.broken, main.items, sales.orders, sales.totals' $DUCKEYE "$db" --table nope
+refuses64 '--table on a file that is not a database' 'is not one'           $DUCKEYE "$TMP/d.csv" --table x
+refuses64 '-z with no --table names --table'          'name it with --table' $DUCKEYE "$db" -z
+refuses64 '-w with no --table names --table'          'name it with --table' $DUCKEYE "$db" -w 'id = 1'
+refuses64 '-S on a database refuses'                  'no sections'          $DUCKEYE "$db" -S x
+refuses64 '-T with --table refuses'                   '-T lists the whole database' $DUCKEYE "$db" -T --table items
+refuses64 '-E table:A and --table together refuse'    'give one'             $DUCKEYE "$db" -E table:items --table items
+cp "$db" "$TMP/shop-copy.db"
+has       'a .db that is a DuckDB file reads as one'  'DuckDB database, read only' $DUCKEYE "$TMP/shop-copy.db"
+cp "$db" "$TMP/shopnosuffix"
+has       '-f data:duckdb names a database file'      'DuckDB database, read only' $DUCKEYE -f data:duckdb "$TMP/shopnosuffix"
+[[ $(sha256sum <"$db") == "$dbsum" ]] && { pass=$((pass+1)); echo '  ok   reading leaves the database file unchanged'; } ||
+  { fail=$((fail+1)); echo '  FAIL reading changed the database file'; }
+python3 - "$TMP/shop.sqlite" <<'PYEOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.executescript("CREATE TABLE items(id INTEGER, name TEXT); INSERT INTO items VALUES (1, 'pen'), (2, 'ink'); CREATE VIEW cheap AS SELECT * FROM items WHERE id = 1;")
+c.commit()
+PYEOF
+if duckdb -c 'SET autoload_known_extensions=false; LOAD sqlite;' >/dev/null 2>&1; then
+  has     '.sqlite: the overview'                     'SQLite database, read only. 1 schema(s), 1 table(s), 1 view(s), 0 macro(s).' $DUCKEYE "$TMP/shop.sqlite"
+  _run $DUCKEYE "$TMP/shop.sqlite" --table cheap -t tsv
+  [[ $_rc == 0 && $_out == $'id\tname\n1\tpen' ]] && { pass=$((pass+1)); echo '  ok   .sqlite --table reads a view'; } ||
+    { fail=$((fail+1)); printf '  FAIL .sqlite --table (rc %s) %q\n' "$_rc" "$_out"; }
+else
+  dies_with '.sqlite with no sqlite extension names it' 'needs the sqlite extension' $DUCKEYE "$TMP/shop.sqlite"
+  skipping '.sqlite overview and --table' 'the sqlite extension is not installed'
+fi
+
+
+echo "line numbers on documents (duckeyefs spec, D14)"
+nmd=$TMP/n.md
+printf '%s\n' '# Guide' '' 'Intro.' '' '## Setup' '' 'Install it.' '' '```sh' '# not a heading' '```' '' '### Options' '' 'Pick one.' '' '## Usage' '' 'Run it.' '' >"$nmd"
+_run $DUCKEYE -n "$nmd"
+[[ $_rc == 0 && $_out == "$(cat -n "$nmd")" ]] && { pass=$((pass+1)); echo '  ok   -n on markdown is cat -n of the file'; } ||
+  { fail=$((fail+1)); printf '  FAIL -n on markdown (rc %s) %q\n' "$_rc" "$_out"; }
+_run $DUCKEYE -n -S setup "$nmd"
+[[ $_rc == 0 && $_out == "$(cat -n "$nmd" | sed -n 5,15p)" ]] && { pass=$((pass+1)); echo '  ok   -n -S keeps file line numbers; a fenced # is not a heading'; } ||
+  { fail=$((fail+1)); printf '  FAIL -n -S setup (rc %s) %q\n' "$_rc" "$_out"; }
+_run $DUCKEYE -n -S usage "$nmd"
+[[ $_rc == 0 && $_out == "$(cat -n "$nmd" | sed -n 17,19p)" ]] && { pass=$((pass+1)); echo '  ok   -n -S drops trailing blank lines'; } ||
+  { fail=$((fail+1)); printf '  FAIL -n -S usage (rc %s) %q\n' "$_rc" "$_out"; }
+printf 'one\ntwo\n' >"$TMP/n.txt"
+_run $DUCKEYE -n "$TMP/n.txt"
+[[ $_rc == 0 && $_out == $'     1\tone\n     2\ttwo' ]] && { pass=$((pass+1)); echo '  ok   -n on a .txt file'; } ||
+  { fail=$((fail+1)); printf '  FAIL -n on .txt (rc %s) %q\n' "$_rc" "$_out"; }
+dies_with '-n -S with no match says so' 'no section matching' $DUCKEYE -n -S nope "$nmd"
+refuses64 '-n -s on a document is not built yet' 'not built yet' $DUCKEYE -n -s 1 "$nmd"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

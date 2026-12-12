@@ -89,7 +89,7 @@ DUCKEYE_VERSION=0.28.0
 
 # --init only. Separate from the LOAD lists above because installing needs to
 # know which repository each extension comes from; LOAD does not.
-: "${DUCKEYE_OFFICIAL:=http aws excel}"
+: "${DUCKEYE_OFFICIAL:=http aws excel sqlite}"
 # panduck MUST be here. Formats were routed through it in bf7ac1f without adding it,
 # so `duckeye --init` on a fresh machine installed no panduck and every docx, odt,
 # epub, org, tex, rtf, textile and mediawiki file failed -- along with rst, ipynb and
@@ -558,10 +558,20 @@ Options:
   -E, --extract SPEC     select and read as data (implies -x): KIND:N is the Nth block of
                          that type, from 1, blocks only (table:2, code:1); KIND#ID and KIND are -Q
                          selectors (table#my-info). Then -w, -c, -l, -t apply to its rows
+                         On a database file, -E table:SCHEMA.OBJECT is --table
+      --table SCHEMA.OBJECT  read one table or view of a database file (.duckdb, .sqlite,
+                         .sqlite3, or a .db that is one), attached read-only; OBJECT alone
+                         is in schema main. Then -w, -c, -l, -t, -z, -Z apply as to a data
+                         file. With no --table a database file prints its overview (the
+                         schemas, their tables and views with rows and columns, and the
+                         table macros, listed only), and -T lists SCHEMA.OBJECT names.
+                         A .sqlite file needs the sqlite extension (duckeye --init)
   -n, --number           number source code lines by their FILE line, like cat -n, so
                          a match can be cited as file:line. Code views only: the plain
                          view and statement -Q matches; definitions (-Q .func/.class,
                          -S/-s on code) from sitting_duck v1.19.0. Before it they refuse
+                         Markdown and text files too: the plain view and -S NAME
+                         (file lines; -Q and -s on documents come later)
   -l, --limit N          cap the rows any listing prints (-d, -z, -Z, and .zim -T/-s).
                          Was -n before 0.26; `-n 5` now refuses and names -l
       --color WHEN       auto (default), always, never. auto means colour when
@@ -977,6 +987,7 @@ fi
 arg= where= limit= fmt= color=auto out_fmt=ansi pages=
 in_file= out_file= data_fmt= columns= as_data= extract= explicit_doc= positional=()
 find_query= rank_criterion= rank_threshold= top_k= dialect= json_out= number_lines= reader= sheet= sheet_sql= html_args=
+db_table=
 
 # ---------------------------------------------------------------- intelligence layer
 # gone_setting OLD NEW -- a setting that no longer exists refuses (64) and names its
@@ -1636,6 +1647,10 @@ while (( $# )); do
     -E|--extract)  [[ $# -ge 2 ]] || die '-E needs KIND:N, KIND#ID or KIND (e.g. table:1)' 64
                    extract=$2; shift ;;
     --extract=*)   extract=${1#--extract=} ;;
+    # One table or view of a database file (duckeyefs spec 4.11, D16 step 1).
+    --table)       [[ $# -ge 2 ]] || die '--table needs SCHEMA.OBJECT (or OBJECT, in schema main)' 64
+                   db_table=$2; shift ;;
+    --table=*)     db_table=${1#--table=} ;;
     # -o is the output FILE, per pandoc, gcc, curl and ld. Under duckeye's previous
     # meaning it named a FORMAT, and that spelling stays syntactically valid here --
     # `-o html doc.md` would quietly create a file called "html". Refusing a
@@ -1766,6 +1781,13 @@ fi
 # selectors, so they become -Q. KIND:N is sitting_duck's :nth-of-type(N), which it does
 # not have yet (teaguesterling/sitting_duck#359); until it does, duckeye resolves the Nth
 # block of that type itself, and -E KIND:N should then become `-Q 'KIND:Nth(N)' -x`.
+# -E table:SCHEMA.OBJECT is --table (spec 4.11): a NAME, not a number, names a table
+# of a database file. -E table:N keeps meaning the Nth table block of a document.
+if [[ $extract == table:* && ! $extract =~ ^table:[0-9]+$ ]]; then
+  [[ -z $db_table ]] || die '-E table:NAME and --table both name a table; give one' 64
+  db_table=${extract#table:} extract=
+  [[ -n $db_table ]] || die '-E table: needs SCHEMA.OBJECT' 64
+fi
 extract_kind= extract_n=
 if [[ -n $extract ]]; then
   [[ -n ${selector:-} || -n $find_query ]] && die '-E is itself a selection; give either -E or -Q/-F, not both' 64
@@ -1788,6 +1810,8 @@ fi
 [[ -n $explicit_doc && ( -n $where || -n $as_data || -n $columns ) ]] &&
   die '-D reads FILE as a document; -w, -x, -E and -c read rows. Drop one side' 64
 [[ ( -n $where || -n $as_data || -n $columns ) && $mode == full ]] && mode=raw
+# --table reads rows too, so -t takes the data formats with it (spec 4.11: -t as for data).
+[[ -n $db_table && $mode == full ]] && mode=raw
 # -T, -S and -s render a document; the data flags read rows. Combined, the data flag was
 # accepted and then silently dropped (-w as well, since only the data path reads it), so
 # refuse. "Section, then extract" is a real use; it is not built yet.
@@ -1965,6 +1989,16 @@ case $norm in
     fi ;;
 esac
 
+# db_magic FILE -- sqlite or duckdb when FILE's first bytes say it is that database file:
+# "SQLite format 3" at byte 0, or "DUCK" at byte 8 (as the views read a .db, spec 4.11).
+db_magic() {
+  [[ -f $1 && -r $1 ]] || return 1
+  local h; h=$(LC_ALL=C head -c 15 "$1" 2>/dev/null | LC_ALL=C tr -d '\0')
+  if [[ $h == 'SQLite format 3' ]]; then echo sqlite
+  elif [[ $(LC_ALL=C head -c 12 "$1" 2>/dev/null | tail -c 4) == DUCK ]]; then echo duckdb
+  else return 1; fi
+}
+
 # strip_ref PATH: PATH without a git://...@REF revision, for picking a reader by suffix.
 # Only a git:// path has a revision. Anywhere else @ is part of the name: a duckeyefs
 # mount path `book.epub@/sections/349.md` is markdown, and cutting at the @ read it as
@@ -1993,6 +2027,10 @@ if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
     *.sql|*.gql|*.graphql|*.tf|*.tfvars|*.hcl|*.css|\
     *.tab|*.xls|*.git|*/.git|.git|\
     *.csv|*.tsv|*.parquet|*.pq|*.ndjson|*.jsonl|*.yaml|*.yml|*.toml|*.xlsx|*.json) ;;
+    # A database file is read by attaching it (db_kind, spec 4.11): no sniff. A .db is one
+    # only when its first bytes say so; any other .db is sniffed as before.
+    *.duckdb|*.sqlite|*.sqlite3) ;;
+    *.db) db_magic "$f" >/dev/null || { sniff "$f" "$f"; norm=$sniffed; } ;;
     # A bare .log is -f log, by duckeye's own route: panduck's sniff answers no family, and
     # doc_reader's own 'auto' guess of a log inside panduck is going away (panduck #228).
     *.log) norm=family fam_fmt=log ;;
@@ -2089,9 +2127,102 @@ is_pandoc_json() {
   [[ -f $target || -n ${from_stdin:-} ]] && grep -q '"pandoc-api-version"' <(head -c 4096 "$target" 2>/dev/null)
 }
 
+# db_kind -- duckdb or sqlite when FILE is a database file (duckeyefs spec 4.11, D16 step
+# 1), as the views decide it: by -f duckdb|sqlite|sqlite3, by the suffix .duckdb, .sqlite or
+# .sqlite3, or for a .db by its first bytes ("SQLite format 3" at 0, "DUCK" at byte 8).
+db_kind() {
+  case $fmt in
+    duckdb) echo duckdb; return 0 ;;
+    sqlite|sqlite3) echo sqlite; return 0 ;;
+    '') ;;
+    *) return 1 ;;
+  esac
+  case $key in
+    *.duckdb) echo duckdb ;;
+    *.sqlite|*.sqlite3) echo sqlite ;;
+    *.db) [[ -f $f && -r $f ]] || return 1
+          db_magic "$f" ;;
+    *) return 1 ;;
+  esac
+}
+
+# db_catalog md|tree -- a database file's catalog, read through $db_att. md is the text the
+# views keep as data/overview.md, byte for byte: a line of counts, then per schema a table
+# of its tables and views (rows for tables, "-" for views, "?" for an object that fails to
+# read) and the table macros it holds, listed only. tree is what -T prints: each schema,
+# then each object as SCHEMA.OBJECT, the name that --table takes, and its kind.
+db_catalog() {
+  local how=$1 cat line t i sch name kind com idx ident params cnt sql= schemas= out nt=0 nv=0 nm=0 ns=0
+  local -A ncol nrow
+  # dkf_cell is md_cell, as the views escape a cell: | becomes \|, a line break a space.
+  cat=$(duckdb -no-agent -noheader -list -separator $'\x1f' -nullvalue '' -c "$db_att
+    CREATE TEMP MACRO dkf_cell(x) AS replace(replace(x, '|', '\|'), chr(10), ' ');
+    SELECT 'o', row_number() OVER (ORDER BY table_schema, table_name), table_schema, dkf_cell(table_name),
+           CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END, dkf_cell(coalesce(TABLE_COMMENT, '')),
+           'dkf_src.\"' || replace(table_schema, '\"', '\"\"') || '\".\"' || replace(table_name, '\"', '\"\"') || '\"'
+    FROM information_schema.tables WHERE table_catalog = 'dkf_src' ORDER BY table_schema, table_name;
+    SELECT 'm', 0, schema_name, dkf_cell(function_name), replace(function_type, '_', ' '),
+           dkf_cell(coalesce(array_to_string(parameters, ', '), '')), dkf_cell(coalesce(comment, ''))
+    FROM duckdb_functions() WHERE database_name = 'dkf_src' AND function_type IN ('macro', 'table_macro')
+    ORDER BY schema_name, function_name;" 2>&1) || die "cannot read $f as a $dbk database: ${cat##*$'\n'}" 1
+  while IFS=$'\x1f' read -r t idx sch name kind com ident; do
+    case $t in
+      o) sql+="SELECT $idx, (SELECT count(*) FROM (DESCRIBE $ident)), (SELECT count(*) FROM $ident);"$'\n'
+         if [[ $kind == table ]]; then ((++nt)); else ((++nv)); fi ;;
+      m) ((++nm)) ;;
+      *) continue ;;
+    esac
+    [[ $'\n'$schemas == *$'\n'"$sch"$'\n'* ]] || { schemas+=$sch$'\n'; ((++ns)); }
+  done <<<"$cat"
+  # One statement an object, read on standard input so a view that fails to read is "?"
+  # and the rest are still counted (-c stops at the first error).
+  if [[ -n $sql ]]; then
+    while IFS=$'\x1f' read -r idx i cnt; do
+      [[ $idx =~ ^[0-9]+$ ]] && ncol[$idx]=$i nrow[$idx]=$cnt
+    done < <(printf '%s%s' "$db_att" "$sql" | duckdb -no-agent -noheader -list -separator $'\x1f' 2>/dev/null)
+  fi
+  schemas=$(printf '%s' "$schemas" | LC_ALL=C sort -u)
+  if [[ $how == tree ]]; then
+    out=
+    while IFS= read -r sch; do
+      [[ -n $sch ]] || continue
+      out+=$sch$'\n'
+      while IFS=$'\x1f' read -r t idx line name kind com ident; do
+        [[ $line == "$sch" ]] || continue
+        case $t in
+          o) out+="  $sch.$name  $kind"$'\n' ;;
+          m) out+="  $sch.$name($com)  $kind"$'\n' ;;
+        esac
+      done <<<"$cat"
+    done <<<"$schemas"
+    [[ -n $out ]] || out=$'(no tables, views or macros)\n'
+    printf '%s' "$out"
+    return 0
+  fi
+  out="# ${f_no_ref##*/}"$'\n\n'"$([[ $dbk == sqlite ]] && echo SQLite || echo DuckDB) database, read only. $ns schema(s), $nt table(s), $nv view(s), $nm macro(s)."$'\n'
+  while IFS= read -r sch; do
+    [[ -n $sch ]] || continue
+    out+=$'\n'"## $sch"$'\n\n''| object | kind | rows | columns | comment |'$'\n''|---|---|---|---|---|'$'\n'
+    local macros=
+    while IFS=$'\x1f' read -r t idx line name kind com ident; do
+      [[ $line == "$sch" ]] || continue
+      case $t in
+        o) i=${ncol[$idx]:-?} cnt=${nrow[$idx]:-?}
+           [[ $kind == table ]] || cnt=-
+           out+="| $name | $kind | $cnt | $i | $com |"$'\n' ;;
+        # A macro's row is: name, kind, parameters (in com), comment (in ident).
+        m) macros+="| $name | $kind | $com | $ident |"$'\n' ;;
+      esac
+    done <<<"$cat"
+    [[ -z $macros ]] ||
+      out+=$'\nMacros (listed only; running them comes with catalog files):\n\n| macro | kind | parameters | comment |\n|---|---|---|---|\n'$macros
+  done <<<"$schemas"
+  printf '%s' "$out"
+}
+
 is_data_file() {
   case "$fmt" in
-    csv|tsv|parquet|pq|ndjson|jsonl|yaml|yml|toml|excel|xlsx|xls|zip|git|lines)
+    csv|tsv|parquet|pq|ndjson|jsonl|yaml|yml|toml|excel|xlsx|xls|zip|git|lines|duckdb|sqlite|sqlite3)
       return 0 ;;
     json)
       is_pandoc_json "$f" && return 1 || return 0 ;;
@@ -2111,7 +2242,7 @@ is_data_file() {
     *.json)
       is_pandoc_json "$f" && return 1 || return 0 ;;
   esac
-  return 1
+  db_kind >/dev/null
 }
 
 # -Q on YAML or JSON reads the file as a syntax tree, as code does, and prints each
@@ -2222,6 +2353,144 @@ exts= doc= zim_open= premacro= data_pre= whole_doc= src_doc= src_doc_base= src_a
   raw|summary|profile) die "-n numbers source code lines; it does not apply to data modes" 64 ;;
   toc)                 die "-n numbers source code lines; it does not apply to -T" 64 ;;
 esac
+
+# A database file (duckeyefs spec 4.11, D16 step 1). It is attached READ_ONLY in this
+# in-memory session with no extension autoloaded or installed, so reading it runs nothing
+# and reaches no network; a view whose plan needs more fails, as in the views. With no
+# --table, duckeye prints the overview that the views keep as data/overview.md (the same
+# text), and -T lists schemas and objects. --table SCHEMA.OBJECT (or -E table:SCHEMA.OBJECT)
+# reads one table or view as a data file is read: -w -c -l -t -z -Z work as they do there.
+dbk=$(db_kind) || dbk=
+[[ -n $db_table && -z $dbk ]] &&
+  die "--table reads one table or view of a database file (.duckdb, .sqlite, .sqlite3, or a .db that is one); $f is not one" 64
+db_from=
+if [[ -n $dbk ]]; then
+  db_att="SET autoload_known_extensions=false; SET autoinstall_known_extensions=false; "
+  if [[ $dbk == sqlite ]]; then
+    db_att+="$(duckeye_load_sql sqlite)ATTACH '$src' AS dkf_src (TYPE sqlite, READ_ONLY); "
+    duckdb -no-agent -c "SET autoload_known_extensions=false; $(duckeye_load_sql sqlite)" >/dev/null 2>&1 ||
+      die "reading a SQLite file needs the sqlite extension, and it did not load; run \`duckeye --init\`" 2
+  else
+    db_att+="ATTACH '$src' AS dkf_src (READ_ONLY); "
+  fi
+  if [[ -n $db_table ]]; then
+    [[ $mode == toc ]] && die "-T lists the whole database; drop --table, or drop -T to read the table" 64
+    [[ $mode == raw || $mode == summary || $mode == profile ]] ||
+      die "--table reads rows; it does not combine with -S or -s" 64
+    if [[ $db_table == *.* ]]; then db_sch=${db_table%%.*} db_obj=${db_table#*.}
+    else db_sch=main db_obj=$db_table; fi
+    [[ -n $db_sch && -n $db_obj ]] || die "--table needs SCHEMA.OBJECT, got '$db_table'" 64
+    # Refuse a name the file does not have here, with the names it does have, rather than
+    # leave DuckDB's catalog error to say it.
+    db_hit=$(duckdb -no-agent -noheader -list -c "$db_att SELECT count(*) FROM information_schema.tables
+      WHERE table_catalog = 'dkf_src' AND table_schema = '$(q "$db_sch")' AND table_name = '$(q "$db_obj")';" 2>/dev/null) ||
+      die "cannot open $f as a $dbk database" 1
+    if [[ $db_hit != 1 ]]; then
+      db_names=$(duckdb -no-agent -noheader -list -c "$db_att SELECT string_agg(table_schema || '.' || table_name, ', ' ORDER BY table_schema, table_name)
+        FROM information_schema.tables WHERE table_catalog = 'dkf_src';" 2>/dev/null)
+      die "$f has no table or view $db_sch.$db_obj${db_names:+; it has $db_names}" 64
+    fi
+    data_pre+=$db_att
+    db_from="dkf_src.\"${db_sch//\"/\"\"}\".\"${db_obj//\"/\"\"}\""
+  else
+    case $mode in
+      raw|toc) ;;
+      summary|profile)
+        die "$f is a database: -z and -Z summarise one table; name it with --table SCHEMA.OBJECT" 64 ;;
+      *) die "$f is a database, with no sections or text: read its overview (duckeye FILE) or one table (--table SCHEMA.OBJECT)" 64 ;;
+    esac
+    [[ -n $where$columns$limit$as_data${selector:-}$find_query$extract ]] &&
+      die "-w, -c, -l, -x, -Q, -F and -E read rows of one table; name it with --table SCHEMA.OBJECT" 64
+    case $out_fmt in
+      ansi|md|markdown|text) ;;
+      *) die "the overview of a database is markdown; -t $out_fmt applies to one table (--table SCHEMA.OBJECT)" 64 ;;
+    esac
+    db_out=$(db_catalog "$([[ $mode == toc ]] && echo tree || echo md)") || exit $?
+    if [[ -n $out_file ]]; then
+      printf '%s\n' "$db_out" > "$out_file" || die "cannot write $out_file" 1
+    else
+      printf '%s\n' "$db_out"
+    fi
+    exit 0
+  fi
+fi
+
+# -n on a markdown or text file (duckeyefs spec 4.9, D14): its FILE lines, numbered like
+# cat -n, so `sed -n 120p FILE` finds line 120. The plain view prints the whole file; -S
+# prints the section, from its heading to the line before the next heading of the same or
+# a higher level, blank lines at its end dropped. These are the bytes of the views' `doc`
+# and doc/sec/KEY. Headings are ATX headings (# at the start of a line, then a space or a
+# tab) outside code fences; NAME matches a heading's text as -S does, a glob that may match
+# part of it with case ignored, and the first heading in the file that matches is the one.
+md_lines=
+if [[ -n $number_lines && $f != zim://* && $f != git://* && -f $f ]]; then
+  case $norm in
+    md) md_lines=1 ;;
+    '') [[ -z $fmt && ( $key == *.md || $key == *.markdown || $key == *.txt ) ]] && md_lines=1 ;;
+  esac
+fi
+if [[ -n $md_lines ]]; then
+  [[ -n ${selector:-}$find_query$extract_kind$as_data ]] &&
+    die "-n with -Q, -F or -E on a document is not built yet: its blocks carry no source lines. Use -n alone or with -S" 64
+  [[ $mode == search ]] &&
+    die "-n with -s on a document is not built yet: its matches carry no source lines. Use -n alone or with -S" 64
+  [[ $mode == full || $mode == section ]] || die "-n numbers a document's lines in the plain view and with -S" 64
+  [[ -n $sheet$reader ]] && die "-n prints the file's own lines; --sheet and --reader change blocks, not lines" 64
+  case $out_fmt in
+    ansi|md|markdown|text) ;;
+    *) die "-n prints the file's own lines as text; -t $out_fmt does not apply" 64 ;;
+  esac
+  md_a=1 md_z=
+  if [[ $mode == section ]]; then
+    md_heads=$(LC_ALL=C awk '
+      { sub(/\r$/, "") }
+      open != "" {
+        t = $0; sub(/^[ \t]+/, "", t)
+        if (index(t, open) == 1) { r = t; c = substr(open, 1, 1); while (substr(r, 1, 1) == c) r = substr(r, 2); gsub(/[ \t]/, "", r); if (r == "") open = "" }
+        next
+      }
+      { t = $0; sub(/^[ \t]+/, "", t) }
+      t ~ /^```/ || t ~ /^~~~/ { c = substr(t, 1, 1); n = 0; while (substr(t, n + 1, 1) == c) n++; open = ""; for (k = 0; k < n; k++) open = open c; next }
+      /^#/ {
+        n = 0; while (substr($0, n + 1, 1) == "#") n++
+        if (n <= 6 && substr($0, n + 1, 1) ~ /[ \t]/) {
+          x = substr($0, n + 1); sub(/^[ \t]+/, "", x); sub(/[ \t]+$/, "", x); sub(/#+$/, "", x); sub(/[ \t]+$/, "", x)
+          p = index(x, " {"); if (p) x = substr(x, 1, p - 1); sub(/[ \t]+$/, "", x)
+          printf "%d\t%d\t%s\n", NR, n, x
+        }
+      }
+      END { printf "END\t%d\n", NR }' "$f")
+    # -S's glob: * and ? as in a shell, every other character literal, case ignored.
+    md_glob=$arg; md_glob=${md_glob//\\/\\\\}; md_glob=${md_glob//[/\\[}; md_glob=${md_glob//]/\\]}
+    md_lv= md_total=
+    while IFS=$'\t' read -r md_n md_l md_t; do
+      if [[ $md_n == END ]]; then md_total=$md_l; continue; fi
+      if [[ -z $md_lv ]]; then
+        shopt -s nocasematch
+        [[ $md_t == *$md_glob* ]] && md_a=$md_n md_lv=$md_l
+        shopt -u nocasematch
+      elif [[ -z $md_z ]] && (( md_l <= md_lv )); then
+        md_z=$((md_n - 1))
+      fi
+    done <<<"$md_heads"
+    [[ -n $md_lv ]] || die "no section matching '$arg' in $f" 1
+    md_z=${md_z:-$md_total}
+  fi
+  md_out=$(LC_ALL=C awk -v a="$md_a" -v z="$md_z" -v trim="$([[ $mode == section ]] && echo 1)" '
+    { sub(/\r$/, ""); l[NR] = $0 }
+    END {
+      if (z == "") z = NR
+      if (trim) while (z > a && l[z] ~ /^[ \t]*$/) z--
+      for (i = a; i <= z && i <= NR; i++) printf "%6d\t%s\n", i, l[i]
+    }' "$f"; printf x)
+  md_out=${md_out%x}
+  if [[ -n $out_file ]]; then
+    printf '%s' "$md_out" > "$out_file" || die "cannot write $out_file" 1
+  else
+    printf '%s' "$md_out"
+  fi
+  exit 0
+fi
 
 # A ZIM entry is whatever its mimetype says, not always HTML: a Gutenberg archive is
 # mostly images, and even a Wikipedia carries CSS and JS. Dispatching on zim_mimetype
@@ -2719,8 +2988,11 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     # quackie_stack's own rows, called directly (decision b5194cf9; see the probe).
     transcript)        from="read_session('$src', runtime := '$(q "$fam_runtime")', filename := false)"
                        exts="markdown duck_block_utils quackie_stack" ;;
+    duckdb|sqlite|sqlite3) ;;           # a database file's table: db_from, below
     *)                 die "unknown format for -d: $fmt" ;;
   esac
+  # --table: one table or view of the attached database file, read as any other source.
+  [[ -n $db_from ]] && from=$db_from exts=
 
   if [[ $f == git://* ]]; then
     exts="$exts duck_tails"
@@ -3704,7 +3976,7 @@ esac
 # -Q .func, -S/-s on code), and numbering it from 1 would print WRONG numbers -- so refuse
 # it, loudly. From v1.19.0 those blocks carry start_line and this never fires.
 if [[ -n $number_lines ]]; then
-  [[ -n ${code_src:-} ]] || die "-n numbers source code lines; '$f' is not source code" 64
+  [[ -n ${code_src:-} ]] || die "-n numbers source code and markdown or text files by their lines; '$f' is neither (block numbers for DOCX, EPUB and HTML come later)" 64
   doc="SELECT CASE
   WHEN len(list_filter(blocks, lambda b: b.element_type = 'code' AND b.attributes['start_line'] IS NULL)) > 0
   THEN error('-n: line numbers for definitions (-Q .func/.class, -S/-s on code) need sitting_duck''s ast_to_blocks to carry start_line (teaguesterling/duckeye#14)')

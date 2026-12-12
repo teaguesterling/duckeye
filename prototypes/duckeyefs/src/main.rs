@@ -112,6 +112,112 @@ fn model_of(name: &str) -> Option<Model> {
     duckeye_core::classes::definitions_sql(lang).map(|_| Model::Ast(lang))
 }
 
+/// A `-f` value (`log`, `log:FMT`, `doc:FMT`, `data:FMT`, `ast:LANG`) as a model: the value of
+/// a pin in `.duckeye-formats` (D12, spec 4.7) or of an `as/` path (D11, spec 4.6).
+fn model_of_fmt(v: &str) -> Result<Model, String> {
+    let (fam, sub) = match v.split_once(':') {
+        Some((f, s)) => (f.to_ascii_lowercase(), s.to_string()),
+        None => (v.to_ascii_lowercase(), String::new()),
+    };
+    let subl = sub.to_ascii_lowercase();
+    match fam.as_str() {
+        "log" => Ok(Model::Log),
+        "doc" => {
+            let ext = match subl.as_str() {
+                "" | "markdown" | "md" => ".md",
+                "docx" | "odt" | "epub" | "rst" => return Ok(Model::Doc(DOC_READERS.iter().find(|(e, _)| e[1..] == subl).map(|(_, r)| *r).unwrap_or("read_markdown_blocks"))),
+                _ => return Err(format!("doc:{sub}: duckeyefs reads doc as markdown, docx, odt, epub or rst")),
+            };
+            Ok(Model::Doc(DOC_READERS.iter().find(|(e, _)| *e == ext).map(|(_, r)| *r).unwrap_or("read_markdown_blocks")))
+        }
+        "data" => match subl.as_str() {
+            "csv" | "tsv" => Ok(Model::Data(Data::Csv)),
+            "parquet" | "pq" => Ok(Model::Data(Data::Parquet)),
+            "json" | "jsonl" | "ndjson" => Ok(Model::Data(Data::Json)),
+            "yaml" | "yml" => Ok(Model::Data(Data::Yaml)),
+            "xlsx" => Ok(Model::Data(Data::Xlsx)),
+            _ => Err(format!("data:{sub}: duckeyefs reads data as csv, tsv, parquet, json, jsonl, yaml or xlsx")),
+        },
+        "ast" => {
+            if sub.is_empty() {
+                return Err("ast needs a language: ast:LANG".into());
+            }
+            let by_ext = duckeye_core::reader::language_of(&format!("x.{sub}"));
+            let lang: &'static str = if duckeye_core::classes::definitions_sql(by_ext).is_some() { by_ext } else { Box::leak(subl.clone().into_boxed_str()) };
+            duckeye_core::classes::definitions_sql(lang).map(|_| Model::Ast(lang)).ok_or_else(|| format!("ast:{sub}: no definitions query for this language"))
+        }
+        _ => Err(format!("{v}: the families are log, doc, data and ast")),
+    }
+}
+
+/// D12 (spec 4.7): the `-f` value pinned to `rel` (relative to `root`). The nearest
+/// `.duckeye-formats` up the tree that has a matching line wins; in one file, the last
+/// matching line wins. A pattern with no `/` matches the file name at any depth.
+fn pin_of(root: &Path, rel: &Path) -> Option<String> {
+    let name = rel.file_name()?.to_string_lossy().to_string();
+    let mut dir = rel.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    loop {
+        if let Some(t) = read_pins(&root.join(&dir).join(PIN_FILE)) {
+            let sub = rel.strip_prefix(&dir).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            let mut hit = None;
+            for line in t.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') {
+                    continue;
+                }
+                let mut it = l.split_whitespace();
+                let (Some(pat), Some(val)) = (it.next(), it.next()) else { continue };
+                let pat = pat.trim_start_matches("./");
+                if glob(pat, &sub) || (!pat.contains('/') && glob(pat, &name)) {
+                    hit = Some(val.to_string());
+                }
+            }
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
+        dir = dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    }
+}
+
+const PIN_FILE: &str = ".duckeye-formats";
+
+/// A `.duckeye-formats` file's text, cached by its time and size, so a folder listing does
+/// not read the same file once per entry. A change shows on the next lookup.
+fn read_pins(f: &Path) -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    type Cache = HashMap<PathBuf, ((i64, u64), String)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let md = fs::metadata(f).ok()?;
+    let st = stamp_of(&md);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((s, t)) = cache.lock().ok()?.get(f) {
+        if *s == st {
+            return Some(t.clone());
+        }
+    }
+    let t = fs::read_to_string(f).ok()?;
+    cache.lock().ok()?.insert(f.to_path_buf(), (st, t.clone()));
+    Some(t)
+}
+
+/// The model of a file: its pin if it has one, else its extension (spec 4.7: a pin wins over
+/// the extension). A pin that names no model still gives the file a companion, which shows
+/// the error.
+fn model_for(root: &Path, rel: &Path) -> Option<Result<Model, String>> {
+    let name = rel.file_name()?.to_string_lossy().to_string();
+    if name.starts_with('.') {
+        return None;
+    }
+    match pin_of(root, rel) {
+        Some(v) => Some(model_of_fmt(&v).map_err(|e| format!("pinned in {PIN_FILE}: {e}"))),
+        None => model_of(&name).map(Ok),
+    }
+}
+
 fn model_name(m: Model) -> &'static str {
     match m {
         Model::Doc(_) => "doc",
@@ -171,6 +277,10 @@ struct Comp {
     kids: Vec<PathBuf>,
     /// The source path, absolute.
     src: String,
+    /// D13: symlinks at the companion's top, name to target (`sec` -> `doc/sec`).
+    links: BTreeMap<String, String>,
+    /// D12: the pin this companion was built with, so a changed pin rebuilds it.
+    pin: Option<String>,
 }
 
 impl Comp {
@@ -187,6 +297,8 @@ impl Comp {
             sheets: Vec::new(),
             kids: Vec::new(),
             src: src.to_string(),
+            links: BTreeMap::new(),
+            pin: None,
         }
     }
     fn unit_path(&self, i: usize) -> String {
@@ -320,6 +432,24 @@ fn put_table(c: &mut Comp, name: &str, cols: &[String], rows: &Rows, bare: bool,
     if csv {
         c.hidden.insert(format!("{name}.csv"), render_csv(cols, rows).into_bytes());
     }
+}
+
+/// D14 (spec 4.9): put a `row` column first, numbering rows from 1. A table that already has
+/// a column named `row` gets `_row`.
+fn numbered_rows(cols: &[String], rows: &Rows) -> (Vec<String>, Rows) {
+    let name = if cols.iter().any(|c| c == "row") { "_row" } else { "row" };
+    let mut nc = vec![name.to_string()];
+    nc.extend(cols.iter().cloned());
+    let nr = rows
+        .iter()
+        .enumerate()
+        .map(|(n, r)| {
+            let mut v = vec![Some((n + 1).to_string())];
+            v.extend(r.iter().cloned());
+            v
+        })
+        .collect();
+    (nc, nr)
 }
 
 fn strs(v: &[&str]) -> Vec<String> {
@@ -1137,10 +1267,27 @@ fn build_data(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     let (_, json) = query(db, "SELECT to_json(t)::VARCHAR FROM dkf_data t")?;
     let (scols, summary) = query(db, "SELECT COLUMNS(*)::VARCHAR FROM (SUMMARIZE dkf_data)")?;
     let _ = db.execute_batch("DROP TABLE IF EXISTS dkf_data");
-    c.files.insert("data.tsv".into(), render_tsv(&cols, &rows).into_bytes());
-    c.hidden.insert("data.csv".into(), render_csv(&cols, &rows).into_bytes());
-    c.hidden.insert("data.md".into(), render_md(&cols, &rows).into_bytes());
-    c.hidden.insert("data.json".into(), json.iter().map(|r| r[0].clone().unwrap_or_default() + "\n").collect::<String>().into_bytes());
+    // D14: a `row` column first, the data row from 1 (header not counted).
+    let (ncols, nrows) = numbered_rows(&cols, &rows);
+    c.files.insert("data.tsv".into(), render_tsv(&ncols, &nrows).into_bytes());
+    c.hidden.insert("data.csv".into(), render_csv(&ncols, &nrows).into_bytes());
+    c.hidden.insert("data.md".into(), render_md(&ncols, &nrows).into_bytes());
+    let rk = json_str(&ncols[0]);
+    c.hidden.insert(
+        "data.json".into(),
+        json.iter()
+            .enumerate()
+            .map(|(n, r)| {
+                let o = r[0].clone().unwrap_or_default();
+                match o.strip_prefix('{') {
+                    Some(rest) if rest.trim_start().starts_with('}') => format!("{{{rk}:{}}}\n", n + 1),
+                    Some(rest) => format!("{{{rk}:{},{rest}\n", n + 1),
+                    None => o + "\n",
+                }
+            })
+            .collect::<String>()
+            .into_bytes(),
+    );
     put_table(&mut c, "data/schema", &strs(&["column", "type", "null"]), &schema, false, false);
     put_table(&mut c, "data/summary", &scols, &summary, false, false);
     for (j, col) in cols.iter().enumerate() {
@@ -1175,6 +1322,8 @@ fn build_data(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     if sheets.len() > 1 {
         for (k, (name, sfrom)) in sheets.iter().enumerate() {
             let (scols, srows) = query(db, &format!("SELECT COLUMNS(*)::VARCHAR FROM {sfrom}"))?;
+            let words = srows.len() as i64;
+            let (scols, srows) = numbered_rows(&scols, &srows);
             put_table(&mut c, &format!("data/sheet/{}", pct(name)), &scols, &srows, true, true);
             c.units.push(Unit {
                 kind: "sheet",
@@ -1184,7 +1333,7 @@ fn build_data(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
                 name: name.clone(),
                 start: None,
                 end: None,
-                words: Some(srows.len() as i64),
+                words: Some(words),
                 parent: None,
                 listed: true,
             });
@@ -1247,6 +1396,27 @@ const KIND_MEANS: [(&str, &str); 9] = [
     ("col", "columns: one value a line, in row order"),
     ("sheet", "the workbook's sheets, each a table"),
 ];
+
+/// The kind folders of every model: the names D13 may link at a companion's top.
+const LINK_KINDS: [&str; 11] = ["sec", "code", "table", "fn", "type", "var", "mod", "level", "source", "col", "sheet"];
+/// Names at a companion's top that always win over a D13 link (spec 4.8).
+const RESERVED_TOP: [&str; 13] = [
+    "README.md", "outline.tsv", "outline.json", "outline.md", "error.txt", "dynamic", "bin", "as", ".duckeye", "doc", "ast", "log",
+    "data",
+];
+
+/// D13: link each kind folder of the default model at the companion's top, unless the name
+/// is reserved or already a view there (a whole-file view such as `log.tsv`, or any other).
+fn top_links(c: &mut Comp) {
+    let top: Vec<String> = c.children("").into_iter().map(|(n, _)| n).collect();
+    let m = c.model;
+    for (k, is_dir) in c.children(m) {
+        if !is_dir || !LINK_KINDS.contains(&k.as_str()) || RESERVED_TOP.contains(&k.as_str()) || top.contains(&k) {
+            continue;
+        }
+        c.links.insert(k.clone(), format!("{m}/{k}"));
+    }
+}
 
 fn readmes(c: &mut Comp, name: &str, bin: bool, src_ext: &str) {
     let m = c.model;
@@ -1818,11 +1988,15 @@ enum Node {
     View(PathBuf, String),
     /// The server root's `README.md`.
     Readme,
+    /// D12: `DIR/.@/.duckeye/` and below ("" is the folder itself): `bin/set-format` and `config`.
+    Meta(PathBuf, String),
 }
 
 enum Ent {
     File(u64, bool),
     Dir,
+    /// A D13 link at a companion's top: the length of its target.
+    Link(usize),
 }
 
 const STORE: &str = ".__duckeye";
@@ -1912,11 +2086,22 @@ fn store_unkey(key: &str) -> Option<PathBuf> {
 }
 
 /// The views of one file, built outside the file system's lock.
-fn build_file(db: &Connection, cfg: &Cfg, rel: &Path, abs: &Path, md: &fs::Metadata) -> Option<Comp> {
+fn build_file(db: &Connection, cfg: &Cfg, root: &Path, rel: &Path, abs: &Path, md: &fs::Metadata) -> Option<Comp> {
     let name = rel.file_name()?.to_string_lossy().to_string();
-    let model = model_of(&name)?;
-    let t = Instant::now();
+    let pin = pin_of(root, rel);
     let p = abs.to_string_lossy().to_string();
+    let model = match model_for(root, rel)? {
+        Ok(m) => m,
+        Err(e) => {
+            let mut c = Comp::new("none", &p);
+            c.files.insert("error.txt".into(), format!("{e}\n").into_bytes());
+            c.files.insert("README.md".into(), format!("# .@/{name}/\n\nduckeye could not read this file: see error.txt.\n").into_bytes());
+            c.stamp = stamp_of(md);
+            c.pin = pin;
+            return Some(c);
+        }
+    };
+    let t = Instant::now();
     let built = if md.len() > cfg.max_file {
         Err(format!("the file is {} MB, more than --max-file-mb {}", md.len() >> 20, cfg.max_file >> 20))
     } else {
@@ -1936,10 +2121,12 @@ fn build_file(db: &Connection, cfg: &Cfg, rel: &Path, abs: &Path, md: &fs::Metad
             c.files.insert("error.txt".into(), format!("{e}\n").into_bytes());
             c.files.insert("README.md".into(), format!("# .@/{name}/\n\nduckeye could not read this file: see error.txt.\n").into_bytes());
             c.stamp = st;
+            c.pin = pin;
             return Some(c);
         }
     };
     c.stamp = st;
+    c.pin = pin;
     let ext = Path::new(&name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     readmes(&mut c, &name, cfg.bin, &ext);
     c.files.insert("dynamic/README.md".into(), DYNAMIC_README.as_bytes().to_vec());
@@ -1947,6 +2134,7 @@ fn build_file(db: &Connection, cfg: &Cfg, rel: &Path, abs: &Path, md: &fs::Metad
         let lang = if let Model::Ast(l) = model { Some(l) } else { None };
         verbs(&mut c, &cfg.cli, &cfg.duckdb, &[p.clone()], lang);
     }
+    top_links(&mut c);
     log_line(cfg, &format!("built {} views of {} in {:.1} ms", c.files.len() + c.hidden.len(), rel.display(), t.elapsed().as_secs_f64() * 1e3));
     Some(c)
 }
@@ -1995,7 +2183,7 @@ impl Core {
         files
             .into_iter()
             .filter(|f| match fs::metadata(self.abs(f)) {
-                Ok(md) => model_of(&f.file_name().unwrap_or_default().to_string_lossy()).is_some() && !self.comps.get(f).is_some_and(|c| c.stamp == stamp_of(&md)),
+                Ok(md) => model_for(&self.src, f).is_some() && !self.fresh(f, &md),
                 Err(_) => false,
             })
             .collect()
@@ -2039,7 +2227,7 @@ impl Core {
             let rel = dir.join(&n);
             if d {
                 self.walk(&rel, out);
-            } else if model_of(&n).is_some() {
+            } else if model_for(&self.src, &rel).is_some() {
                 out.push(rel);
             }
         }
@@ -2051,7 +2239,12 @@ impl Core {
         if a.is_dir() {
             return true;
         }
-        a.is_file() && rel.file_name().is_some_and(|n| model_of(&n.to_string_lossy()).is_some())
+        a.is_file() && model_for(&self.src, rel).is_some()
+    }
+
+    /// Whether the built companion of file `rel` is current: same size and time, same pin.
+    fn fresh(&self, rel: &Path, md: &fs::Metadata) -> bool {
+        self.comps.get(rel).is_some_and(|c| c.stamp == stamp_of(md) && c.pin == pin_of(&self.src, rel))
     }
 
     fn ensure(&mut self, rel: &Path) -> bool {
@@ -2069,6 +2262,10 @@ impl Core {
                     st.0 = st.0.max(stamp_of(&m).0);
                     st.1 += m.len();
                 }
+                // A changed pin changes a file's model, so the folder's views too.
+                if let Some(c) = self.comps.get(k) {
+                    st.1 = st.1.wrapping_add(c.pin.as_deref().map_or(0, |v| v.bytes().map(u64::from).sum::<u64>() << 32));
+                }
             }
             if self.comps.get(rel).is_some_and(|c| c.stamp == st) {
                 self.touch(rel);
@@ -2080,11 +2277,11 @@ impl Core {
             self.insert(rel.to_path_buf(), c);
             return true;
         }
-        if self.comps.get(rel).is_some_and(|c| c.stamp == stamp_of(&md)) {
+        if self.fresh(rel, &md) {
             self.touch(rel);
             return true;
         }
-        match build_file(&self.db, &self.cfg, rel, &abs, &md) {
+        match build_file(&self.db, &self.cfg, &self.src, rel, &abs, &md) {
             Some(c) => {
                 self.insert(rel.to_path_buf(), c);
                 true
@@ -2162,6 +2359,9 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
         }
         {
             let c = self.comps.get(rel)?;
+            if let Some(t) = c.links.get(p) {
+                return Some(Ent::Link(t.len()));
+            }
             if let Some(b) = c.files.get(p).or_else(|| c.hidden.get(p)) {
                 if p.starts_with('_') {
                     return None;
@@ -2347,6 +2547,14 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
                 Some(self.attr_view(ino, true, 0, m, false))
             }
             Node::Readme => Some(self.attr_view(ino, false, SERVE_README.len() as u64, UNIX_EPOCH, false)),
+            Node::Meta(dir, p) => {
+                let m = fs::metadata(self.abs(dir)).ok()?.modified().ok()?;
+                if Core::meta_dir(p) {
+                    return Some(self.attr_view(ino, true, 0, m, false));
+                }
+                let b = self.meta_file(dir, p)?;
+                Some(self.attr_view(ino, false, b.len() as u64, m, p.starts_with("bin/")))
+            }
             Node::Dot(dir) => {
                 let m = fs::metadata(self.abs(dir)).ok()?.modified().ok()?;
                 Some(self.attr_view(ino, true, 0, m, false))
@@ -2356,6 +2564,7 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
                 match self.entry(rel, p)? {
                     Ent::Dir => Some(self.attr_view(ino, true, 0, m, false)),
                     Ent::File(n, x) => Some(self.attr_view(ino, false, n, m, x)),
+                    Ent::Link(n) => Some(self.attr_link(ino, n, m)),
                 }
             }
         }
@@ -2400,6 +2609,8 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
                 // `.@/.@/` is the folder's own companion: at the root in mount mode, in every folder in the server.
                 if name == DOT && (dir.as_os_str().is_empty() || self.cfg.serve) {
                     Node::View(dir, String::new())
+                } else if name == ".duckeye" && self.cfg.bin {
+                    Node::Meta(dir, String::new())
                 } else if name.starts_with('.') || !self.has_comp(&dir.join(name)) {
                     return Err(libc::ENOENT);
                 } else {
@@ -2407,6 +2618,7 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
                 }
             }
             Node::View(rel, p) => Node::View(rel, if p.is_empty() { name.to_string() } else { format!("{p}/{name}") }),
+            Node::Meta(dir, p) => Node::Meta(dir, if p.is_empty() { name.to_string() } else { format!("{p}/{name}") }),
             Node::Link(_) | Node::Readme => return Err(libc::ENOTDIR),
         };
         let ino = self.ino(child.clone());
@@ -2421,6 +2633,9 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
     fn do_readlink(&mut self, ino: u64) -> Result<Vec<u8>, i32> {
         match self.node(ino).ok_or(libc::ENOENT)? {
             Node::Link(dir) => Ok(self.link_target(&dir).into_bytes()),
+            Node::View(rel, p) if matches!(self.entry(&rel, &p), Some(Ent::Link(_))) => {
+                self.comps.get(&rel).and_then(|c| c.links.get(&p)).map(|t| t.clone().into_bytes()).ok_or(libc::EINVAL)
+            }
             Node::Real(rel) if !self.cfg.serve => {
                 use std::os::unix::ffi::OsStrExt;
                 fs::read_link(self.abs(&rel)).map(|t| t.as_os_str().as_bytes().to_vec()).map_err(|e| e.raw_os_error().unwrap_or(libc::EINVAL))
@@ -2445,6 +2660,7 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
                 }
             }
             Node::Readme => Ok(slice(SERVE_README.as_bytes())),
+            Node::Meta(dir, p) => self.meta_file(&dir, &p).map(|b| slice(&b)).ok_or(libc::EISDIR),
             Node::View(rel, p) => {
                 if !matches!(self.entry(&rel, &p), Some(Ent::File(..))) {
                     return Err(libc::ENOENT);
@@ -2491,6 +2707,14 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
                 }
             }
             Node::Store | Node::Link(_) | Node::Readme => {}
+            Node::Meta(dir, p) => match p.as_str() {
+                "" => {
+                    entries.push((Node::Meta(dir.clone(), "bin".into()), FileType::Directory, "bin".into()));
+                    entries.push((Node::Meta(dir.clone(), "config".into()), FileType::RegularFile, "config".into()));
+                }
+                "bin" => entries.push((Node::Meta(dir.clone(), "bin/set-format".into()), FileType::RegularFile, "set-format".into())),
+                _ => return Err(libc::ENOTDIR),
+            },
             Node::Dot(dir) => {
                 let rd = fs::read_dir(self.abs(dir)).map_err(|_| libc::ENOTDIR)?;
                 let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
@@ -2521,6 +2745,12 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
                     let kind = if is_dir { FileType::Directory } else { FileType::RegularFile };
                     entries.push((Node::View(rel.clone(), cp), kind, name));
                 }
+                if p.is_empty() && self.cfg.show {
+                    let links: Vec<String> = self.comps.get(rel).map(|c| c.links.keys().cloned().collect()).unwrap_or_default();
+                    for name in links {
+                        entries.push((Node::View(rel.clone(), name.clone()), FileType::Symlink, name));
+                    }
+                }
             }
         }
         let mut all = vec![(ino, FileType::Directory, ".".to_string()), (ino, FileType::Directory, "..".to_string())];
@@ -2529,6 +2759,50 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
         }
         Ok(all)
     }
+}
+
+/// D12 (spec 4.7): the script at `.@/.duckeye/bin/set-format`. It only calls `duckeyefs set`,
+/// so it works the same with no mount.
+const SET_FORMAT_SH: &str = "#!/bin/sh\n# duckeyefs: pin a format to files (spec 4.7). Writes .duckeye-formats in the current folder.\n\
+case ${1:-} in -h|--help|'') echo 'usage: set-format FORMAT FILE|GLOB...   (also --clear FILE..., --list)'; exit 0 ;; --clear|--list) exec duckeyefs set \"$@\" ;; esac\n\
+exec duckeyefs set -f \"$@\"\n";
+
+impl Core {
+    /// The bytes of a file under `.@/.duckeye/`, or None for a folder or no such path.
+    fn meta_file(&self, dir: &Path, p: &str) -> Option<Vec<u8>> {
+        match p {
+            "bin/set-format" => Some(SET_FORMAT_SH.as_bytes().to_vec()),
+            "config" => Some(pin_list(&self.abs(dir), &self.src).into_bytes()),
+            _ => None,
+        }
+    }
+    fn meta_dir(p: &str) -> bool {
+        p.is_empty() || p == "bin"
+    }
+}
+
+/// The pins in effect for folder `dir`: each `.duckeye-formats` from `dir` up to `root`,
+/// nearest first, with its lines (what `duckeyefs set --list` prints).
+fn pin_list(dir: &Path, root: &Path) -> String {
+    let mut out = String::new();
+    let mut d = dir.to_path_buf();
+    loop {
+        let f = d.join(PIN_FILE);
+        if let Some(t) = read_pins(&f) {
+            out += &format!("# {}\n", f.display());
+            for l in t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                out += l;
+                out.push('\n');
+            }
+        }
+        if d == root || !d.pop() {
+            break;
+        }
+    }
+    if out.is_empty() {
+        out = format!("# no {PIN_FILE} applies here\n");
+    }
+    out
 }
 
 const SERVE_README: &str = "# duckeyefs companion server\n\n\
@@ -2582,7 +2856,7 @@ fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
         };
         for f in todo {
             let abs = src.join(&f);
-            let built = fs::metadata(&abs).ok().and_then(|md| build_file(&db, &cfg, &f, &abs, &md));
+            let built = fs::metadata(&abs).ok().and_then(|md| build_file(&db, &cfg, &src, &f, &abs, &md));
             let mut c = core.lock().unwrap();
             c.building.remove(&f);
             if let Some(comp) = built {
@@ -2680,6 +2954,7 @@ const USAGE: &str = "usage:
   duckeyefs mount [--all] [--no-git-exclude] [serve options] [SRC]   serve if needed, then link SRC (default .)
   duckeyefs unmount [SRC]                                            unlink SRC (default .)
   duckeyefs status
+  duckeyefs set -f FORMAT FILE|GLOB... | --clear FILE|GLOB... | --list   pin a format (./.duckeye-formats)
 A source folder named serve, link, unlink, mount, unmount or status is written ./NAME.";
 
 fn fail(msg: &str) -> ! {
@@ -3070,6 +3345,64 @@ fn cmd_down(mut o: Opts) {
     cmd_unlink(o);
 }
 
+/// `duckeyefs set` (D12, spec 4.7): pin a `-f` value to files in `./.duckeye-formats`.
+///   set -f FORMAT FILE|GLOB...   one line a file or pattern; an older line for it is replaced
+///   set --clear FILE|GLOB...     take out the lines for those; an empty file is deleted
+///   set --list                   the rules that apply in this folder, nearest file first
+fn cmd_set(args: &[String]) {
+    let usage = "usage: duckeyefs set -f FORMAT FILE|GLOB... | --clear FILE|GLOB... | --list";
+    let bad = |m: &str| -> ! {
+        eprintln!("duckeyefs: {m}");
+        std::process::exit(64)
+    };
+    let f = PathBuf::from(PIN_FILE);
+    let read = || -> Vec<String> { fs::read_to_string(&f).map(|t| t.lines().map(String::from).collect()).unwrap_or_default() };
+    let pat_of = |a: &str| -> String {
+        let p = a.trim_start_matches("./");
+        if p.starts_with('/') || p.split('/').any(|s| s == "..") || p.is_empty() {
+            bad(&format!("{a}: give a file or pattern under this folder"));
+        }
+        p.to_string()
+    };
+    let key = |l: &str| l.split_whitespace().next().map(String::from);
+    let write = |lines: &[String]| {
+        let res = if lines.iter().all(|l| l.trim().is_empty()) {
+            if f.exists() { fs::remove_file(&f) } else { Ok(()) }
+        } else {
+            fs::write(&f, lines.join("\n") + "\n")
+        };
+        if let Err(e) = res {
+            eprintln!("duckeyefs: cannot write {PIN_FILE}: {e}");
+            std::process::exit(1);
+        }
+    };
+    match args.first().map(String::as_str) {
+        Some("--list") => {
+            let here = std::env::current_dir().unwrap_or_default();
+            print!("{}", pin_list(&here, Path::new("/")));
+        }
+        Some("--clear") if args.len() > 1 => {
+            let pats: Vec<String> = args[1..].iter().map(|a| pat_of(a)).collect();
+            let lines: Vec<String> = read().into_iter().filter(|l| key(l).is_none_or(|k| !pats.contains(&k))).collect();
+            write(&lines);
+        }
+        Some("-f") | Some("--format") if args.len() > 2 => {
+            let fmt = &args[1];
+            if let Err(e) = model_of_fmt(fmt) {
+                bad(&e);
+            }
+            let pats: Vec<String> = args[2..].iter().map(|a| pat_of(a)).collect();
+            let mut lines: Vec<String> = read().into_iter().filter(|l| key(l).is_none_or(|k| !pats.contains(&k))).collect();
+            for p in pats {
+                lines.push(format!("{p} {fmt}"));
+            }
+            write(&lines);
+        }
+        Some("-h") | Some("--help") => println!("{usage}"),
+        _ => bad(usage),
+    }
+}
+
 fn main() {
     // A closed pipe (status | head) ends the program quietly, as other Unix tools do.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
@@ -3081,6 +3414,23 @@ fn main() {
         Some("status") => cmd_status(),
         Some("mount") => cmd_up(parse(&args[1..])),
         Some("unmount") => cmd_down(parse(&args[1..])),
+        Some("set") => cmd_set(&args[1..]),
         _ => cmd_mount(parse(&args)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D13 (spec 4.8): no kind folder may take a name reserved at a companion's top.
+    #[test]
+    fn no_kind_takes_a_reserved_top_name() {
+        for k in LINK_KINDS {
+            assert!(!RESERVED_TOP.contains(&k), "kind {k} is a reserved top-level name");
+        }
+        for (k, _) in KIND_MEANS {
+            assert!(LINK_KINDS.contains(&k), "kind {k} is missing from LINK_KINDS");
+        }
     }
 }

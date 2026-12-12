@@ -56,7 +56,11 @@ cp "$FX/outline.py" "$F/code/outline.py"
 cp "$REPO/crates/duckeye-core/src/reader.rs" "$F/code/reader.rs"
 cp "$HERE/tests/fixtures/server.go" "$F/code/server.go"
 cp "$FX/gcc.log" "$F/code/gcc.log"
+printf '2026-12-01T10:00:00Z INFO server: started\n2026-12-01T10:00:05Z ERROR server: lost the database\n' > "$F/code/app.log"
 cp "$FX/q.csv" "$F/data/q.csv"
+# D12: a .txt that holds log lines, pinned to -f log by a .duckeye-formats line.
+cp "$F/code/app.log" "$F/code/notes.txt"
+echo "notes.txt log" > "$F/code/.duckeye-formats"
 cp "$FX/latin1.csv" "$F/data/latin1.csv"
 cp "$FX/two-sheets.xlsx" "$F/data/two-sheets.xlsx"
 cp "$HERE/bench/round11/data/events.parquet" "$F/data/events.parquet"
@@ -112,7 +116,7 @@ if want T1; then
            code/.@/server.go/outline.tsv code/.@/gcc.log/log.tsv data/.@/q.csv/data/schema.tsv \
            data/.@/latin1.csv/data.tsv data/.@/two-sheets.xlsx/outline.tsv data/.@/events.parquet/data/schema.tsv \
            data/.@/logs.jsonl/data/schema.tsv data/.@/config.yaml/outline.tsv .@/.@/outline.tsv; do
-    [ -f "$M/$v" ] || { bad "T1 $v: no such view"; continue; }
+    [ -f "$M/$v" ] || { bad "T1 $v: no such view" >&2; continue; }
     sum=$(sha256sum < "$M/$v" | cut -c1-16)
     printf '%s\t%s\n' "$v" "$sum"
   done > "$T/golden.now"
@@ -127,6 +131,7 @@ if want T1; then
   fi
   check "T1 Latin-1 CSV reads as UTF-8 (München)" $GREP -q "München" "$M/data/.@/latin1.csv/data.tsv"
   check "T1 xlsx lists both sheets" test "$(ls "$M/data/.@/two-sheets.xlsx/data/sheet" | wc -l)" -ge 2
+  check "T1 D14 data.tsv numbers its rows" bash -c "head -2 '$M/data/.@/latin1.csv/data.tsv' | cut -f1 | tr '\\n' , | $GREP -qx 'row,1,'"
 fi
 
 # ---------------------------------------------------------------------------------------
@@ -142,6 +147,24 @@ if want T3; then
   check "T3 letters-and-digits key" test -s "$M/docs/.@/guide.md/doc/sec/$(sed -n 2p "$M/docs/.@/guide.md/outline.tsv" | cut -f9 | sed 's#.*/##')"
   check "T3 unknown key is ENOENT" bash -c "! cat '$M/code/.@/server.go/ast/fn/no_such_function_x' 2>/dev/null"
   check "T3 a file with no model has no companion" bash -c "! test -e '$M/.@/blob.xyz'"
+  # D13: kind folders of the default model linked at the top (spec 4.8).
+  check "T3 D13 sec links to doc/sec" test "$(readlink "$M/docs/.@/guide.md/sec")" = doc/sec
+  check "T3 D13 fn links to ast/fn" test "$(readlink "$M/code/.@/server.go/fn")" = ast/fn
+  check "T3 D13 level links to log/level" test "$(readlink "$M/code/.@/app.log/level")" = log/level
+  check "T3 D13 a link reads the same bytes" cmp -s "$M/code/.@/server.go/fn/conn.serve" "$M/code/.@/server.go/ast/fn/conn.serve"
+  check "T3 D13 links are listed" bash -c "ls '$M/docs/.@/guide.md' | $GREP -qx sec"
+  check "T3 D13 grep -r does not follow the links" bash -c "! $GREP -rl 'conn) serve' '$M/code/.@/server.go' | $GREP -q '/server.go/fn/'"
+  # D12 format pins (spec 4.7).
+  check "T3 D12 a pinned .txt reads as a log" test -d "$M/code/.@/notes.txt/log/level"
+  check "T3 D12 the pin replaces the .txt doc model" bash -c "! test -e '$M/code/.@/notes.txt/doc'"
+  check "T3 D12 set-format is in .@/.duckeye/bin" test -x "$M/code/.@/.duckeye/bin/set-format"
+  check "T3 D12 .duckeye/config lists the pin" $GREP -qx 'notes.txt log' "$M/code/.@/.duckeye/config"
+  P=$T/pins; mkdir -p "$P"
+  check "T3 D12 set refuses an unknown format (64)" bash -c "cd '$P' && '$B' set -f nosuch:x a.txt; test \$? = 64 && ! test -e .duckeye-formats"
+  check "T3 D12 set writes one line a file" bash -c "cd '$P' && '$B' set -f log a.txt b.txt && test \"\$(cat .duckeye-formats)\" = \"\$(printf 'a.txt log\\nb.txt log')\""
+  check "T3 D12 set replaces an older line" bash -c "cd '$P' && '$B' set -f data:json a.txt && $GREP -qx 'a.txt data:json' .duckeye-formats && test \$($GREP -c '^a.txt ' .duckeye-formats) = 1"
+  check "T3 D12 --list prints the rules" bash -c "cd '$P' && '$B' set --list | $GREP -qx 'b.txt log'"
+  check "T3 D12 --clear of every line deletes the file" bash -c "cd '$P' && '$B' set --clear a.txt b.txt && ! test -e .duckeye-formats"
 fi
 
 # ---------------------------------------------------------------------------------------

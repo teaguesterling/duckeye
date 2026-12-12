@@ -59,6 +59,38 @@ usage: duckeye [OPTION]... [FILE]
 
 ---
 
+## Node Keys (`-Q`)
+
+`-Q` on a document runs on a node table, built by the `duckeye_doc_nodes(rel, file)` macro.
+`rel` names a table of duck_blocks, one block a row. Each node has `domain` (`doc`), `file`
+and `key`. No `-Q` output prints them yet. The key is `doc/KIND/KEY`.
+
+| Node | Key |
+|---|---|
+| Document root | `doc` |
+| Heading | `doc/sec/KEY`. KEY is an explicit `{#id}`, else a slug of the title (see below). A KEY used by two headings takes its parent heading's KEY in front, joined with `.` |
+| Code block | `doc/code/SEC`, where SEC is the key of its section (the last heading before it), else `_top` |
+| Table | `doc/table/NAME`: the KEY of the nearest heading, without its parent, else `table-N` (the N-th table) |
+| Inline element | `doc/inline/TYPE/SEC` |
+| Any other block | `doc/TYPE/SEC`, for example `doc/paragraph/SEC` |
+
+The KEY of a heading is the duckeyefs rule. The slug is the title in lower case, with `-` for
+each run of characters that are not letters, numbers or vowel signs (48 characters at most,
+else `section`). The id that a reader generates for a heading is not used. An explicit
+`{#id}` that is the same as that generated id cannot be seen, so the slug applies.
+SQL has no exact copy of the duckeyefs letter test. Some rare marks, and characters that are
+newer than DuckDB's Unicode tables, can give a different slug.
+
+A second node with the same path takes `~2`, the third `~3`. A second table name takes `-2`.
+A number is skipped when the suffixed path is the path of another node, so keys are unique.
+In a KEY, `/` is `%2F` and `%` is `%25`.
+
+Keys are not stable across every edit. A `~N`, `-N` or `table-N` is a count in document
+order, so an edit above can change it. A section key changes when its title changes, or when
+another heading takes the same title.
+
+---
+
 ## Environment Variables
 
 | Variable | Default | Purpose |

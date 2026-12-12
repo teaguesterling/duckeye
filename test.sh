@@ -3737,8 +3737,7 @@ refuses64 'data: with no format is refused'          'data:'      $DUCKEYE -f da
 refuses64 '-z with doc:X is refused'                 'doc:'       $DUCKEYE -z -f doc:md "$TMP/doc.md"
 refuses64 'doc:parquet names the data family'        'data:parquet' $DUCKEYE -f doc:parquet "$TMP/cols.csv"
 refuses64 'data:docx names the doc family'           'doc:docx'   $DUCKEYE -f data:docx "$TMP/doc.md"
-# 5. -Q is for ast. Red at 1c25885: no log or transcript family to refuse.
-refuses64 '-Q with log is refused'                   '-Q is for ast' $DUCKEYE -Q function -f log "$TMP/ci.log"
+# 5. -Q does not read a transcript yet (logs: case 13). Red at 1c25885: no family to refuse.
 refuses64 '-Q with transcript is refused'            '-Q is for ast' $DUCKEYE -Q function -f transcript:claude-code "$TMP/session.jsonl"
 # 6 and 7 (a .log with no -f; -f log on a panduck without families) are gone with the
 #    probe: -f log no longer asks panduck, and case 11 checks the missing piece.
@@ -3804,6 +3803,46 @@ families ok '-f log:BAD gives one stderr line' bash -c \
   "$DUCKEYE -f log:bogusfmt '$TMP/build.log' 2>'$TMP/badfmt.err'; [[ \$(wc -l <'$TMP/badfmt.err') == 1 ]]"
 families ok '-f log:regexp:... still reaches duck_hunt' bash -c \
   "$DUCKEYE -f 'log:regexp:^(error)' '$TMP/build.log' >/dev/null 2>&1; [[ \$? != 64 ]]"
+# 13. -Q reads a log (domains P2). The node types are tool, file and event; an event has
+#     level (its severity) and source (its category, else its tool).
+cat >"$TMP/q.log" <<'LOG'
+src/main.c:10:5: error: use of undeclared identifier 'quince'
+src/util.c:22:1: warning: unused variable 'medlar' [-Wunused-variable]
+make: *** [all] Error 1
+LOG
+families has     '-Q event[level=error] returns the error event'   'quince' $DUCKEYE -t md -f log -Q 'event[level=error]' "$TMP/q.log"
+families no_leak '-Q event[level=error] drops the warning'        'medlar' $DUCKEYE -t md -f log -Q 'event[level=error]' "$TMP/q.log"
+families has     '-Q on a bare .log reads the log nodes'          'quince' $DUCKEYE -t md -Q 'event[level=error]' "$TMP/q.log"
+families has     '-Q event[source=...] selects by category'       'medlar' $DUCKEYE -t md -f log -Q 'event[source=compilation]' "$TMP/q.log"
+families has     '-Q with a tool selector over events'            'kumquat' $DUCKEYE -t md -f log -Q 'tool#pytest event[level=error]' "$TMP/ci.log"
+families no_leak '-Q with a tool selector drops the passed test'  'test_ok' $DUCKEYE -t md -f log -Q 'tool#pytest event[level=error]' "$TMP/ci.log"
+families has     '-Q file selects a file node'                    '## src/util.c' $DUCKEYE -t md -f log -Q 'file[ref_file=src/util.c]' "$TMP/q.log"
+families no_leak '-Q file drops the other file'                   'quince' $DUCKEYE -t md -f log -Q 'file[ref_file=src/util.c]' "$TMP/q.log"
+families has     '-Q composes with -S on a log'                   'quince' $DUCKEYE -t md -f log -S src/main.c -Q event "$TMP/q.log"
+families exits_with '-Q with no match on a log exits 1' 1 'event[level=fatal]' $DUCKEYE -f log -Q 'event[level=fatal]' "$TMP/q.log"
+families exits_with '-Q with -d on a log is refused'  64 'read as data' $DUCKEYE -d -f log -Q event "$TMP/q.log"
+refuses64 '-F with log is refused'                   '-F does not read events' $DUCKEYE -F errors -f log "$TMP/q.log"
+families exits_with '-F on a bare .log is refused'    64 '-F does not read events' $DUCKEYE -F errors "$TMP/q.log"
+# The key of each log node, from hand-built log blocks: no duck_hunt, no reader.
+cat >"$TMP/lognodes.sql" <<'SQL'
+CREATE TEMP TABLE l AS FROM (VALUES
+  ('block', 'heading', 'make', 1, 'text', MAP {'heading_level': '1', 'tool_name': 'make'}, 0),
+  ('block', 'paragraph', NULL, 1, 'text', MAP {'severity': 'error', 'category': 'build'}, 1),
+  ('inline', 'bold', 'error', 2, 'text', MAP {}, 2),
+  ('block', 'heading', 'src/a.c', 2, 'text', MAP {'heading_level': '2', 'ref_file': 'src/a.c'}, 3),
+  ('block', 'paragraph', NULL, 1, 'text', MAP {'ref_file': 'src/a.c'}, 4),
+  ('block', 'code', 'a.c:1: x', 1, 'text', MAP {'language': 'text'}, 5)
+) v(kind, element_type, content, level, encoding, attributes, element_order);
+CREATE TEMP TABLE n AS FROM duckeye_log_node_blocks('l');
+SQL
+logq() { env -u AI_AGENT -u CLAUDECODE duckdb -list -noheader \
+    -s "LOAD markdown; LOAD duck_block_utils; $(cat "$TMP/core.sql")" -s "$(cat "$TMP/lognodes.sql")" -s "$1;"; }
+exact 'log node keys: tool, file, event number and the parts of an event' \
+  $'log\nlog/tool/make\nlog/event/1\nlog/inline/bold/1\nlog/file/src%2Fa.c\nlog/event/2\nlog/code/2' \
+  logq "SELECT key FROM duckeye_doc_nodes('n', 'x.log', dom := 'log') ORDER BY node_id"
+exact 'log events sit under their tool or file, with level and source' \
+  $'2|error|build\n3|info|make' \
+  logq "SELECT level, attributes['level'], attributes['source'] FROM n WHERE element_type = 'event' ORDER BY element_order"
 # 9. A transcript turn says WHO speaks, and a tool call reads as a tool call, not as one
 #    more heading among the agent's own. Needs quackie_stack, which the community
 #    repository does not serve (case 7), so these skip, by name, without it. Red at

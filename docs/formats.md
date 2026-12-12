@@ -81,12 +81,12 @@ It changes only the family to lower case, so a sub such as `log:regexp:^ERR` kee
 | Family | You type | What you get |
 |---|---|---|
 | `ast:LANG` | `duckeye -f ast:py script` | The file as code in language `LANG`. A bare `-f ast` finds the language from the content |
-| `log[:FORMAT]` | `duckeye -f log:pytest_text ci.log` | A log as blocks. A bare `-f log` finds the log format. Under `-d`, the event table, which `-w` filters |
+| `log[:FORMAT]` | `duckeye -f log:pytest_text ci.log` | A log as blocks. A bare `-f log` finds the log format. [`-Q`](#-q-on-a-log) selects its nodes. Under `-d`, the event table, which `-w` filters |
 | `transcript[:RUNTIME]` | `duckeye -f transcript:claude-code s.jsonl` | A session transcript as blocks. Under `-d`, the event table |
 | `doc:FMT` | `duckeye -f doc:html page.txt` | The same as `-f FMT`: the document reader for `FMT` |
 | `data:FMT` | `duckeye -f data:json events.json` | The data reader for `FMT`. Implies `-d` |
 
-`-Q` works on `ast` only. `log` and `transcript` need extra parts:
+`-Q` works on `ast` and `log`, not yet on `transcript`. `log` and `transcript` need extra parts:
 
 * `log` needs `duck_hunt`, which `duckeye --init` and `duckeye --update` install.
   It needs no panduck.
@@ -109,6 +109,35 @@ $ duckeye -f data:json events.json | cat
 {"level":"INFO","msg":"ok"}
 ```
 
+### `-Q` on a log
+
+`-Q` selects from a log as it does from a document, with its own node types:
+
+| Type | What it is | `#name` | Attributes |
+|---|---|---|---|
+| `tool` | The tool that wrote the events | the tool name (`tool#pytest`) | `tool_name` |
+| `file` | A file the events point at, under its tool | the path | `ref_file` |
+| `event` | One log entry, with its fact line and its raw lines | none | `level`, `source`, and the event's facts (`severity`, `status`, `ref_file`, `test_name`, …) |
+
+`level` is the event's severity (`error`, `warning`, `info`). `source` is its category, else its
+tool: the `source` column of `-f log --tsv`. A match comes with its subtree and its `tool` and
+`file` headings.
+
+```console
+$ duckeye -f log -Q 'event[level=error]' build.log
+$ duckeye -Q 'tool#pytest event[level=error]' ci.log
+$ duckeye -f log -Q 'file[ref_file=src/main.c]' build.log
+```
+
+A `#name` with a `.` in it does not work (`file#src/main.c`): use `file[ref_file=src/main.c]`.
+The document types (`heading`, `paragraph`) select nothing on a log. No match exits 1. Under
+`-d`, `-w`, `-x` and `-E`, a log is rows: filter them with `-w`. `-F` does not read logs.
+
+Each node has a key: `log/tool/NAME`, `log/file/PATH` and `log/event/N`, and an event's parts
+are `log/code/N` and `log/inline/TYPE/N`. In a key, `/` is `%2F` and `%` is `%25`. `N` counts
+the events in the order the log view prints them, so **`log/event/412` is not stable**: a new
+or removed line in the log can give the number to another event. No `-Q` output prints keys yet.
+
 ### Exit codes for `-f`
 
 | Code | When | Example message |
@@ -116,7 +145,11 @@ $ duckeye -f data:json events.json | cat
 | `64` | An unknown family | `duckeye: unknown format family 'bogus' in -f bogus:x; the families are ast, log, transcript, doc, data` |
 | `64` | A data format named as a document | `duckeye: -f doc:csv: duckeye reads csv only as data; use -f data:csv` |
 | `64` | A document format named as data | `duckeye: -f data:docx: duckeye reads docx only as a document; use -f doc:docx` |
-| `64` | `-Q` with `log` or `transcript` | `duckeye: -Q is for ast: -f log reads events, not a syntax tree. Drop -Q, or filter rows with -w` |
+| `64` | `-Q` or `-F` with `transcript` | `duckeye: -Q is for ast: -f transcript reads events, not a syntax tree. Drop -Q, or filter rows with -w` |
+| `64` | `-F` with `log` | `duckeye: -F does not read events: -f log. Drop -F, or filter rows with -w` |
+| `64` | `-Q` with `-d` or `-w` on `-f log` | `duckeye: -Q selects document blocks or code, and ci.log is read as data; drop -Q or use -w` |
+| `64` | `-x` or `-E` on `-f log` | `duckeye: -x and -E select blocks of a document, and ci.log is read as data, not as a document` |
+| `1` | `-Q` on a log matches nothing | `duckeye: no output for 'event[level=fatal]' in build.log` |
 | `64` | `data:FMT` with `-T`, `-S` or `-s` | `duckeye: -f data:json reads rows; it does not combine with -T, -S or -s` |
 | `64` | `data:FMT` with `-D` | `duckeye: -D reads FILE as a document; -f data:json reads rows. Use -f doc:json` |
 | `64` | `doc:FMT` with `-z` or `-Z` | `duckeye: -f doc:html reads a document; -z and -Z summarise data. Use -f data:html` |

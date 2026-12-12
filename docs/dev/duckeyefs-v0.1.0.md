@@ -571,7 +571,7 @@ the same day. Today code views (`ast/KIND/KEY`, `doc/code/KEY`) and markdown sec
 | Where | Today | Beta.2 |
 |---|---|---|
 | CLI `-n` on a document | refused ("code views only") | numbers a markdown or text file by its file lines, like `cat -n`, in the plain view and with `-S` / `-Q` |
-| `doc` whole document in the mount | only `doc.FMT`, no numbers | a bare `doc` view: the plain view with `-n` |
+| `doc` whole document in the mount | only `doc.FMT`, no numbers | `doc/lines`: the plain view with `-n` (a bare `doc` cannot sit beside the `doc/` folder, so the view is named `lines`; proposed, to confirm) |
 | DOCX, EPUB, HTML (no source lines) | nothing to cite | block numbers: each block starts with `¶N`, its place in the document from 1; `outline.tsv` gives `start` and `end` as block numbers for these files, and the file's `README.md` says so |
 | `data.FMT`, `data/sheet/NAME` | rows with no number | a `row` column first, from 1 (the file's data row, header not counted) |
 | `doc/table/KEY` | rows with no number | a `row` column first, and the table's source lines in the `.json` row where the file has lines |
@@ -581,6 +581,21 @@ the same day. Today code views (`ast/KIND/KEY`, `doc/code/KEY`) and markdown sec
 - Formats with a "no numbers" column (the source extension on code) stay without numbers,
   so a copy still pastes clean.
 - CLI and mount give the same bytes (T2 grows by these views).
+
+Built on branch `feat/duckeyefs-beta3-rest` (2026-12-12), to review:
+
+- CLI `-n` on a local `.md`, `.markdown` or `.txt` file (or one the sniffer calls
+  markdown): the whole file, or with `-S NAME` the first section whose heading matches the
+  case-insensitive glob `*NAME*`. The section runs to the line before the next heading of
+  the same or a higher level, without trailing blank lines. Headings are ATX headings
+  outside fenced blocks, found as `doc/sec/` finds them. No match exits 1.
+- The mount's `doc/lines` (above), the `row` column on `doc/table/KEY`, and a `line`
+  column in the table's `.json` (`_line` if the table has a `line` column) when the file
+  has lines and every table was found by its delimiter row.
+- Not built yet, and refused with exit 64 so nobody gets wrong numbers: `-n` with `-Q`,
+  `-F`, `-E`, `-x` or `-s` on a document, `-n` with `--sheet` or `--reader`, and `-n`
+  with an output format other than ansi, md or text. Block numbers (`¶N`) for DOCX, EPUB
+  and HTML, and `outline.tsv` start and end as block numbers, are not built either.
 
 ### 4.10 Writing to documents (planned after beta, D15)
 
@@ -827,6 +842,20 @@ process", with the file's SQL run into it (`data_handle = ':memory:' + hash(file
 1. `duckeye FILE.duckdb` (and `.sqlite`): the overview above. `-T` lists the hierarchy.
 2. `--table SCHEMA.OBJECT` (or `-E table:SCHEMA.OBJECT`): read one table or view, then
    `-w -c -l -t -z` as for a data file.
+
+Items 1 and 2 are built on branch `feat/duckeyefs-beta3-rest` (2026-12-12), to review:
+
+- A file is a database by its suffix (`.duckdb`, `.sqlite`, `.sqlite3`), by `-f duckdb`
+  or `-f sqlite`, or, for `.db`, by its header bytes (SQLite or DuckDB).
+- The overview is the same bytes as the mount's `overview.md` (T1 checks it). `-T`
+  prints a schema line, then `  SCHEMA.OBJECT  kind` lines, with table macros as
+  `  SCHEMA.NAME(params)  table macro`.
+- `--table OBJECT` with no dot means schema `main`. A name the file does not have exits 64
+  and lists the names it has. With no `--table`, the options that need one (`-z`, `-w`,
+  `-c`, `-l`, `-x`, `-Q`, `-F`, `-E`, `-S`, `-s`) exit 64 and say to name one.
+- The file is attached `READ_ONLY` with extension autoload and autoinstall off. A SQLite
+  file needs the sqlite extension; when it does not load, duckeye exits 2 and says so.
+  `DUCKEYE_OFFICIAL` now lists `sqlite`, so `duckeye --init` installs it.
 3. `-f data:catalog FILE.sql`: a catalog file as a data source, once it is `+x` and
    trusted.
 4. `--call SCHEMA.MACRO ARGS...`: run a table macro with duckeye's output options.
@@ -1373,7 +1402,9 @@ Decided (beta.2):
   model's kind folders only; reserved top-level names win, and no kind may take one.
 - **D14 Line numbers in every view (proposed for beta.2).** Teague, 2026-12-11, section
   4.9: yes. CLI `-n` on documents, a numbered bare `doc` view, block numbers (`¶N`) for
-  DOCX, EPUB and HTML, and a `row` column on data and table views.
+  DOCX, EPUB and HTML, and a `row` column on data and table views. 2026-12-12: the numbered
+  view is proposed as `doc/lines`, since a bare `doc` cannot sit beside `doc/`; `¶N` and
+  `-n` with `-Q` or `-s` are not built yet.
 - **D15 Writing to documents (planned after beta).** Teague, 2026-12-11, section 4.10:
   yes, as a plan. A splice by address through a CLI verb, then `bin/replace`; text formats
   only; a hash check, a dry-run diff and a reparse; the mount stays read-only unless

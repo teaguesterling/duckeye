@@ -680,7 +680,7 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
   trusted, `.@/catalog.sql/data/` holds one file, `TRUST.md`: what the file would do
   (extensions it installs, secrets, attach targets, writes) and the command to trust it.
 - `duckeyefs trust catalog.sql` (also `duckeye --fs trust`) records the file's path and
-  SHA-256 in `$XDG_STATE_HOME/duckeyefs/allowed`, outside the project, so a cloned repo
+  SHA-256 in `$XDG_STATE_HOME/duckeyefs/trusted`, outside the project, so a cloned repo
   never arrives trusted. Any change to the file blocks it again until a new trust, as
   direnv does. `duckeyefs trust --revoke` and `--list`.
 - Why not the exec bit. Teague, 2026-12-12: "Maybe we add a `--fs trust catalog.sql`

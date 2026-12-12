@@ -688,8 +688,8 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
      catalog. A migration, a `DROP` script or a dump without `+x` never runs as data, even
      if trusted. Removing `+x` stops it at once, with no revoke.
   2. **A trust record**: `duckeyefs trust catalog.sql` (also `duckeye --fs trust`) records
-     the file's path and SHA-256 in `$XDG_STATE_HOME/duckeyefs/trusted`, outside the
-     project. Any change to the file blocks it again until a new trust, as direnv does.
+     the file's path and SHA-256 in the control database (9.1, `state.duckdb` under
+     `$XDG_STATE_HOME/duckeyefs`), outside the project. Any change to the file blocks it again until a new trust, as direnv does.
      `duckeyefs trust --revoke` and `--list`.
 - Each covers a gap in the other. `+x` travels with `git clone`, `tar` and `cp -p`, and
   Git does not record who set it, so `+x` alone would let a cloned repo's catalog run on
@@ -717,11 +717,39 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
 - The CLI uses the same gate: `duckeye -f data:catalog catalog.sql` refuses a file that is
   not `+x` or not trusted with exit 77, and names the missing step.
 
+#### One in-memory connection per catalog file
+
+Teague, 2026-12-12: each SQL file gets "their own in memory connection within the fs
+process", with the file's SQL run into it (`data_handle = ':memory:' + hash(file_path)`,
+`db.execute(sql)`). That is the model for step 2:
+
+- **Key.** The connection is keyed by SHA-256 of the file's real path and its content,
+  not the path alone. An edit then gives a new key, so a stale catalog is never served,
+  and the content hash is the one the trust record holds. The path is in the key because
+  a relative `ATTACH 'events.duckdb'` means a different file in another folder.
+- **Name.** In Rust each `Connection::open_in_memory()` is its own database, so the server
+  keeps a map from key to connection; `:memory:` plus the key is the name it shows in logs
+  and `overview.md`. A name only matters to share one database across connections, which
+  nothing here needs.
+- **Order.** Gate first (`+x` and trust, above), then the statement filter splits the file
+  and runs the allowed statements one at a time, with `READ_ONLY` added to each `ATTACH`
+  and `file_search_path` set to the file's folder. Not a single `execute` of the whole
+  file, so a refused statement stops the run before anything after it.
+- **Once per connection.** `INSTALL`, `LOAD`, `CREATE SECRET` and `ATTACH` run when the
+  connection is built, not on each read. Secrets are temporary (in memory);
+  `CREATE PERSISTENT SECRET` is refused, since it writes under `~/.duckdb`.
+- **Memory.** A connection with attached catalogs can hold a lot. Idle connections close
+  after 10 minutes, and at most 8 stay open (least recently used goes first); both are
+  `serve` options. Listings come from the metadata cache, so a closed connection costs
+  nothing until a view's rows are read; that read builds it again, and runs the catalog
+  again (network included).
+- **CLI.** `duckeye -f data:catalog FILE.sql` does the same in its own short-lived process.
+
 #### No surprise network calls
 
 - Listing comes from catalog metadata (`duckdb_schemas()`, `duckdb_tables()`,
   `duckdb_views()`, `duckdb_functions()`), read once after the catalog runs and cached by
-  the file's hash, on disk under `$XDG_CACHE_HOME`. A second `ls`, or a restart, does not
+  the file's hash, in `cache.duckdb` under `$XDG_CACHE_HOME` (9.1). A second `ls`, or a restart, does not
   run the catalog again. The first `ls` of `data/` after a trust does run it, and may
   reach the network.
 - A view's rows are read only when one of its files is read. `stat` gives size 0 for a view
@@ -821,8 +849,9 @@ Teague, 2026-12-12: "Step 1 in beta.2". Three steps:
    - The D13 links apply to schemas.
    - Tests: a `.duckdb` and a `.sqlite` fixture with two schemas, a view and a macro;
      `ls`, `stat` and `grep -r .@` stay offline; `data.FMT` matches `duckeye --table`.
-2. **Catalog files, after beta.2**: the `+x` and trust gate with a hash, the statement filter, the metadata cache, table
-   macros as executables, CLI items 3 to 5.
+2. **Catalog files, after beta.2**: SQL files as data sources. The `+x` and trust gate with
+   a hash, one in-memory connection per file, the statement filter, the metadata cache,
+   table macros as executables, CLI items 3 to 5, and the control database (9.1).
 3. **Remote and the rest, after beta.2**: the remote row cap and `--no-remote`, HDF5 once a reader
    extension is checked, MCP through duckdb_mcp.
 
@@ -1070,6 +1099,36 @@ bare path gives. It is deferred: a path that means different things in different
 breaks the guessing that worked in round 5 (8 of 8 first guesses right), and an agent does
 not read a configuration file before it reads a path. The generated `README.md` (4.3)
 gives the context a configuration file would have given.
+
+### 9.1 A control database (proposed, D17 open)
+
+Teague, 2026-12-12: "there should probably be a control database or at least file config
+for ducklakefs. I'd like a duckdb database that's only used for serialization of settings
+and state or maybe caching makes the most sense." (Read here as duckeyefs.)
+
+Proposal: two DuckDB files, both outside every project.
+
+| File | Holds | If deleted |
+|---|---|---|
+| `$XDG_STATE_HOME/duckeyefs/state.duckdb` | trust records (path, SHA-256, `--writes`, when), linked folders (`link` and `unlink`, so `duckeyefs link --list` and a re-link after a reboot), saved `serve` settings, schema version | Lost decisions: every catalog needs a new trust, links need `link` again |
+| `$XDG_CACHE_HOME/duckeyefs/cache.duckdb` | catalog metadata for listings, `profile.json` and `schema.tsv` results, keyed by content hash | Nothing lost: the next read builds it again |
+
+- **Two files, not one.** XDG keeps state (must survive) apart from cache (safe to
+  delete, and often excluded from backups). Clearing a cache must never drop a trust.
+- **Not in it: format pins.** They stay in `.duckeye-formats` in the project (4.7): Git
+  shows them, they can be shared, and the CLI reads them with no daemon. The state file
+  holds only what is one user's and one machine's.
+- **Locking.** DuckDB lets one process write a file, and while it does, no other process
+  can open it, read-only included. The CLI (`duckeyefs trust`, and duckeye checking a
+  trust) and the daemon all need `state.duckdb`. So no process holds it open: each opens
+  it for one read or one transaction and closes it, and retries for up to 2 s on a lock.
+  The cache file is the daemon's alone; the CLI never opens it.
+- **Plain files stay possible.** The trust record in 4.11 becomes a table here; the
+  `trusted` text file is not built.
+
+Recommended fit: with step 2 (catalog files), after beta.2. Its first users are trust
+records and the catalog metadata cache. Beta.2 needs neither: step 1 caches `profile.json`
+in memory under `--cache-mb`, and pins live in `.duckeye-formats`.
 
 ## 10. Performance targets
 
@@ -1328,6 +1387,12 @@ Decided (Teague, 2026-12-12):
   file and `duckeye --fs trust` with a hash) and table macros as executables (his argument
   rule, duckeye's option loop), comes after beta.2. So does step 3: remote sources, HDF5
   and MCP.
+
+Open (Teague, 2026-12-12):
+
+- **D17 A control database.** Section 9.1: `state.duckdb` (trust, links, settings) and a
+  separate `cache.duckdb`, both under XDG folders, opened per operation; pins stay in
+  `.duckeye-formats`. Recommended with step 2, after beta.2. Waits on his yes.
 
 (The old question on the default of `--bin` went away when `dynamic/` became listed under
 both options.)

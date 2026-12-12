@@ -726,16 +726,33 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
   `duckeye -f data:catalog ABS/catalog.sql --call SCHEMA.NAME "$@"`. The source path and the
   macro name are written into the script, so a copy or a symlink anywhere still works. A
   copy (`cp`) also works with the mount stopped; a symlink into `.@` does not.
-- Arguments, from the macro's parameters in `duckdb_functions()`:
-  - Parameters without a default are positional, in order: `get_user_activity bob`.
-  - Parameters with a default (`kind := NULL`) are long options: `--kind=authentication`
-    or `--kind authentication`.
-  - `-p NAME=VALUE` always works, for a parameter whose name is also a duckeye long option
-    (`--limit`, `--format`): there, `--limit` stays duckeye's.
-  - Values are SQL literals: a number stays a number, `null` is NULL, anything else is a
-    string. `-p kind:='a,b'` passes the text as an SQL expression.
-  - Every other option is duckeye's: `-t json`, `-w`, `-c`, `-l`, `-Z`, `-z`. Too few or
-    unknown parameters exit 64 with the macro's signature.
+- Arguments (Teague, 2026-12-12: "`.../schema/table_macro arg1 arg2 --param3=arg3
+  --param4=arg4` translates to `FROM schema.table_macro('arg1', 'arg2', param3:='arg3',
+  param4:='arg4')`"):
+  - Each positional argument becomes a positional string literal, in order.
+  - Each `--NAME=VALUE` (or `--NAME VALUE`) becomes `NAME:='VALUE'`. A parameter left out
+    takes the macro's default.
+  - The call is `FROM SCHEMA.MACRO(...)`, and duckeye's output options apply to its rows.
+- No SQL from argv. Every value is written as a string literal: each `'` is doubled and a
+  NUL byte is refused (exit 64). DuckDB has no backslash escapes in a plain `'...'` literal,
+  so doubling is the whole rule. A `NAME` is never written as given: it must equal one of
+  the macro's parameter names from `duckdb_functions()`, else exit 64 with the macro's
+  signature. Too few positional arguments, or too many, also exit 64 with the signature.
+  The schema and macro names come from the catalog, not from argv.
+- Every value is a string literal. In DuckDB a string literal takes the type of what it
+  meets, so `WHERE id = '5'` works on an INTEGER `id` and `'2026-12-01'` works against a
+  DATE. Where nothing gives it a type (`LIMIT n`, a function with overloads for several
+  types), the macro casts it: `LIMIT n::INT`. No opt-in for unquoted values: it would put
+  argv into SQL, and a cast in the macro does the same job. There is no way to pass NULL
+  except leaving a defaulted parameter out.
+- duckeye's own options and the macro's parameters:
+  - Short options (`-t`, `-Z`, `-w`, `-l` ...) are always duckeye's.
+  - A long option that duckeye knows (`--limit`, `--json`, `--tsv` ...) is duckeye's, even
+    if the macro has a parameter of that name.
+  - Everything after `--` belongs to the macro: `get_user_activity -t json -- bob
+    --limit=5` passes `limit:='5'`. A positional value that starts with `-` also goes after
+    `--`.
+  - So `fetch_activity -Z -t json alice` works as Teague wrote it.
 - Scalar macros and functions are listed in `overview.md` only.
 
 #### CLI features this needs (outside the mount)

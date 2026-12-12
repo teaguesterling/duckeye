@@ -719,6 +719,35 @@ fn scan_md(lines: &[&str]) -> (Vec<(usize, i64, String)>, Vec<(usize, usize)>) {
     (heads, fences)
 }
 
+/// Pipe tables of a markdown source, outside code fences: the line of each table's header
+/// row (its first data row is two lines on). A header is a line with a `|` whose next line
+/// is a delimiter row (`|---|:--:|`).
+fn md_tables(lines: &[&str], fences: &[(usize, usize)]) -> Vec<usize> {
+    let fenced = |n: usize| fences.iter().any(|f| f.0 <= n && n <= f.1);
+    let delim = |l: &str| {
+        let t = l.trim().trim_matches('|');
+        !t.is_empty() && t.contains('-') && t.split('|').all(|c| {
+            let c = c.trim().trim_start_matches(':').trim_end_matches(':');
+            !c.is_empty() && c.chars().all(|ch| ch == '-')
+        })
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let n = i + 1;
+        if !fenced(n) && lines[i].contains('|') && delim(lines[i + 1]) && (i == 0 || lines[i - 1].trim().is_empty() || !lines[i - 1].contains('|')) {
+            out.push(n);
+            i += 2;
+            while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("doc", path);
     let rows: Vec<(i64, String, i32, i64, Option<String>)> = {
@@ -873,11 +902,33 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
     // Tables, links, images, metadata: panduck's ATTACH views.
     if db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(path))).is_ok() {
         let tabs = query(db, "SELECT view, coalesce(title, ''), element_order::VARCHAR FROM dkf_doc.tables ORDER BY n").map(|r| r.1).unwrap_or_default();
-        for t in tabs {
+        // D14: a table's rows carry their source lines in `.json` when the file has lines and
+        // its pipe tables match panduck's tables one for one.
+        let theads = if lined { md_tables(&lines, &fences) } else { Vec::new() };
+        let tlines = theads.len() == tabs.len();
+        for (tn, t) in tabs.into_iter().enumerate() {
             let view = t[0].clone().unwrap_or_default();
             let eo: i64 = t[2].as_deref().unwrap_or("0").parse().unwrap_or(0);
             if let Ok((cols, rows)) = query(db, &format!("SELECT COLUMNS(*)::VARCHAR FROM dkf_doc.\"{}\"", view.replace('"', "\"\""))) {
-                put_table(&mut c, &format!("doc/table/{view}"), &cols, &rows, true, true);
+                // D14 (spec 4.9): a `row` column first, from 1.
+                let (ncols, nrows) = numbered_rows(&cols, &rows);
+                let p = format!("doc/table/{view}");
+                put_table(&mut c, &p, &ncols, &nrows, true, true);
+                if tlines {
+                    let head = theads[tn];
+                    let mut jc = ncols.clone();
+                    jc.push(if ncols.iter().any(|c| c == "line") { "_line".into() } else { "line".into() });
+                    let jr: Rows = nrows
+                        .iter()
+                        .enumerate()
+                        .map(|(n, r)| {
+                            let mut v = r.clone();
+                            v.push(Some((head + 2 + n).to_string()));
+                            v
+                        })
+                        .collect();
+                    c.hidden.insert(format!("{p}.json"), render_jsonl(&jc, &jr).into_bytes());
+                }
                 c.units.push(Unit {
                     kind: "table",
                     key: view.clone(),
@@ -908,6 +959,11 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
     let whole: Option<String> =
         db.prepare_cached(&WHOLE_SQL.replace("READER", reader)).and_then(|mut s| s.query_row([path], |r| r.get(0))).map_err(es)?;
     c.files.insert("doc.md".into(), whole.unwrap_or_default().into_bytes());
+    // D14 (spec 4.9): the whole file by its lines, numbered like cat -n, the bytes of
+    // `duckeye -n FILE`. A bare `doc` cannot sit beside the `doc/` folder, so it is `doc/lines`.
+    if lined {
+        c.files.insert("doc/lines".into(), numbered(&lines, 1, lines.len()).into_bytes());
+    }
 
     // Blocks for search.
     if lined {
@@ -1641,7 +1697,12 @@ fn readmes(c: &mut Comp, name: &str, bin: bool, src_ext: &str) {
     s += "- `outline.tsv` (also `.json`, `.md`): one row per unit: file kind level name start end lines words_incl_subsections unit. \
 The `unit` column is the path to read.\n";
     match m {
-        "doc" => s += "- `doc.md`: the whole document as markdown.\n",
+        "doc" => {
+            s += "- `doc.md`: the whole document as markdown.\n";
+            if c.files.contains_key("doc/lines") {
+                s += "- `doc/lines`: the whole file by its lines, numbered like `cat -n` (the same bytes as `duckeye -n`).\n";
+            }
+        }
         "log" => s += "- `log.tsv` (also `.json`; `log.md` gives counts): one row per entry: file line time level source message. \
 Stack lines are joined to their entry with ` | `.\n",
         "data" if c.attach.is_some() => {
@@ -3901,6 +3962,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D14 (spec 4.9): pipe tables are found by their delimiter row, outside code fences,
+    /// so a table's rows can be given their source lines.
+    #[test]
+    fn md_tables_finds_pipe_tables_outside_fences() {
+        let src = "# T\n\n| a | b |\n|---|:-:|\n| 1 | 2 |\n| 3 | 4 |\n\n```\n| x |\n|---|\n```\n\nno | table\n\na | b\n--- | ---\n5 | 6\n";
+        let lines: Vec<&str> = src.lines().collect();
+        let (_, fences) = scan_md(&lines);
+        assert_eq!(md_tables(&lines, &fences), vec![3, 15]);
+    }
+
+    /// D14: the whole-file view is the cat -n numbering of every line.
+    #[test]
+    fn numbered_is_cat_n() {
+        let lines = vec!["# a", "", "b"];
+        assert_eq!(numbered(&lines, 1, lines.len()), "     1\t# a\n     2\t\n     3\tb\n");
+    }
 
     /// D13 (spec 4.8): no kind folder may take a name reserved at a companion's top.
     #[test]

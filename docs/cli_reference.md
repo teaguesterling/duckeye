@@ -47,8 +47,9 @@ usage: duckeye [OPTION]... [FILE]
 | `-w` | `--where EXPR` | SQL `WHERE` expression for filtering; implies data mode |
 | `-c` | `--columns A,B` | Keep only these columns, in order, after `-w` and `-l`. Each name is quoted for you (`-c 'Name,Model ID'`); implies data mode |
 | `-x` | `--as-data` | Read a selection (`-Q`, `-E`) as data: a lone table block, or a `csv`/`tsv`/`json`/`jsonl` code block, becomes its rows. With no selection, reads the document's only table, or else its only embedded data block |
-| `-E` | `--extract SPEC` | Select and read as data: `KIND:N` is the Nth block of that type from 1 (`table:2`, `code:1`); `KIND#ID` and `KIND` are `-Q` selectors (`table#my-info`). Implies `-x` |
-| `-n` | `--number` | Number source code lines by file line, like `cat -n` (code views only) |
+| `-E` | `--extract SPEC` | Select and read as data: `KIND:N` is the Nth block of that type from 1 (`table:2`, `code:1`); `KIND#ID` and `KIND` are `-Q` selectors (`table#my-info`). Implies `-x`. On a database file, `-E table:SCHEMA.OBJECT` is `--table` |
+| | `--table SCHEMA.OBJECT` | Read one table or view of a database file (`.duckdb`, `.sqlite`, `.sqlite3`, or a `.db` whose first bytes say it is one), attached read-only with no extension autoloaded. `OBJECT` alone is in schema `main`. Then `-w`, `-c`, `-l`, `-t`, `-z`, `-Z` apply as to a data file. With no `--table`, a database file prints its overview (the same text as the duckeyefs `data/overview.md`), and `-T` lists each schema and its objects as `SCHEMA.OBJECT`. A name the file does not have exits 64 and lists the names it has. `.sqlite` needs the `sqlite` extension (`duckeye --init`) |
+| `-n` | `--number` | Number lines by file line, like `cat -n`: code views, and markdown or text files (plain view and `-S`) |
 | `-l` | `--limit N` | Cap row count in data modes or ZIM search listings (was `-n` before 0.26) |
 | | `--color WHEN` | Color handling: `auto` (default), `always`, `never` |
 | | `--init` | Install DuckDB extensions and exit |
@@ -98,7 +99,7 @@ another heading takes the same title.
 | `DUCKEYE_BASE` | `duck_block_utils` | DuckDB extensions always loaded for document rendering |
 | `DUCKEYE_EXTS` | `""` | Extra DuckDB extensions to `LOAD` on startup |
 | `DUCKEYE_PAGER`| `less -R` | Pager binary executed when `-p` is active |
-| `DUCKEYE_OFFICIAL` | `http aws excel` | Official extensions installed by `--init` |
+| `DUCKEYE_OFFICIAL` | `http aws excel sqlite` | Official extensions installed by `--init` |
 | `DUCKEYE_COMMUNITY` | `duck_block_utils markdown webbed zim pdf yaml toml read_lines duck_tails zipfs sitting_duck panduck dmb duck_hunt` | Community extensions installed by `--init` |
 | `DUCKEYE_QUERYFARM` | `textplot http_client` | Extensions `--init` installs from Query.Farm's repository, a third-party source. Set it empty to decline: `-Z` then has no sparklines, and `-F` and `-R` do not work |
 | `DUCKEYE_QUERYFARM_URL` | `https://duckdb-extensions.query.farm` | Prefix of Query.Farm's repository |

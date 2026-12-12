@@ -10,6 +10,7 @@
 # the refusal itself without it). T6 needs a large EPUB: BIG_EPUB (default /tmp/r10/rust-book.epub,
 # the Rust book, about 550 printed pages); without one, T6 is skipped.
 set -u
+export LC_ALL=C.UTF-8 # fixed sort order: T3 D11 compares `ls` names, and en_US puts "as" before "README.md"
 cd "$(dirname "$0")"
 HERE=$(pwd)
 REPO=$(cd ../.. && pwd)

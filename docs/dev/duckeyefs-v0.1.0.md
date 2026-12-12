@@ -755,7 +755,8 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
   except leaving a defaulted parameter out.
 - duckeye's options and the macro's arguments (Teague, 2026-12-12: "all options come first
   and end before the first positional parameter, with -- explicitly delimiting options and
-  parameters"):
+  parameters", and "It's also generally how duckeye works"). The parsing is duckeye's own
+  option loop, with one change, listed below:
   - Options come first and are duckeye's. They end at the first positional argument, or at
     `--`. From there on, every argument belongs to the macro, `--NAME=VALUE` included.
   - So `get_user_activity bob --kind=authentication` passes `kind:='authentication'`, and
@@ -773,6 +774,20 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
     `top_events -t json -- --since=2026-12-01`.
   - After the options end, `--NAME` always means a named parameter. A positional value
     that itself starts with `--` cannot be passed; give it by name instead.
+  - How this compares with duckeye's option loop today (`duckeye`, the `while (( $# ))` loop,
+    checked at v0.28.0):
+    - The same: `--` ends options; an unknown option exits 64; each option with a value
+      takes the next argument; no bundling (`-Zt json` is not `-Z -t json`); `-` alone is a
+      positional.
+    - The one change: duckeye takes options before, between or after files (`duckeye
+      doc.md -S Setup`, a comment in the loop says this is on purpose). A macro cannot,
+      because its `--NAME` arguments come after the positionals. So for a macro, options
+      stop at the first positional. duckeye itself keeps its order-free loop.
+    - Smaller: duckeye takes `--NAME=VALUE` only for some long options (`--pages=`,
+      `--select=`, `--color=` ...) and `--NAME VALUE` for the rest; a macro takes both forms
+      for every parameter. `--fs`, `-V`, `-h`, `--init` and `--update` end duckeye's loop
+      where they stand. The `-f log --tsv` and `-T --tsv` fast paths scan the whole command
+      line before the loop runs. None of these apply to a macro's arguments.
 - Scalar macros and functions are listed in `overview.md` only.
 
 #### CLI features this needs (outside the mount)

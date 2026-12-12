@@ -1100,7 +1100,7 @@ breaks the guessing that worked in round 5 (8 of 8 first guesses right), and an 
 not read a configuration file before it reads a path. The generated `README.md` (4.3)
 gives the context a configuration file would have given.
 
-### 9.1 A control database (proposed, D17 open)
+### 9.1 A control database (D17, with catalog files after beta.2)
 
 Teague, 2026-12-12: "there should probably be a control database or at least file config
 for ducklakefs. I'd like a duckdb database that's only used for serialization of settings
@@ -1126,7 +1126,7 @@ Proposal: two DuckDB files, both outside every project.
 - **Plain files stay possible.** The trust record in 4.11 becomes a table here; the
   `trusted` text file is not built.
 
-Recommended fit: with step 2 (catalog files), after beta.2. Its first users are trust
+Fit: with step 2 (catalog files), after beta.2 (Teague, 2026-12-12: "With catalog files"). Its first users are trust
 records and the catalog metadata cache. Beta.2 needs neither: step 1 caches `profile.json`
 in memory under `--cache-mb`, and pins live in `.duckeye-formats`.
 
@@ -1387,12 +1387,10 @@ Decided (Teague, 2026-12-12):
   file and `duckeye --fs trust` with a hash) and table macros as executables (his argument
   rule, duckeye's option loop), comes after beta.2. So does step 3: remote sources, HDF5
   and MCP.
-
-Open (Teague, 2026-12-12):
-
 - **D17 A control database.** Section 9.1: `state.duckdb` (trust, links, settings) and a
   separate `cache.duckdb`, both under XDG folders, opened per operation; pins stay in
-  `.duckeye-formats`. Recommended with step 2, after beta.2. Waits on his yes.
+  `.duckeye-formats`. Teague, 2026-12-12: "With catalog files", so with D16 step 2, after
+  beta.2.
 
 (The old question on the default of `--bin` went away when `dynamic/` became listed under
 both options.)

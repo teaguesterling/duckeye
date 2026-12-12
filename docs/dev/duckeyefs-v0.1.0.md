@@ -616,6 +616,136 @@ duckeye --replace '.func#serve' - server.go < serve.go          # from stdin
 Open for the design: insert and delete (not only replace), several units in one call, and
 whether `set-format` (4.7) is the first writing verb or this is.
 
+### 4.11 Data with a hierarchy: databases, catalogs and remote sources (proposed, D16 open)
+
+Teague, 2026-12-12: "Data should support hierarchical data too: eg a duckdb database, an
+hdf file, a connection to a remote server (mcp or sql) or even a sql file that gets loaded
+on demand." His example is a `catalog.sql` that installs `aws` and `ducklake`, makes an S3
+secret, makes views over S3 and local Parquet, attaches a DuckLake catalog and defines a
+table macro, then:
+
+```bash
+cat .@/catalog.sql/data/overview.md
+ls .@/catalog.sql/data/raw
+duckeye --fs set model data catalog.sql
+jq .[].distribution .@/catalog.sql/raw/example_logs/profile.json
+.@/catalog.sql/lake/macros/get_user_activity bob --kind=authentication
+ln -s .@/catalog.sql/lake/macros/get_user_activity fetch_activity
+fetch_activity -Z -t json alice  # options are the same as duckeye
+```
+
+#### Sources, by what opening them runs
+
+| Source | Opening it runs | Gate |
+|---|---|---|
+| `.duckdb`, `.sqlite` / `.db` | nothing: `ATTACH ... (READ_ONLY)` reads the catalog | none to list. A view inside may read S3 or HTTP when its rows are read |
+| `.h5` / `.hdf5` | an HDF5 reader extension | none to list. Which extension serves HDF5 on DuckDB v2.0.1 is not checked yet |
+| A catalog file (`catalog.sql`) | every statement in it: `INSTALL` downloads code, a secret reads credentials, `ATTACH` opens network catalogs | **allow** (below) |
+| A remote SQL server or MCP server | a connection with credentials | only through a catalog file (`ATTACH 'postgres:...'`, duckdb_mcp), so it has the same gate. No other config format |
+
+Remote sources come only through a catalog file. That keeps one place for credentials and
+one trust gate.
+
+#### Layout
+
+DuckDB names are `catalog.schema.object`. The layout follows them:
+
+```text
+.@/F/data/overview.md                     catalogs, schemas, tables, views, macros, comments;
+                                          row counts for local tables only
+.@/F/data/SCHEMA/                         the file's own catalog (schema main is a folder too)
+.@/F/data/SCHEMA/OBJECT/                  a table or view
+    schema.tsv  profile.json  data.FMT  col/NAME   (as for a data file, 4.2)
+.@/F/data/SCHEMA/macros/NAME              a table macro, as an executable
+.@/F/data/@CATALOG/SCHEMA/OBJECT/         an attached catalog (the @ keeps it from
+                                          clashing with a schema name)
+```
+
+- `profile.json` is the `summary` table as JSON (`SUMMARIZE`), one object a column. It
+  needs a full scan, so it is built on first read and cached by the source's hash.
+- The kind-folder links of D13 apply: each schema is linked at the companion's top
+  (`.@/catalog.sql/raw -> data/raw`), with the same reserved names (a schema named `bin`
+  or `data` gets no link).
+- A `.sql` file's default model is `ast` (sitting_duck reads SQL). It shows `data/` only
+  as a second model, through `as/data` (D11) or a pin (`duckeye --fs set -f data:catalog
+  catalog.sql`, D12). That matches Teague's `set model data` line.
+- In his example, `ATTACH ... AS lake.records` is not valid DuckDB (an alias is one name)
+  and the macro mixes the schema `lake` with a catalog `lake`. The layout needs real
+  `catalog.schema.object` names; the example would become `ATTACH ... AS records` and
+  `records.warehouse.events`.
+
+#### Allow: a catalog file runs only after a yes
+
+- Mounting, `ls`, `stat`, `find` and `grep -r` never run a catalog file. Until it is
+  allowed, `.@/catalog.sql/data/` holds one file, `ALLOW.md`: what the file would do
+  (extensions it installs, secrets, attach targets, writes) and the command to allow it.
+- `duckeyefs allow catalog.sql` (also `duckeye --fs allow`) records the file's path and
+  SHA-256 in `$XDG_STATE_HOME/duckeyefs/allowed`, outside the project, so a cloned repo
+  never arrives allowed. Any change to the file blocks it again until a new allow, as
+  direnv does. `duckeyefs allow --revoke` and `--list`.
+- Before it runs, the file is split with DuckDB's own statement parser. Allowed: `INSTALL`,
+  `LOAD`, `CREATE [OR REPLACE] SECRET | SCHEMA | VIEW | MACRO`, `ATTACH`, `SET`, `USE`.
+  Every `ATTACH` gets `READ_ONLY` added. Refused, unless allowed with `--writes`: `COPY ...
+  TO`, `EXPORT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `DROP`, `CALL`, and any
+  statement it cannot classify. The catalog runs in an in-memory database, so its
+  `CREATE` statements change nothing on disk.
+- The CLI uses the same allow list: `duckeye -f data:catalog catalog.sql` refuses an
+  unallowed file with exit 77 and the allow command.
+
+#### No surprise network calls
+
+- Listing comes from catalog metadata (`duckdb_schemas()`, `duckdb_tables()`,
+  `duckdb_views()`, `duckdb_functions()`), read once after the catalog runs and cached by
+  the file's hash, on disk under `$XDG_CACHE_HOME`. A second `ls`, or a restart, does not
+  run the catalog again. The first `ls` of `data/` after an allow does run it, and may
+  reach the network.
+- A view's rows are read only when one of its files is read. `stat` gives size 0 for a view
+  that is not built yet, so `ls -l` costs nothing.
+- `find` and `grep -r` skip `.@` (section 3). Pointed into `.@/F/data/` on purpose, they
+  would read every view. Objects whose plan scans a remote path (`s3://`, `http(s)://`, a
+  remote attach) are marked `remote` in `overview.md`, and their `data.FMT` returns at most
+  1,000 rows with a last line saying so. The whole table is read through the CLI or
+  `bin/duckdb`. `--no-remote` at mount start hides remote objects' rows entirely.
+
+#### Table macros as executables
+
+- Each table macro is an executable file (mode 0555): a short script that calls
+  `duckeye -f data:catalog ABS/catalog.sql --call SCHEMA.NAME "$@"`. The source path and the
+  macro name are written into the script, so a copy or a symlink anywhere still works. A
+  copy (`cp`) also works with the mount stopped; a symlink into `.@` does not.
+- Arguments, from the macro's parameters in `duckdb_functions()`:
+  - Parameters without a default are positional, in order: `get_user_activity bob`.
+  - Parameters with a default (`kind := NULL`) are long options: `--kind=authentication`
+    or `--kind authentication`.
+  - `-p NAME=VALUE` always works, for a parameter whose name is also a duckeye long option
+    (`--limit`, `--format`): there, `--limit` stays duckeye's.
+  - Values are SQL literals: a number stays a number, `null` is NULL, anything else is a
+    string. `-p kind:='a,b'` passes the text as an SQL expression.
+  - Every other option is duckeye's: `-t json`, `-w`, `-c`, `-l`, `-Z`, `-z`. Too few or
+    unknown parameters exit 64 with the macro's signature.
+- Scalar macros and functions are listed in `overview.md` only.
+
+#### CLI features this needs (outside the mount)
+
+1. `duckeye FILE.duckdb` (and `.sqlite`): the overview above. `-T` lists the hierarchy.
+2. `--table SCHEMA.OBJECT` (or `-E table:SCHEMA.OBJECT`): read one table or view, then
+   `-w -c -l -t -z` as for a data file.
+3. `-f data:catalog FILE.sql`: a catalog file as a data source, after an allow.
+4. `--call SCHEMA.MACRO ARGS...`: run a table macro with duckeye's output options.
+5. `--allow FILE`, the same as `duckeyefs allow`.
+6. `--sql 'SELECT ...'` over a source, already a candidate from the data round (round 11).
+
+#### Where it fits (recommended)
+
+Not beta.2, which already holds D11 to D14. In three steps after it:
+
+1. **Local database files**: `.duckdb` and `.sqlite`, read-only, CLI items 1 and 2, and the
+   layout above. Nothing runs, so no allow.
+2. **Catalog files**: allow and hash, the statement filter, the metadata cache, table
+   macros as executables, CLI items 3 to 5.
+3. **Remote and the rest**: the remote row cap and `--no-remote`, HDF5 once a reader
+   extension is checked, MCP through duckdb_mcp.
+
 ## 5. Models, file types and formats
 
 | Model | File types in v0.1.0 | Reader | Extension needed |
@@ -1108,6 +1238,12 @@ Decided (beta.2):
   yes, as a plan. A splice by address through a CLI verb, then `bin/replace`; text formats
   only; a hash check, a dry-run diff and a reparse; the mount stays read-only unless
   `--write`.
+
+Open (Teague, 2026-12-12):
+
+- **D16 Data with a hierarchy (proposed, after beta.2).** Section 4.11: databases, catalog
+  files and remote sources under `data/`, a per-file allow with a hash for catalog files,
+  table macros as executables. Waits on his yes to the three steps and to the allow model.
 
 (The old question on the default of `--bin` went away when `dynamic/` became listed under
 both options.)

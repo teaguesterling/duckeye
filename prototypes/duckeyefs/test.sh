@@ -179,7 +179,13 @@ if want T3; then
   check "T3 exact key" test -s "$M/code/.@/server.go/ast/fn/conn.serve"
   check "T3 letters-and-digits key" test -s "$M/docs/.@/guide.md/doc/sec/$(sed -n 2p "$M/docs/.@/guide.md/outline.tsv" | cut -f9 | sed 's#.*/##')"
   check "T3 unknown key is ENOENT" bash -c "! cat '$M/code/.@/server.go/ast/fn/no_such_function_x' 2>/dev/null"
-  check "T3 a file with no model has no companion" bash -c "! test -e '$M/.@/blob.xyz'"
+  check "T3 D11 a file with no model lists README.md and as/ only" test "$(ls "$M/.@/blob.xyz" | tr '\n' ' ')" = "README.md as "
+  check "T3 D11 as/ lists the four models" test "$(ls "$M/.@/blob.xyz/as" | tr '\n' ' ')" = "ast data doc log "
+  check "T3 D11 as/log reads a .txt as a log" $GREP -q 'lost the database' "$M/code/.@/notes.txt/as/log/log.tsv"
+  check "T3 D11 as/log/level/L.md" $GREP -q '| ERROR |' "$M/code/.@/notes.txt/as/log/level/error.md"
+  check "T3 D11 as/data/fmt/jsonl reads JSON Lines" test "$(head -1 "$M/data/.@/logs.jsonl/as/data/fmt/jsonl/data.tsv" | cut -f1)" = row
+  check "T3 D11 a format that does not exist is ENOENT" bash -c "! test -e '$M/data/.@/q.csv/as/data/fmt/nope'"
+  check "T3 D11 as/ is not the default view" test -f "$M/data/.@/q.csv/data.tsv"
   # D13: kind folders of the default model linked at the top (spec 4.8).
   check "T3 D13 sec links to doc/sec" test "$(readlink "$M/docs/.@/guide.md/sec")" = doc/sec
   check "T3 D13 fn links to ast/fn" test "$(readlink "$M/code/.@/server.go/fn")" = ast/fn

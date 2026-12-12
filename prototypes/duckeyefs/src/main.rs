@@ -1185,8 +1185,30 @@ fn build_ast(db: &Connection, path: &str, lang: &str) -> Result<Comp, String> {
 const LEVELS: [&str; 8] = ["TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "WARNING", "ERROR", "FATAL"];
 const LOG_COLS: [&str; 6] = ["file", "line", "time", "level", "source", "message"];
 
+/// D11: a log read with a duck_hunt format, through the CLI (`duckeye -f log:FMT --tsv`), so
+/// the view and the CLI agree (D10).
+fn build_log_fmt(cli: &str, path: &str, fmt: &str) -> Result<Comp, String> {
+    let mut parts = cli.split_whitespace();
+    let prog = parts.next().unwrap_or("duckeye");
+    let o = Command::new(prog).args(parts).arg("-f").arg(format!("log:{fmt}")).arg("--tsv").arg(path).output().map_err(|e| format!("cannot run {prog} for -f log:{fmt}: {e}"))?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+    }
+    let file = file_name(path);
+    let rows: Rows = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let mut v: Vec<Option<String>> = l.splitn(6, '\t').map(|x| Some(x.to_string())).collect();
+            v.resize(6, Some(String::new()));
+            v[0] = Some(file.clone());
+            v
+        })
+        .collect();
+    Ok(log_comp(path, rows))
+}
+
 fn build_log(path: &str) -> Result<Comp, String> {
-    let mut c = Comp::new("log", path);
     let text = fs::read_to_string(path).map_err(es)?;
     let file = file_name(path);
     let mut rows: Rows = Vec::new();
@@ -1202,6 +1224,11 @@ fn build_log(path: &str) -> Result<Comp, String> {
             m.push_str(l.trim());
         }
     }
+    Ok(log_comp(path, rows))
+}
+
+fn log_comp(path: &str, rows: Rows) -> Comp {
+    let mut c = Comp::new("log", path);
     let cols = strs(&LOG_COLS);
     c.files.insert("log.tsv".into(), render_tsv(&cols, &rows).into_bytes());
     c.hidden.insert("log.json".into(), render_jsonl(&cols, &rows).into_bytes());
@@ -1232,7 +1259,7 @@ fn build_log(path: &str) -> Result<Comp, String> {
         c.blocks.push(Block { unit: None, start: Some(line), end: Some(line), text, cells });
     }
     put_outline(&mut c, &Vec::new());
-    Ok(c)
+    c
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2281,6 +2308,8 @@ struct Core {
     inos: HashMap<Node, u64>,
     nodes: Vec<Node>,
     comps: HashMap<PathBuf, Comp>,
+    /// D11: companions built under `as/`, by file and model spec.
+    as_comps: HashMap<(PathBuf, String), Comp>,
     /// Last use of each companion, for `--cache-mb`.
     used: HashMap<PathBuf, u64>,
     tick: u64,
@@ -2330,11 +2359,117 @@ fn store_unkey(key: &str) -> Option<PathBuf> {
 }
 
 /// The views of one file, built outside the file system's lock.
+fn build_model(db: &Connection, model: Model, p: &str) -> Result<Comp, String> {
+    match model {
+        Model::Doc(r) => build_doc(db, r, p),
+        Model::Ast(l) => build_ast(db, p, l),
+        Model::Log => build_log(p),
+        Model::Data(d) => build_data(db, d, p),
+    }
+}
+
+/// D11 (spec 4.6): a file read as MODEL, or as MODEL:SUB (`spec`). The views keep the model's
+/// own layout; `as/MODEL/X` reads `X`, then `MODEL/X`, of this companion.
+fn build_as(db: &Connection, cfg: &Cfg, p: &str, spec: &str, md: &fs::Metadata) -> Comp {
+    let name = file_name(p);
+    let mut c = if md.len() > cfg.max_file {
+        Err(format!("the file is {} MB, more than --max-file-mb {}", md.len() >> 20, cfg.max_file >> 20))
+    } else if let Some(sub) = spec.strip_prefix("log:") {
+        build_log_fmt(&cfg.cli, p, sub)
+    } else {
+        model_of_fmt(spec).and_then(|m| build_model(db, m, p))
+    }
+    .unwrap_or_else(|e| {
+        let model = model_of_fmt(spec).map(model_name).unwrap_or("none");
+        let mut c = Comp::new(model, p);
+        c.files.insert("error.txt".into(), format!("{e}\n").into_bytes());
+        // The table is empty with its header, so a script that reads it still parses.
+        if model == "log" {
+            c.files.insert("log.tsv".into(), render_tsv(&strs(&LOG_COLS), &Vec::new()).into_bytes());
+        }
+        c
+    });
+    if !c.files.contains_key("error.txt") {
+        let ext = Path::new(&name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        readmes(&mut c, &name, false, &ext);
+    } else {
+        c.files.insert("README.md".into(), format!("# as/{spec}/ of `{name}`\n\nThe reader failed: see error.txt.\n").into_bytes());
+    }
+    c.files.retain(|k, _| !k.starts_with("dynamic/") && !k.starts_with("bin/"));
+    c.stamp = stamp_of(md);
+    c
+}
+
+/// The models `as/` lists, and the formats `as/MODEL/fmt/` lists.
+const AS_MODELS: [&str; 4] = ["doc", "ast", "log", "data"];
+fn as_formats(db: &Connection, model: &str) -> Vec<String> {
+    let v: &[&str] = match model {
+        "doc" => &["markdown", "docx", "odt", "epub", "rst"],
+        "data" => &["csv", "tsv", "parquet", "json", "jsonl", "yaml", "xlsx", "duckdb", "sqlite"],
+        "ast" => &["py", "rs", "go", "js", "ts", "c", "cpp", "java", "rb", "sh", "sql", "lua", "php", "swift", "kt", "cs", "zig"],
+        "log" => {
+            return query(db, "SELECT format FROM duck_hunt_formats() ORDER BY 1")
+                .map(|(_, r)| r.into_iter().filter_map(|x| x[0].clone()).collect())
+                .unwrap_or_default();
+        }
+        _ => &[],
+    };
+    v.iter().filter(|f| model_of_fmt(&format!("{model}:{f}")).is_ok()).map(|f| f.to_string()).collect()
+}
+
+/// Where a path under a companion falls in `as/` (spec 4.6).
+enum AsPath {
+    Root,
+    Model(String),
+    Fmt(String),
+    /// The model spec (`log` or `log:pytest_json`) and the path inside it.
+    In(String, String),
+}
+
+fn as_path(p: &str) -> Option<AsPath> {
+    let rest = if p == "as" { return Some(AsPath::Root) } else { p.strip_prefix("as/")? };
+    let (m, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    if !AS_MODELS.contains(&m) {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(AsPath::Model(m.into()));
+    }
+    if rest == "fmt" {
+        return Some(AsPath::Fmt(m.into()));
+    }
+    if let Some(r) = rest.strip_prefix("fmt/") {
+        let (sub, inner) = r.split_once('/').unwrap_or((r, ""));
+        if sub.is_empty() || model_of_fmt(&format!("{m}:{sub}")).is_err() && m != "log" {
+            return None;
+        }
+        return Some(AsPath::In(format!("{m}:{sub}"), inner.into()));
+    }
+    Some(AsPath::In(m.into(), rest.into()))
+}
+
 fn build_file(db: &Connection, cfg: &Cfg, root: &Path, rel: &Path, abs: &Path, md: &fs::Metadata) -> Option<Comp> {
     let name = rel.file_name()?.to_string_lossy().to_string();
     let pin = pin_of(root, rel);
     let p = abs.to_string_lossy().to_string();
-    let model = match model_for(root, rel)? {
+    let Some(found) = model_for(root, rel) else {
+        // D11: a file with no model still has a companion, with `as/` to read it as one.
+        let mut c = Comp::new("none", &p);
+        c.files.insert(
+            "README.md".into(),
+            format!(
+                "# .@/{name}/\n\nduckeye has no default model for `{name}`. Read it as one under `as/`:\n\n\
+- `as/log/log.tsv`, `as/log/fmt/FORMAT/log.tsv` (a duck_hunt format)\n\
+- `as/doc/fmt/markdown/doc.md`\n- `as/data/fmt/jsonl/data.tsv` (also csv, tsv, json, parquet, yaml, xlsx)\n\
+- `as/ast/fmt/LANG/outline.tsv`\n\nOr pin a format: `duckeyefs set -f FORMAT {name}` (`.@/.duckeye/bin/set-format`).\n"
+            )
+            .into_bytes(),
+        );
+        c.stamp = stamp_of(md);
+        c.pin = pin;
+        return Some(c);
+    };
+    let model = match found {
         Ok(m) => m,
         Err(e) => {
             let mut c = Comp::new("none", &p);
@@ -2349,12 +2484,7 @@ fn build_file(db: &Connection, cfg: &Cfg, root: &Path, rel: &Path, abs: &Path, m
     let built = if md.len() > cfg.max_file {
         Err(format!("the file is {} MB, more than --max-file-mb {}", md.len() >> 20, cfg.max_file >> 20))
     } else {
-        match model {
-            Model::Doc(r) => build_doc(db, r, &p),
-            Model::Ast(l) => build_ast(db, &p, l),
-            Model::Log => build_log(&p),
-            Model::Data(d) => build_data(db, d, &p),
-        }
+        build_model(db, model, &p)
     };
     let st = stamp_of(md);
     let mut c = match built {
@@ -2483,7 +2613,8 @@ impl Core {
         if a.is_dir() {
             return true;
         }
-        a.is_file() && model_for(&self.src, rel).is_some()
+        // D11: every regular file has a companion (one with no model lists README.md and as/).
+        a.is_file() && !rel.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))
     }
 
     /// Whether the built companion of file `rel` is current: same size and time, same pin.
@@ -2601,6 +2732,9 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
         if !self.ensure(rel) {
             return None;
         }
+        if let Some(a) = as_path(p) {
+            return self.as_entry(rel, p, a);
+        }
         {
             let c = self.comps.get(rel)?;
             if let Some(t) = c.links.get(p) {
@@ -2658,6 +2792,96 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
         let n = bytes.len() as u64;
         self.comps.get_mut(rel)?.hidden.insert(p.to_string(), bytes);
         Some(Ent::File(n, false))
+    }
+
+    /// The companion `as/SPEC/` of file `rel`, built on first use and rebuilt when the file changes.
+    fn as_comp(&mut self, rel: &Path, spec: &str) -> Option<&Comp> {
+        let md = fs::metadata(self.abs(rel)).ok()?;
+        if !md.is_file() {
+            return None;
+        }
+        let key = (rel.to_path_buf(), spec.to_string());
+        if self.as_comps.get(&key).is_none_or(|c| c.stamp != stamp_of(&md)) {
+            let t = Instant::now();
+            let c = build_as(&self.db, &self.cfg, &self.abs(rel).to_string_lossy(), spec, &md);
+            log_line(&self.cfg, &format!("built as/{spec} of {} in {:.1} ms", rel.display(), t.elapsed().as_secs_f64() * 1e3));
+            self.as_comps.insert(key.clone(), c);
+        }
+        self.as_comps.get(&key)
+    }
+
+    /// The listing of an `as/` folder, or None when it is not one.
+    fn as_list(&mut self, rel: &Path, p: &str) -> Option<Vec<(String, bool)>> {
+        if !fs::metadata(self.abs(rel)).is_ok_and(|m| m.is_file()) {
+            return None;
+        }
+        Some(match as_path(p)? {
+            AsPath::Root => AS_MODELS.iter().map(|m| (m.to_string(), true)).collect(),
+            AsPath::Fmt(m) => as_formats(&self.db, &m).into_iter().map(|f| (f, true)).collect(),
+            AsPath::Model(m) => {
+                let mut v = self.as_inner_list(rel, &m, "")?;
+                v.push(("fmt".into(), true));
+                v
+            }
+            AsPath::In(spec, inner) => self.as_inner_list(rel, &spec, &inner)?,
+        })
+    }
+
+    fn as_inner_list(&mut self, rel: &Path, spec: &str, inner: &str) -> Option<Vec<(String, bool)>> {
+        let model = spec.split(':').next().unwrap_or(spec).to_string();
+        let c = self.as_comp(rel, spec)?;
+        let mut v = c.children(inner);
+        if inner.is_empty() {
+            // The model folder's own views are shown at as/MODEL/, without "MODEL/".
+            v.retain(|(n, _)| *n != model);
+            for e in c.children(&model) {
+                if !v.iter().any(|(n, _)| *n == e.0) {
+                    v.push(e);
+                }
+            }
+        } else if v.is_empty() {
+            v = c.children(&format!("{model}/{inner}"));
+        }
+        if v.is_empty() && !inner.is_empty() {
+            return None;
+        }
+        Some(v)
+    }
+
+    fn as_entry(&mut self, rel: &Path, p: &str, a: AsPath) -> Option<Ent> {
+        if !fs::metadata(self.abs(rel)).is_ok_and(|m| m.is_file()) {
+            return None;
+        }
+        let (spec, inner) = match a {
+            AsPath::Root | AsPath::Model(_) => return Some(Ent::Dir),
+            AsPath::Fmt(m) => {
+                let _ = m;
+                return Some(Ent::Dir);
+            }
+            AsPath::In(spec, inner) => (spec, inner),
+        };
+        if let Some(sub) = spec.strip_prefix("log:") {
+            let known = as_formats(&self.db, "log");
+            if !known.is_empty() && !known.iter().any(|f| f == sub) {
+                return None;
+            }
+        }
+        if inner.is_empty() {
+            return Some(Ent::Dir);
+        }
+        let model = spec.split(':').next().unwrap_or(&spec).to_string();
+        let c = self.as_comp(rel, &spec)?;
+        let alt = format!("{model}/{inner}");
+        let bytes = c.files.get(&inner).or_else(|| c.hidden.get(&inner)).or_else(|| c.files.get(&alt)).or_else(|| c.hidden.get(&alt)).cloned();
+        match bytes {
+            Some(b) => {
+                let n = b.len() as u64;
+                self.comps.get_mut(rel)?.hidden.insert(p.to_string(), b);
+                Some(Ent::File(n, false))
+            }
+            None if c.is_dir(&inner) || c.is_dir(&alt) => Some(Ent::Dir),
+            None => None,
+        }
     }
 
     /// `dynamic/` below a companion: `q` is the part after `dynamic/`.
@@ -2978,11 +3202,21 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
                         Ok(_) => RESULTS.iter().map(|r| (r.to_string(), false)).collect(),
                         Err(_) => vec![("error.txt".into(), false)],
                     }
+                } else if p == "as" || p.starts_with("as/") {
+                    if !self.ensure(rel) {
+                        return Err(libc::ENOENT);
+                    }
+                    self.as_list(rel, p).ok_or(libc::ENOENT)?
                 } else {
                     if !self.ensure(rel) {
                         return Err(libc::ENOENT);
                     }
-                    self.comps.get(rel).map(|c| c.children(p)).unwrap_or_default()
+                    let mut v = self.comps.get(rel).map(|c| c.children(p)).unwrap_or_default();
+                    // D11: every file's companion lists as/.
+                    if p.is_empty() && fs::metadata(self.abs(rel)).is_ok_and(|m| m.is_file()) {
+                        v.push(("as".into(), true));
+                    }
+                    v
                 };
                 for (name, is_dir) in list {
                     let cp = if p.is_empty() { name.clone() } else { format!("{p}/{name}") };
@@ -3282,7 +3516,7 @@ fn detach(mnt: &Path, log: &Option<PathBuf>, what: &str) {
 
 fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
     let db = Connection::open_in_memory().unwrap_or_else(|e| fail(&format!("duckdb: {e}")));
-    for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "json", "parquet"] {
+    for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "duck_hunt", "json", "parquet"] {
         let _ = db.execute_batch(&format!("LOAD {e};"));
     }
     let cli = std::env::var("DUCKEYEFS_CLI").unwrap_or_else(|_| "duckeye".into());
@@ -3316,6 +3550,7 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
         inos: HashMap::new(),
         nodes: Vec::new(),
         comps: HashMap::new(),
+        as_comps: HashMap::new(),
         used: HashMap::new(),
         tick: 0,
         building: Default::default(),

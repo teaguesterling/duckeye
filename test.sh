@@ -3357,7 +3357,7 @@ CREATE TEMP TABLE t AS FROM (VALUES
 ) v(kind, element_type, content, level, encoding, attributes, element_order);
 EOF
 nodes_q() { env -u AI_AGENT -u CLAUDECODE duckdb -list -noheader \
-    -s "LOAD duck_block_utils; $(cat "$TMP/core.sql")" -s "$(cat "$TMP/nodes.sql")" -s "$1;"; }
+    -s "LOAD markdown; LOAD duck_block_utils; $(cat "$TMP/core.sql")" -s "$(cat "$TMP/nodes.sql")" -s "$1;"; }
 exact 'duckeye_doc_nodes: section keys (id, title slug, parent in front of a clash)' \
     $'doc/sec/installer-options\ndoc/sec/what-s-new-2-3\ndoc/sec/installer-options.installer-options' \
     nodes_q "SELECT key FROM duckeye_doc_nodes('t', 'x.md') WHERE type = 'heading' ORDER BY node_id"
@@ -3368,6 +3368,35 @@ exact 'duckeye_doc_nodes: the root and table keys' $'doc\ndoc/table/installer-op
     nodes_q "SELECT key FROM duckeye_doc_nodes('t', 'x.md') WHERE type IN ('document', 'table') ORDER BY node_id"
 exact 'duckeye_doc_nodes: domain and file are filled on every node' 'doc|x.md|7' \
     nodes_q "SELECT domain, file, count(*) FROM duckeye_doc_nodes('t', 'x.md') GROUP BY ALL"
+# The same macro over the real markdown reader, which puts an `id` on every heading. A key
+# slug is duckeyefs's: the {#id} its rendered markdown shows, else its own slug of the title,
+# never the reader's generated id. No suffix may meet a key another node already has.
+md_q() { printf '%s\n' "$1" >"$TMP/nodes-md.md"; env -u AI_AGENT -u CLAUDECODE duckdb -list -noheader \
+    -s "LOAD markdown; LOAD duck_block_utils; $(cat "$TMP/core.sql")" \
+    -s "CREATE TEMP TABLE t AS FROM read_markdown_blocks('$TMP/nodes-md.md');" -s "$2;"; }
+md_keys() { md_q "$1" "SELECT key FROM duckeye_doc_nodes('t', 'x.md') WHERE type = '$2' ORDER BY node_id"; }
+md_dups() { md_q "$1" "SELECT count(*) || ' nodes, ' || (count(*) - count(DISTINCT key)) || ' duplicate' FROM duckeye_doc_nodes('t', 'x.md')"; }
+tbl=$'| a |\n|---|\n| 1 |\n'
+f1=$'# Usage\n\n'"$tbl"$'\n'"$tbl"$'\n# Usage 2\n\n'"$tbl"
+exact 'duckeye_doc_nodes: a table suffix steps over a heading slug' \
+    $'doc/table/usage\ndoc/table/usage-3\ndoc/table/usage-2' md_keys "$f1" table
+exact 'duckeye_doc_nodes: table keys stay unique' '6 nodes, 0 duplicate' md_dups "$f1"
+f2=$'# Setup {#setup~2}\n\n# Setup\n\n# Setup\n'
+exact 'duckeye_doc_nodes: a ~N suffix steps over an explicit id' \
+    $'doc/sec/setup~2\ndoc/sec/setup\ndoc/sec/setup~3' md_keys "$f2" heading
+fence=$'```sh\nls\n```\n'
+f2b=$'# Setup\n\n'"$fence"$'\n'"$fence"$'\n# Setup\n\n'"$fence"
+exact 'duckeye_doc_nodes: a code suffix steps over a suffixed section' \
+    $'doc/code/setup\ndoc/code/setup~3\ndoc/code/setup~2' md_keys "$f2b" code
+exact "duckeye_doc_nodes: titles slug as duckeyefs slugs them, not as the reader's ids" \
+    $'doc/sec/what-s-new-2-3\ndoc/sec/installer-options-v1-2\ndoc/sec/हिन-दी-परिचय\ndoc/sec/code-and-link-x' \
+    md_keys $'# What\'s New, 2/3?\n\n## Installer_options v1.2\n\n## हिन्दी परिचय\n\n## `code` and [link](x)\n' heading
+exact 'duckeye_doc_nodes: an explicit {#id} wins when duckeyefs can see it' \
+    $'doc/sec/My_Id\ndoc/sec/what-s-new\ndoc/sec/a%2Fb' \
+    md_keys $'# First {#My_Id}\n\n# What\'s New {#whats-new}\n\n# Third {#a/b}\n' heading
+exact 'duckeye_doc_nodes: a repeated parent gives its suffixed key to the child' \
+    $'doc/sec/setup\ndoc/sec/setup.usage\ndoc/sec/setup~2\ndoc/sec/setup~2.usage' \
+    md_keys $'# Setup\n\n## Usage\n\n# Setup\n\n## Usage\n' heading
 # Like --version, it prints text the script already holds, so it must not need duckdb.
 # `has`, not `ok`: rc 0 with empty or broken output would pass `ok`. The last group's name
 # shows the output is whole. And the stderr check, for the reason the --version pair above

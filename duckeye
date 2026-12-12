@@ -437,23 +437,34 @@ EOF
 
 # The duck_blocks -> node projection: one row per node, plus the `document` root. -Q runs it
 # into sitting_duck's node schema; rel names any table or view with duck_block columns,
-# one block a row, in document order. Core SQL only, linear in rows.
+# one block a row, in document order. Needs the markdown extension; linear in rows.
 #
 # KEY RULE (domains design K1), the unit's duckeyefs path `domain/kind/KEY`:
 #   root            `domain`
-#   heading         sec/KEY. KEY is its id, else its title slugged (lower case, `-` for each
-#                   run of other characters, 48 characters, else `section`). A KEY used by two
-#                   headings takes its parent heading's KEY in front, joined with `.`.
+#   heading         sec/KEY. KEY is duckeyefs's (prototypes/duckeyefs, `anchor` and `slug`):
+#                   the {#id} its rendered markdown shows, else its own slug of the title. A
+#                   KEY used by two headings takes its parent heading's final KEY in front,
+#                   joined with `.`.
 #   code block      code/SEC, the key of its section (the last heading before it), else `_top`
-#   table block     table/NAME, the nearest heading's id or slug, else table-N (N-th table)
+#   table block     table/NAME, the nearest heading's KEY without parent, else table-N
 #   inline element  inline/TYPE/SEC
 #   any other       TYPE/SEC (paragraph/SEC, list_item/SEC, ...)
 # A second node with the same path takes `~2`, the third `~3`; a second table NAME takes `-2`.
+# A number is skipped when the suffixed path is some node's own, so keys are unique.
 # `/` is %2F and `%` is %25 inside a KEY.
+# The {#id} is read from duck_blocks_to_md, as duckeyefs reads it: it writes an `id` only when
+# it is not the one a reader generates from the title, so an explicit id equal to that one is
+# not seen. The slug keeps letters, numbers and vowel signs as Rust's is_alphanumeric does;
+# SQL has no such class, so every mark except the listed viramas, accents and tone marks
+# counts as a letter.
 # NOT stable across edits: any ~N, -N or table-N is a count in document order (stability for
 # ordinal keys is open). A section key is stable until its title, or a clashing title, changes.
 # Where this macro lives long-term (duckeye, sitting_duck or duck_block_utils) is open (O2).
 IFS= read -r -d '' DUCKEYE_SQL_NODES <<'EOF' || :
+-- The r-th use of a path: bare, then the (r-1)th number from 2 that is not in `taken`.
+CREATE OR REPLACE MACRO duckeye_free_key(path, sep, r, taken) AS
+  CASE WHEN r = 1 THEN path
+       ELSE path || sep || (r + len(list_filter(coalesce(taken, []), lambda x, i: x - i - 1 < r - 1))) END;
 CREATE OR REPLACE MACRO duckeye_doc_nodes(rel, src_file, dom := 'doc') AS TABLE
 WITH RECURSIVE
 b AS (SELECT row_number() OVER () AS ord, t.level AS lvl, t.element_type AS ty, t.kind AS knd,
@@ -475,21 +486,39 @@ e AS (SELECT node_id, ord, lvl, parent_id, coalesce(nxt, (SELECT max(ord) + 1 FR
 -- Children are the nodes one level down whose parent this is.
 c AS (SELECT k.parent_id, count(*) AS n FROM e k JOIN e p ON p.node_id = k.parent_id
       WHERE k.lvl = p.lvl + 1 GROUP BY k.parent_id),
--- Headings are flat in the block tree: their nesting is heading_level.
-h AS (SELECT ord, coalesce(try_cast(atr['heading_level'] AS INTEGER), lvl) AS hl,
-        replace(replace(coalesce(nullif(atr['id'], ''),
-          nullif(trim(left(trim(regexp_replace(lower(nm), '[^\p{L}\p{N}]+', '-', 'g'), '-'), 48), '-'), ''),
-          'section'), '%', '%25'), '/', '%2F') AS slug
-      FROM b WHERE ty = 'heading' AND knd = 'block'),
+-- Headings are flat in the block tree: their nesting is heading_level. `md` is the first line
+-- of the heading as duck_blocks_to_md writes it, where duckeyefs looks for an explicit {#id}.
+h0 AS (SELECT ord, coalesce(try_cast(atr['heading_level'] AS INTEGER), lvl) AS hl, nm,
+         regexp_extract(duck_blocks_to_md([{kind: knd, element_type: ty, content: nm, level: lvl,
+           encoding: 'text', attributes: atr, element_order: 0}])::VARCHAR, '[^\n]*\S[^\n]*') AS md
+       FROM b WHERE ty = 'heading' AND knd = 'block'),
+h AS (SELECT ord, hl, replace(replace(coalesce(
+        nullif(regexp_extract(md, '\{#([^}\s\p{Z}]*)', 1), ''),
+        -- duckeyefs's slug. The first class is the marks that are not letters to Rust.
+        nullif(trim(left(trim(regexp_replace(regexp_replace(
+          lower(replace(split_part(nm, ' {', 1), 'İ', 'i̇')),
+          '[\x{300}-\x{344}\x{346}-\x{362}\x{483}-\x{489}\x{591}-\x{5AF}\x{93C}\x{94D}\x{9BC}\x{9CD}\x{A3C}\x{A4D}\x{ABC}\x{ACD}\x{B3C}\x{B4D}\x{BCD}\x{C4D}\x{CBC}\x{CCD}\x{D4D}\x{DCA}\x{E47}-\x{E4C}\x{EC8}-\x{ECC}\x{1AB0}-\x{1AFF}\x{1DC0}-\x{1DE6}\x{20D0}-\x{20FF}\x{3099}\x{309A}\x{FE00}-\x{FE0F}\x{FE20}-\x{FE2F}]', '-', 'g'),
+          '[^\p{L}\p{N}\p{M}\x{24B6}-\x{24E9}]+', '-', 'g'), '-'), 48), '-'), ''),
+        'section'), '%', '%25'), '/', '%2F') AS slug
+      FROM h0),
 hx AS (SELECT h.ord, h.hl, h.slug, p.l,
          max(CASE WHEN h.hl < p.l THEN h.ord END) OVER (PARTITION BY p.l ORDER BY h.ord
              ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS up
        FROM h, (SELECT DISTINCT hl AS l FROM h) p),
-hp AS (SELECT ord, slug, up, count(*) OVER (PARTITION BY slug) AS uses FROM hx WHERE l = hl),
+hu AS (SELECT ord, slug, up, count(*) OVER (PARTITION BY slug) AS uses FROM hx WHERE l = hl),
+-- pre: the parent whose KEY goes in front, if any. r: which use of that path this one is.
+hp AS (SELECT ord, slug, pre, row_number() OVER (PARTITION BY pre, slug ORDER BY ord) AS r
+       FROM (SELECT ord, slug, CASE WHEN uses > 1 THEN up END AS pre FROM hu)),
+-- Numbers that headings' own KEYs already end in, such as an explicit {#setup~2}.
+ht AS (SELECT regexp_extract(slug, '^(.*)~([0-9]+)$', 1) AS path,
+         list_sort(list(DISTINCT try_cast(regexp_extract(slug, '~([0-9]+)$', 1) AS BIGINT))) AS taken
+       FROM hp WHERE pre IS NULL AND regexp_matches(slug, '~([2-9]|[1-9][0-9]+)$') GROUP BY 1),
 hk(ord, k) AS (
-  SELECT ord, slug FROM hp WHERE up IS NULL OR uses = 1
+  SELECT hp.ord, duckeye_free_key(hp.slug, '~', hp.r, ht.taken)
+  FROM hp LEFT JOIN ht ON ht.path = hp.slug WHERE hp.pre IS NULL
   UNION ALL
-  SELECT hp.ord, hk.k || '.' || hp.slug FROM hk JOIN hp ON hp.up = hk.ord WHERE hp.uses > 1),
+  SELECT hp.ord, duckeye_free_key(hk.k || '.' || hp.slug, '~', hp.r, ht.taken)
+  FROM hk JOIN hp ON hp.pre = hk.ord LEFT JOIN ht ON ht.path = hk.k || '.' || hp.slug),
 secs AS (SELECT ord, ty, knd,
          max(CASE WHEN ty = 'heading' AND knd = 'block' THEN ord END) OVER (ORDER BY ord
              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS sec
@@ -502,10 +531,18 @@ p AS (SELECT s.ord, s.ty, s.knd,
                   OVER (ORDER BY s.ord ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
              ELSE coalesce(hk.k, '_top') END AS base
       FROM secs s LEFT JOIN hk ON hk.ord = s.sec LEFT JOIN h ON h.ord = s.sec),
-q AS (SELECT ord, folder, base, ty, knd,
-        row_number() OVER (PARTITION BY folder, base ORDER BY ord) AS dup FROM p),
-keys AS (SELECT ord, dom || '/' || folder || '/' || base || CASE WHEN dup = 1 THEN ''
-           WHEN folder = 'table' THEN '-' || dup ELSE '~' || dup END AS k FROM q)
+-- One key per path. Each path is counted against all the paths of its folder, so a suffix
+-- never meets another node's own path (heading `Usage 2` and the second table of `Usage`,
+-- or the second code block of `setup` and the section `setup~2`).
+q AS (SELECT ord, folder, base, CASE WHEN folder = 'table' THEN '-' ELSE '~' END AS sep,
+        row_number() OVER (PARTITION BY folder, base ORDER BY ord) AS r FROM p),
+t AS (SELECT folder, regexp_extract(base, '^(.*)[-~]([0-9]+)$', 1) AS path,
+        list_sort(list(DISTINCT try_cast(regexp_extract(base, '[-~]([0-9]+)$', 1) AS BIGINT))) AS taken
+      FROM p WHERE regexp_matches(base,
+        CASE WHEN folder = 'table' THEN '-' ELSE '~' END || '([2-9]|[1-9][0-9]+)$')
+      GROUP BY 1, 2),
+keys AS (SELECT q.ord, dom || '/' || q.folder || '/' || duckeye_free_key(q.base, q.sep, q.r, t.taken) AS k
+         FROM q LEFT JOIN t ON t.folder = q.folder AND t.path = q.base)
 SELECT e.node_id::BIGINT AS node_id, n.ty::VARCHAR AS type, n.nm::VARCHAR AS name,
        src_file::VARCHAR AS file_path, 'duck_block'::VARCHAR AS language,
        e.parent_id::BIGINT AS parent_id, e.lvl::UINTEGER AS depth,
@@ -535,7 +572,7 @@ emit_sql() {
   printf -- '-- group: blocks\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_BLOCKS"
   printf -- '-- group: toc\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_TOC"
   printf -- '-- group: notes\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_NOTES"
-  printf -- '-- group: nodes\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_NODES"
+  printf -- '-- group: nodes\n-- needs: markdown\n%s\n' "$DUCKEYE_SQL_NODES"
   printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_FAMILY"
 }
 
@@ -2472,7 +2509,8 @@ doc_select() {
     die "-Q: an attribute on a context node is not supported for documents yet ($selector).
        Put the attribute on the selected node, or see teaguesterling/sitting_duck#117" 64
   fi
-  exts+=" sitting_duck"
+  # markdown too: duckeye_doc_nodes reads each heading's {#id} from duck_blocks_to_md.
+  exts+=" sitting_duck markdown"
   # SEMANTIC_TYPE is not in duckdb_types(), so typed NULLs must be borrowed from a
   # zero-row read_ast() of a real source file. duckeye itself is one, and is always
   # present. sitting_duck#117 ask 2 would remove this.

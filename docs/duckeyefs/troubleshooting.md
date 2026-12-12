@@ -66,6 +66,20 @@ duckeyefs: mount at /no/such/mnt: No such file or directory (os error 2)
 
 The mount point must exist. `serve` refuses a second server.
 
+### Linked mode with a symlinked `XDG_RUNTIME_DIR`
+
+If `XDG_RUNTIME_DIR` is a symlink, `duckeyefs mount` says `the mount did not come up in
+5 s`. The server is in fact mounted, at the resolved path. `duckeyefs status` says `not
+running`, and a second `mount` says `the server stopped`.
+
+Unmount the stray server. Then use the resolved path for every `duckeyefs` call:
+
+```sh
+fusermount3 -u "$(realpath "$XDG_RUNTIME_DIR")/duckeyefs"
+export XDG_RUNTIME_DIR="$(realpath "$XDG_RUNTIME_DIR")"
+duckeyefs mount ~/proj
+```
+
 ## "Transport endpoint is not connected"
 
 The duckeyefs process ended and left a stale mount. Clear it, then start again:

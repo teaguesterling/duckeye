@@ -44,6 +44,9 @@ ast/fn/WidgetStore.add L14 (unit L14-18):
 
 ast/fn/WidgetStore.add L15 (unit L14-18):
 15	        """Add one widget."""
+
+ast/fn/WidgetStore.add L16 (unit L14-18):
+16	        if key in self.items:
 ```
 
 Rules:

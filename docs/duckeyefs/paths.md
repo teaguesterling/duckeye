@@ -30,12 +30,12 @@
 
 ## Models and kind folders
 
-| Model | Files | Kind folders | Fixed files |
+| Model | Files | Kind folders | Fixed files, under `.@/FILE/` |
 |---|---|---|---|
-| `doc` | `.md`, `.markdown`, `.rst`, `.docx`, `.odt`, `.epub` | `sec/`, `code/`, `table/` | `doc.md`, `links.tsv`, `images.tsv`, `metadata.tsv` |
-| `ast` | source in the languages sitting_duck reads | `fn/`, `type/`, `var/`, `mod/` | `imports.tsv` |
+| `doc` | `.md`, `.markdown`, `.rst`, `.docx`, `.odt`, `.epub` | `sec/`, `code/`, `table/` | `doc.md`, `doc/links.tsv`, `doc/images.tsv`, `doc/metadata.tsv` |
+| `ast` | source in the languages sitting_duck reads | `fn/`, `type/`, `var/`, `mod/` | `ast/imports.tsv` |
 | `log` | `.log` | `log/level/`, `log/source/` | `log.tsv`, `log.json`, `log.md` |
-| `data` | `.csv`, `.tsv`, `.parquet`, `.pq`, `.json`, `.jsonl`, `.ndjson`, `.yaml`, `.yml`, `.xlsx`, `.duckdb`, `.sqlite`, `.sqlite3`, `.db` | `data/col/`, `data/sheet/` (databases: `data/SCHEMA/TABLE/`) | `schema.tsv`, `summary.tsv` |
+| `data` | `.csv`, `.tsv`, `.parquet`, `.pq`, `.json`, `.jsonl`, `.ndjson`, `.yaml`, `.yml`, `.xlsx`, `.duckdb`, `.sqlite`, `.sqlite3`, `.db` | `data/col/`, `data/sheet/` (databases: `data/SCHEMA/TABLE/`) | `data/schema.tsv`, `data/summary.tsv` (databases: `data/SCHEMA/TABLE/schema.tsv`) |
 
 A kind folder or fixed file with nothing in it is not listed. A `.db` file is data only if
 its first bytes say SQLite or DuckDB.

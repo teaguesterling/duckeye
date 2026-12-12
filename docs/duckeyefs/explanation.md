@@ -16,7 +16,7 @@ the mount, and with the `duckeye` CLI. The full notes are in
 |---|---|
 | A word to search for | plain tools were level or ahead |
 | Lookup of a named function or heading | all three were right; one `grep -A` did as well |
-| Questions about structure | the mount used fewer calls; most of the gap came from one EPUB |
+| Questions about structure | plain and mount both used 9 calls (CLI 11); the mount used fewer tokens, almost all from one EPUB |
 | Longest functions, sections and log errors over many files | the parsed table was right where plain scripts were fragile |
 | Data files | mount 12/12 in 17 calls, CLI 21 calls, plain 18, with 13% fewer tokens for the mount |
 

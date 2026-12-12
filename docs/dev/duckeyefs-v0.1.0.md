@@ -640,7 +640,7 @@ fetch_activity -Z -t json alice  # options are the same as duckeye
 |---|---|---|
 | `.duckdb`, `.sqlite` / `.db` | nothing: `ATTACH ... (READ_ONLY)` reads the catalog | none to list. A view inside may read S3 or HTTP when its rows are read |
 | `.h5` / `.hdf5` | an HDF5 reader extension | none to list. Which extension serves HDF5 on DuckDB v2.0.1 is not checked yet |
-| A catalog file (`catalog.sql`) | every statement in it: `INSTALL` downloads code, a secret reads credentials, `ATTACH` opens network catalogs | **allow** (below) |
+| A catalog file (`catalog.sql`) | every statement in it: `INSTALL` downloads code, a secret reads credentials, `ATTACH` opens network catalogs | **trust** (below) |
 | A remote SQL server or MCP server | a connection with credentials | only through a catalog file (`ATTACH 'postgres:...'`, duckdb_mcp), so it has the same gate. No other config format |
 
 Remote sources come only through a catalog file. That keeps one place for credentials and
@@ -674,30 +674,43 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
   `catalog.schema.object` names; the example would become `ATTACH ... AS records` and
   `records.warehouse.events`.
 
-#### Allow: a catalog file runs only after a yes
+#### Trust: a catalog file runs only after a yes
 
 - Mounting, `ls`, `stat`, `find` and `grep -r` never run a catalog file. Until it is
-  allowed, `.@/catalog.sql/data/` holds one file, `ALLOW.md`: what the file would do
-  (extensions it installs, secrets, attach targets, writes) and the command to allow it.
-- `duckeyefs allow catalog.sql` (also `duckeye --fs allow`) records the file's path and
+  trusted, `.@/catalog.sql/data/` holds one file, `TRUST.md`: what the file would do
+  (extensions it installs, secrets, attach targets, writes) and the command to trust it.
+- `duckeyefs trust catalog.sql` (also `duckeye --fs trust`) records the file's path and
   SHA-256 in `$XDG_STATE_HOME/duckeyefs/allowed`, outside the project, so a cloned repo
-  never arrives allowed. Any change to the file blocks it again until a new allow, as
-  direnv does. `duckeyefs allow --revoke` and `--list`.
+  never arrives trusted. Any change to the file blocks it again until a new trust, as
+  direnv does. `duckeyefs trust --revoke` and `--list`.
+- Why not the exec bit. Teague, 2026-12-12: "Maybe we add a `--fs trust catalog.sql`
+  and/or an explicit `chmod +x` as a requirement. It isn't any different than a python or
+  bash script being executed." The word `trust` is his. The exec bit is not the gate,
+  because it travels: `git clone`, `tar` and `cp -p` keep `+x`, and Git does not record
+  who set it. A repo that ships `catalog.sql` as `+x` would run on the first read of
+  `.@/catalog.sql/data/`, and reading is not invoking: agents and people `cat` files
+  freely, where a script runs only when someone runs it. The trust record lives outside the
+  project, so it never arrives with a clone. Running `duckeye --fs trust` is the explicit
+  act, like running the script. (`chmod +x .@/catalog.sql` would also fail: the companion
+  is read-only, section 3.) `trust` may set `+x` on the file as a visible mark in `ls -l`,
+  but the server never reads the bit.
+- Implicit runs by `ls`, `find`, `grep -r` and agents walking the tree are stopped by
+  laziness and caching (below), whatever the gate.
 - Before it runs, the file is split with DuckDB's own statement parser. Allowed: `INSTALL`,
   `LOAD`, `CREATE [OR REPLACE] SECRET | SCHEMA | VIEW | MACRO`, `ATTACH`, `SET`, `USE`.
-  Every `ATTACH` gets `READ_ONLY` added. Refused, unless allowed with `--writes`: `COPY ...
+  Every `ATTACH` gets `READ_ONLY` added. Refused, unless trusted with `--writes`: `COPY ...
   TO`, `EXPORT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `DROP`, `CALL`, and any
   statement it cannot classify. The catalog runs in an in-memory database, so its
   `CREATE` statements change nothing on disk.
-- The CLI uses the same allow list: `duckeye -f data:catalog catalog.sql` refuses an
-  unallowed file with exit 77 and the allow command.
+- The CLI uses the same record: `duckeye -f data:catalog catalog.sql` refuses an
+  untrusted file with exit 77 and the trust command.
 
 #### No surprise network calls
 
 - Listing comes from catalog metadata (`duckdb_schemas()`, `duckdb_tables()`,
   `duckdb_views()`, `duckdb_functions()`), read once after the catalog runs and cached by
   the file's hash, on disk under `$XDG_CACHE_HOME`. A second `ls`, or a restart, does not
-  run the catalog again. The first `ls` of `data/` after an allow does run it, and may
+  run the catalog again. The first `ls` of `data/` after a trust does run it, and may
   reach the network.
 - A view's rows are read only when one of its files is read. `stat` gives size 0 for a view
   that is not built yet, so `ls -l` costs nothing.
@@ -730,9 +743,9 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
 1. `duckeye FILE.duckdb` (and `.sqlite`): the overview above. `-T` lists the hierarchy.
 2. `--table SCHEMA.OBJECT` (or `-E table:SCHEMA.OBJECT`): read one table or view, then
    `-w -c -l -t -z` as for a data file.
-3. `-f data:catalog FILE.sql`: a catalog file as a data source, after an allow.
+3. `-f data:catalog FILE.sql`: a catalog file as a data source, after a trust.
 4. `--call SCHEMA.MACRO ARGS...`: run a table macro with duckeye's output options.
-5. `--allow FILE`, the same as `duckeyefs allow`.
+5. `--trust FILE`, the same as `duckeyefs trust`.
 6. `--sql 'SELECT ...'` over a source, already a candidate from the data round (round 11).
 
 #### Where it fits (recommended)
@@ -740,8 +753,8 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
 Not beta.2, which already holds D11 to D14. In three steps after it:
 
 1. **Local database files**: `.duckdb` and `.sqlite`, read-only, CLI items 1 and 2, and the
-   layout above. Nothing runs, so no allow.
-2. **Catalog files**: allow and hash, the statement filter, the metadata cache, table
+   layout above. Nothing runs, so no trust.
+2. **Catalog files**: trust and hash, the statement filter, the metadata cache, table
    macros as executables, CLI items 3 to 5.
 3. **Remote and the rest**: the remote row cap and `--no-remote`, HDF5 once a reader
    extension is checked, MCP through duckdb_mcp.
@@ -1242,8 +1255,9 @@ Decided (beta.2):
 Open (Teague, 2026-12-12):
 
 - **D16 Data with a hierarchy (proposed, after beta.2).** Section 4.11: databases, catalog
-  files and remote sources under `data/`, a per-file allow with a hash for catalog files,
-  table macros as executables. Waits on his yes to the three steps and to the allow model.
+  files and remote sources under `data/`, `duckeye --fs trust` with a hash for catalog
+  files (his word; the exec bit is not the gate), table macros as executables. Waits on his
+  yes to the three steps and to the trust model.
 
 (The old question on the default of `--bin` went away when `dynamic/` became listed under
 both options.)

@@ -1989,9 +1989,9 @@ case $norm in
     fi ;;
 esac
 
-# db_magic FILE -- sqlite or duckdb when FILE's first bytes say it is that database file:
+# dbfile_magic FILE -- sqlite or duckdb when FILE's first bytes say it is that database file:
 # "SQLite format 3" at byte 0, or "DUCK" at byte 8 (as the views read a .db, spec 4.11).
-db_magic() {
+dbfile_magic() {
   [[ -f $1 && -r $1 ]] || return 1
   local h; h=$(LC_ALL=C head -c 15 "$1" 2>/dev/null | LC_ALL=C tr -d '\0')
   if [[ $h == 'SQLite format 3' ]]; then echo sqlite
@@ -2027,10 +2027,10 @@ if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
     *.sql|*.gql|*.graphql|*.tf|*.tfvars|*.hcl|*.css|\
     *.tab|*.xls|*.git|*/.git|.git|\
     *.csv|*.tsv|*.parquet|*.pq|*.ndjson|*.jsonl|*.yaml|*.yml|*.toml|*.xlsx|*.json) ;;
-    # A database file is read by attaching it (db_kind, spec 4.11): no sniff. A .db is one
+    # A database file is read by attaching it (dbfile_kind, spec 4.11): no sniff. A .db is one
     # only when its first bytes say so; any other .db is sniffed as before.
     *.duckdb|*.sqlite|*.sqlite3) ;;
-    *.db) db_magic "$f" >/dev/null || { sniff "$f" "$f"; norm=$sniffed; } ;;
+    *.db) dbfile_magic "$f" >/dev/null || { sniff "$f" "$f"; norm=$sniffed; } ;;
     # A bare .log is -f log, by duckeye's own route: panduck's sniff answers no family, and
     # doc_reader's own 'auto' guess of a log inside panduck is going away (panduck #228).
     *.log) norm=family fam_fmt=log ;;
@@ -2127,10 +2127,10 @@ is_pandoc_json() {
   [[ -f $target || -n ${from_stdin:-} ]] && grep -q '"pandoc-api-version"' <(head -c 4096 "$target" 2>/dev/null)
 }
 
-# db_kind -- duckdb or sqlite when FILE is a database file (duckeyefs spec 4.11, D16 step
+# dbfile_kind -- duckdb or sqlite when FILE is a database file (duckeyefs spec 4.11, D16 step
 # 1), as the views decide it: by -f duckdb|sqlite|sqlite3, by the suffix .duckdb, .sqlite or
 # .sqlite3, or for a .db by its first bytes ("SQLite format 3" at 0, "DUCK" at byte 8).
-db_kind() {
+dbfile_kind() {
   case $fmt in
     duckdb) echo duckdb; return 0 ;;
     sqlite|sqlite3) echo sqlite; return 0 ;;
@@ -2141,17 +2141,17 @@ db_kind() {
     *.duckdb) echo duckdb ;;
     *.sqlite|*.sqlite3) echo sqlite ;;
     *.db) [[ -f $f && -r $f ]] || return 1
-          db_magic "$f" ;;
+          dbfile_magic "$f" ;;
     *) return 1 ;;
   esac
 }
 
-# db_catalog md|tree -- a database file's catalog, read through $db_att. md is the text the
+# dbfile_catalog md|tree -- a database file's catalog, read through $db_att. md is the text the
 # views keep as data/overview.md, byte for byte: a line of counts, then per schema a table
 # of its tables and views (rows for tables, "-" for views, "?" for an object that fails to
 # read) and the table macros it holds, listed only. tree is what -T prints: each schema,
 # then each object as SCHEMA.OBJECT, the name that --table takes, and its kind.
-db_catalog() {
+dbfile_catalog() {
   local how=$1 cat line t i sch name kind com idx ident params cnt sql= schemas= out nt=0 nv=0 nm=0 ns=0
   local -A ncol nrow
   # dkf_cell is md_cell, as the views escape a cell: | becomes \|, a line break a space.
@@ -2242,7 +2242,7 @@ is_data_file() {
     *.json)
       is_pandoc_json "$f" && return 1 || return 0 ;;
   esac
-  db_kind >/dev/null
+  dbfile_kind >/dev/null
 }
 
 # -Q on YAML or JSON reads the file as a syntax tree, as code does, and prints each
@@ -2360,7 +2360,7 @@ esac
 # --table, duckeye prints the overview that the views keep as data/overview.md (the same
 # text), and -T lists schemas and objects. --table SCHEMA.OBJECT (or -E table:SCHEMA.OBJECT)
 # reads one table or view as a data file is read: -w -c -l -t -z -Z work as they do there.
-dbk=$(db_kind) || dbk=
+dbk=$(dbfile_kind) || dbk=
 [[ -n $db_table && -z $dbk ]] &&
   die "--table reads one table or view of a database file (.duckdb, .sqlite, .sqlite3, or a .db that is one); $f is not one" 64
 db_from=
@@ -2405,7 +2405,7 @@ if [[ -n $dbk ]]; then
       ansi|md|markdown|text) ;;
       *) die "the overview of a database is markdown; -t $out_fmt applies to one table (--table SCHEMA.OBJECT)" 64 ;;
     esac
-    db_out=$(db_catalog "$([[ $mode == toc ]] && echo tree || echo md)") || exit $?
+    db_out=$(dbfile_catalog "$([[ $mode == toc ]] && echo tree || echo md)") || exit $?
     if [[ -n $out_file ]]; then
       printf '%s\n' "$db_out" > "$out_file" || die "cannot write $out_file" 1
     else

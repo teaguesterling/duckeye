@@ -640,11 +640,11 @@ fetch_activity -Z -t json alice  # options are the same as duckeye
 |---|---|---|
 | `.duckdb`, `.sqlite` / `.db` | nothing: `ATTACH ... (READ_ONLY)` reads the catalog | none to list. A view inside may read S3 or HTTP when its rows are read |
 | `.h5` / `.hdf5` | an HDF5 reader extension | none to list. Which extension serves HDF5 on DuckDB v2.0.1 is not checked yet |
-| A catalog file (`catalog.sql`) | every statement in it: `INSTALL` downloads code, a secret reads credentials, `ATTACH` opens network catalogs | **trust** (below) |
+| A catalog file (`catalog.sql`) | every statement in it: `INSTALL` downloads code, a secret reads credentials, `ATTACH` opens network catalogs | **`+x` and trust** (below) |
 | A remote SQL server or MCP server | a connection with credentials | only through a catalog file (`ATTACH 'postgres:...'`, duckdb_mcp), so it has the same gate. No other config format |
 
 Remote sources come only through a catalog file. That keeps one place for credentials and
-one trust gate.
+one gate.
 
 #### Layout
 
@@ -674,26 +674,34 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
   `catalog.schema.object` names; the example would become `ATTACH ... AS records` and
   `records.warehouse.events`.
 
-#### Trust: a catalog file runs only after a yes
+#### The gate: a catalog file runs only when it is `+x` and trusted
 
-- Mounting, `ls`, `stat`, `find` and `grep -r` never run a catalog file. Until it is
-  trusted, `.@/catalog.sql/data/` holds one file, `TRUST.md`: what the file would do
-  (extensions it installs, secrets, attach targets, writes) and the command to trust it.
-- `duckeyefs trust catalog.sql` (also `duckeye --fs trust`) records the file's path and
-  SHA-256 in `$XDG_STATE_HOME/duckeyefs/trusted`, outside the project, so a cloned repo
-  never arrives trusted. Any change to the file blocks it again until a new trust, as
-  direnv does. `duckeyefs trust --revoke` and `--list`.
-- Why not the exec bit. Teague, 2026-12-12: "Maybe we add a `--fs trust catalog.sql`
-  and/or an explicit `chmod +x` as a requirement. It isn't any different than a python or
-  bash script being executed." The word `trust` is his. The exec bit is not the gate,
-  because it travels: `git clone`, `tar` and `cp -p` keep `+x`, and Git does not record
-  who set it. A repo that ships `catalog.sql` as `+x` would run on the first read of
-  `.@/catalog.sql/data/`, and reading is not invoking: agents and people `cat` files
-  freely, where a script runs only when someone runs it. The trust record lives outside the
-  project, so it never arrives with a clone. Running `duckeye --fs trust` is the explicit
-  act, like running the script. (`chmod +x .@/catalog.sql` would also fail: the companion
-  is read-only, section 3.) `trust` may set `+x` on the file as a visible mark in `ls -l`,
-  but the server never reads the bit.
+- Teague, 2026-12-12, on this choice: "Require +x too", "as there may be .sql files that
+  should absolutely not be run as data even if trusted". So two conditions, both checked
+  each time the catalog would run:
+  1. **The exec bit on the real file** (`chmod +x catalog.sql`, not on `.@/catalog.sql`,
+     which is read-only, section 3). It says that this `.sql` file is meant to run as a
+     catalog. A migration, a `DROP` script or a dump without `+x` never runs as data, even
+     if trusted. Removing `+x` stops it at once, with no revoke.
+  2. **A trust record**: `duckeyefs trust catalog.sql` (also `duckeye --fs trust`) records
+     the file's path and SHA-256 in `$XDG_STATE_HOME/duckeyefs/trusted`, outside the
+     project. Any change to the file blocks it again until a new trust, as direnv does.
+     `duckeyefs trust --revoke` and `--list`.
+- Each covers a gap in the other. `+x` travels with `git clone`, `tar` and `cp -p`, and
+  Git does not record who set it, so `+x` alone would let a cloned repo's catalog run on
+  the first read of `.@/catalog.sql/data/`. Reading is not invoking: agents and people
+  `cat` files freely. The trust record never arrives with a clone, but alone it cannot say
+  which `.sql` files are catalogs. Together: the file says it is runnable, and this user
+  said yes to this exact content.
+- `trust` does not set or clear `+x`, so the two stay separate acts. It records a file
+  without `+x`, and says that the file also needs `chmod +x` to run.
+- Until both hold, `.@/catalog.sql/data/` holds one file, `TRUST.md`: what the file would
+  do (extensions it installs, secrets, attach targets, writes) and which of the two is
+  missing, with the command for it. Mounting, `ls`, `stat`, `find` and `grep -r` never run
+  a catalog file.
+- On a file system with no exec bits (FAT, some network shares) a catalog cannot be marked,
+  so it does not run. That is the safe side. In a repo with `core.fileMode=false`, Git
+  does not keep `+x`, so each clone sets it by hand.
 - Implicit runs by `ls`, `find`, `grep -r` and agents walking the tree are stopped by
   laziness and caching (below), whatever the gate.
 - Before it runs, the file is split with DuckDB's own statement parser. Allowed: `INSTALL`,
@@ -702,8 +710,8 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
   TO`, `EXPORT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `DROP`, `CALL`, and any
   statement it cannot classify. The catalog runs in an in-memory database, so its
   `CREATE` statements change nothing on disk.
-- The CLI uses the same record: `duckeye -f data:catalog catalog.sql` refuses an
-  untrusted file with exit 77 and the trust command.
+- The CLI uses the same gate: `duckeye -f data:catalog catalog.sql` refuses a file that is
+  not `+x` or not trusted with exit 77, and names the missing step.
 
 #### No surprise network calls
 
@@ -760,7 +768,8 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
 1. `duckeye FILE.duckdb` (and `.sqlite`): the overview above. `-T` lists the hierarchy.
 2. `--table SCHEMA.OBJECT` (or `-E table:SCHEMA.OBJECT`): read one table or view, then
    `-w -c -l -t -z` as for a data file.
-3. `-f data:catalog FILE.sql`: a catalog file as a data source, after a trust.
+3. `-f data:catalog FILE.sql`: a catalog file as a data source, once it is `+x` and
+   trusted.
 4. `--call SCHEMA.MACRO ARGS...`: run a table macro with duckeye's output options.
 5. `--trust FILE`, the same as `duckeyefs trust`.
 6. `--sql 'SELECT ...'` over a source, already a candidate from the data round (round 11).
@@ -771,7 +780,7 @@ Not beta.2, which already holds D11 to D14. In three steps after it:
 
 1. **Local database files**: `.duckdb` and `.sqlite`, read-only, CLI items 1 and 2, and the
    layout above. Nothing runs, so no trust.
-2. **Catalog files**: trust and hash, the statement filter, the metadata cache, table
+2. **Catalog files**: the `+x` and trust gate with a hash, the statement filter, the metadata cache, table
    macros as executables, CLI items 3 to 5.
 3. **Remote and the rest**: the remote row cap and `--no-remote`, HDF5 once a reader
    extension is checked, MCP through duckdb_mcp.
@@ -1272,9 +1281,9 @@ Decided (beta.2):
 Open (Teague, 2026-12-12):
 
 - **D16 Data with a hierarchy (proposed, after beta.2).** Section 4.11: databases, catalog
-  files and remote sources under `data/`, `duckeye --fs trust` with a hash for catalog
-  files (his word; the exec bit is not the gate), table macros as executables. Waits on his
-  yes to the three steps and to the trust model.
+  files and remote sources under `data/`, a two-part gate for catalog files
+  (`+x` on the file and `duckeye --fs trust` with a hash; decided by Teague 2026-12-12),
+  table macros as executables (his argument rule). Waits on his yes to the three steps.
 
 (The old question on the default of `--bin` went away when `dynamic/` became listed under
 both options.)

@@ -1673,6 +1673,38 @@ while (( $# )); do
 done
 set -- "${positional[@]}"
 
+# A format pin (duckeyefs spec 4.7, D12): with no -f and one local file, the nearest
+# .duckeye-formats up the tree that has a line for the file gives -f, so the CLI and the
+# duckeyefs views read a file the same way (D10). One rule a line: PATTERN FORMAT. A
+# pattern with no '/' matches the file name; one with '/' matches the path from that
+# file's folder. In one file the last matching line wins. Case is ignored and * crosses
+# '/', as in the views. DUCKEYE_NO_PINS=1 turns it off.
+pin_for() {
+  local f=$1 dir rel base pat val hit line
+  [[ $f == /* ]] || f=$PWD/$f
+  f=${f//\/.\//\/}
+  dir=${f%/*}; base=${f##*/}
+  while :; do
+    if [[ -r $dir/.duckeye-formats ]]; then
+      rel=${f#"$dir"/}; hit=
+      while read -r pat val _ || [[ -n $pat ]]; do
+        [[ -z $pat || $pat == \#* || -z $val ]] && continue
+        pat=${pat#./}
+        if [[ $pat == */* ]]; then line=$rel; else line=$base; fi
+        shopt -s nocasematch
+        [[ $line == $pat ]] && hit=$val
+        shopt -u nocasematch
+      done < "$dir/.duckeye-formats"
+      [[ -n $hit ]] && { printf '%s' "$hit"; return 0; }
+    fi
+    [[ -z $dir ]] && return 1
+    dir=${dir%/*}
+  done
+}
+if [[ -z $fmt && $# -eq 1 && -z ${DUCKEYE_NO_PINS:-} && -f $1 && $1 != *://* ]]; then
+  fmt=$(pin_for "$1") || fmt=
+fi
+
 # -f FAMILY:SUB (chief-of-staff panduck/multiformat-readers-design.md, Layer 2). Split on
 # the FIRST ':' only and lower-case only the family: a sub such as log:regexp:^ERR or a
 # config:<path> is case-sensitive, and panduck receives it unchanged. A value with no ':'

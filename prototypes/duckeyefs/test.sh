@@ -56,12 +56,33 @@ cp "$FX/outline.py" "$F/code/outline.py"
 cp "$REPO/crates/duckeye-core/src/reader.rs" "$F/code/reader.rs"
 cp "$HERE/tests/fixtures/server.go" "$F/code/server.go"
 cp "$FX/gcc.log" "$F/code/gcc.log"
+printf '2026-12-01T10:00:00Z INFO server: started\n2026-12-01T10:00:05Z ERROR server: lost the database\n' > "$F/code/app.log"
 cp "$FX/q.csv" "$F/data/q.csv"
+# D12: a .txt that holds log lines, pinned to -f log by a .duckeye-formats line.
+cp "$F/code/app.log" "$F/code/notes.txt"
+echo "notes.txt log" > "$F/code/.duckeye-formats"
 cp "$FX/latin1.csv" "$F/data/latin1.csv"
 cp "$FX/two-sheets.xlsx" "$F/data/two-sheets.xlsx"
 cp "$HERE/bench/round11/data/events.parquet" "$F/data/events.parquet"
 cp "$HERE/bench/round11/data/logs.jsonl" "$F/data/logs.jsonl"
 cp "$HERE/bench/round11/data/config.yaml" "$F/data/config.yaml"
+# D16 step 1: database files, two schemas, a view and a macro. SQLite through python3; the
+# .duckdb one needs the duckdb CLI (the unit test a_duckdb_file_is_read_read_only covers it too).
+python3 - "$F/data/shop.sqlite" <<'PYEOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.executescript("CREATE TABLE items(id INTEGER, name TEXT); INSERT INTO items VALUES (1,'pen'),(2,'ink');"
+                "CREATE VIEW cheap AS SELECT * FROM items WHERE id = 1;")
+c.commit()
+PYEOF
+if command -v duckdb >/dev/null; then
+  duckdb "$F/data/shop.duckdb" -c "CREATE TABLE items(id INTEGER, name VARCHAR); INSERT INTO items VALUES (1, 'pen'), (2, 'ink');
+    CREATE SCHEMA sales; CREATE TABLE sales.orders(item INTEGER, qty INTEGER); INSERT INTO sales.orders VALUES (1, 3), (2, 5), (1, 1);
+    CREATE VIEW sales.totals AS SELECT item, sum(qty) AS qty FROM sales.orders GROUP BY item ORDER BY item;
+    CREATE MACRO sales.by_item(i) AS TABLE SELECT * FROM sales.orders WHERE item = i;" >/dev/null
+  cp "$F/data/shop.duckdb" "$F/data/shop-copy.db"
+  DBSUM=$(sha256sum < "$F/data/shop.duckdb")
+fi
 echo "# A real README" > "$F/README.md"
 printf 'no model\n' > "$F/blob.xyz"
 # A Git work tree with an ignored folder, for T9.
@@ -112,7 +133,7 @@ if want T1; then
            code/.@/server.go/outline.tsv code/.@/gcc.log/log.tsv data/.@/q.csv/data/schema.tsv \
            data/.@/latin1.csv/data.tsv data/.@/two-sheets.xlsx/outline.tsv data/.@/events.parquet/data/schema.tsv \
            data/.@/logs.jsonl/data/schema.tsv data/.@/config.yaml/outline.tsv .@/.@/outline.tsv; do
-    [ -f "$M/$v" ] || { bad "T1 $v: no such view"; continue; }
+    [ -f "$M/$v" ] || { echo "  (T1 $v: no such view)" >&2; continue; }
     sum=$(sha256sum < "$M/$v" | cut -c1-16)
     printf '%s\t%s\n' "$v" "$sum"
   done > "$T/golden.now"
@@ -127,6 +148,23 @@ if want T1; then
   fi
   check "T1 Latin-1 CSV reads as UTF-8 (München)" $GREP -q "München" "$M/data/.@/latin1.csv/data.tsv"
   check "T1 xlsx lists both sheets" test "$(ls "$M/data/.@/two-sheets.xlsx/data/sheet" | wc -l)" -ge 2
+  # D16 step 1 (spec 4.11): read-only database files.
+  if [ -f "$F/data/shop.duckdb" ]; then
+    check "T1 D16 .duckdb overview" $GREP -q '2 schema(s), 2 table(s), 1 view(s), 1 macro(s)' "$M/data/.@/shop.duckdb/data/overview.md"
+    check "T1 D16 .duckdb view rows" test "$(cat "$M/data/.@/shop.duckdb/data/sales/totals/data.tsv")" = "$(printf 'row\titem\tqty\n1\t1\t4\n2\t2\t5')"
+    check "T1 D16 schema linked at the top" test "$(readlink "$M/data/.@/shop.duckdb/sales")" = data/sales
+    check "T1 D16 a .db that sniffs as DuckDB" test -f "$M/data/.@/shop-copy.db/data/overview.md"
+    check "T1 D16 reading leaves the file unchanged" test "$(sha256sum < "$F/data/shop.duckdb")" = "$DBSUM"
+  else
+    skip "T1 D16 .duckdb: no duckdb CLI to make the fixture (the unit test covers it)"
+  fi
+  if [ -f "$M/data/.@/shop.sqlite/error.txt" ] && $GREP -q 'sqlite extension' "$M/data/.@/shop.sqlite/error.txt"; then
+    skip "T1 D16 .sqlite: the sqlite extension is not installed here"
+  else
+    check "T1 D16 .sqlite table rows" test "$(cat "$M/data/.@/shop.sqlite/data/main/items/data.tsv")" = "$(printf 'row\tid\tname\n1\t1\tpen\n2\t2\tink')"
+    check "T1 D16 .sqlite view" test -f "$M/data/.@/shop.sqlite/data/main/cheap/schema.tsv"
+  fi
+  check "T1 D14 data.tsv numbers its rows" bash -c "head -2 '$M/data/.@/latin1.csv/data.tsv' | cut -f1 | tr '\\n' , | $GREP -qx 'row,1,'"
 fi
 
 # ---------------------------------------------------------------------------------------
@@ -141,7 +179,31 @@ if want T3; then
   check "T3 exact key" test -s "$M/code/.@/server.go/ast/fn/conn.serve"
   check "T3 letters-and-digits key" test -s "$M/docs/.@/guide.md/doc/sec/$(sed -n 2p "$M/docs/.@/guide.md/outline.tsv" | cut -f9 | sed 's#.*/##')"
   check "T3 unknown key is ENOENT" bash -c "! cat '$M/code/.@/server.go/ast/fn/no_such_function_x' 2>/dev/null"
-  check "T3 a file with no model has no companion" bash -c "! test -e '$M/.@/blob.xyz'"
+  check "T3 D11 a file with no model lists README.md and as/ only" test "$(ls "$M/.@/blob.xyz" | tr '\n' ' ')" = "README.md as "
+  check "T3 D11 as/ lists the four models" test "$(ls "$M/.@/blob.xyz/as" | tr '\n' ' ')" = "ast data doc log "
+  check "T3 D11 as/log reads a .txt as a log" $GREP -q 'lost the database' "$M/code/.@/notes.txt/as/log/log.tsv"
+  check "T3 D11 as/log/level/L.md" $GREP -q '| ERROR |' "$M/code/.@/notes.txt/as/log/level/error.md"
+  check "T3 D11 as/data/fmt/jsonl reads JSON Lines" test "$(head -1 "$M/data/.@/logs.jsonl/as/data/fmt/jsonl/data.tsv" | cut -f1)" = row
+  check "T3 D11 a format that does not exist is ENOENT" bash -c "! test -e '$M/data/.@/q.csv/as/data/fmt/nope'"
+  check "T3 D11 as/ is not the default view" test -f "$M/data/.@/q.csv/data.tsv"
+  # D13: kind folders of the default model linked at the top (spec 4.8).
+  check "T3 D13 sec links to doc/sec" test "$(readlink "$M/docs/.@/guide.md/sec")" = doc/sec
+  check "T3 D13 fn links to ast/fn" test "$(readlink "$M/code/.@/server.go/fn")" = ast/fn
+  check "T3 D13 level links to log/level" test "$(readlink "$M/code/.@/app.log/level")" = log/level
+  check "T3 D13 a link reads the same bytes" cmp -s "$M/code/.@/server.go/fn/conn.serve" "$M/code/.@/server.go/ast/fn/conn.serve"
+  check "T3 D13 links are listed" bash -c "ls '$M/docs/.@/guide.md' | $GREP -qx sec"
+  check "T3 D13 grep -r does not follow the links" bash -c "! $GREP -rl 'conn) serve' '$M/code/.@/server.go' | $GREP -q '/server.go/fn/'"
+  # D12 format pins (spec 4.7).
+  check "T3 D12 a pinned .txt reads as a log" test -d "$M/code/.@/notes.txt/log/level"
+  check "T3 D12 the pin replaces the .txt doc model" bash -c "! test -e '$M/code/.@/notes.txt/doc'"
+  check "T3 D12 set-format is in .@/.duckeye/bin" test -x "$M/code/.@/.duckeye/bin/set-format"
+  check "T3 D12 .duckeye/config lists the pin" $GREP -qx 'notes.txt log' "$M/code/.@/.duckeye/config"
+  P=$T/pins; mkdir -p "$P"
+  check "T3 D12 set refuses an unknown format (64)" bash -c "cd '$P' && '$B' set -f nosuch:x a.txt; test \$? = 64 && ! test -e .duckeye-formats"
+  check "T3 D12 set writes one line a file" bash -c "cd '$P' && '$B' set -f log a.txt b.txt && test \"\$(cat .duckeye-formats)\" = \"\$(printf 'a.txt log\\nb.txt log')\""
+  check "T3 D12 set replaces an older line" bash -c "cd '$P' && '$B' set -f data:json a.txt && $GREP -qx 'a.txt data:json' .duckeye-formats && test \$($GREP -c '^a.txt ' .duckeye-formats) = 1"
+  check "T3 D12 --list prints the rules" bash -c "cd '$P' && '$B' set --list | $GREP -qx 'b.txt log'"
+  check "T3 D12 --clear of every line deletes the file" bash -c "cd '$P' && '$B' set --clear a.txt b.txt && ! test -e .duckeye-formats"
 fi
 
 # ---------------------------------------------------------------------------------------

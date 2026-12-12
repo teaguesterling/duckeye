@@ -753,14 +753,26 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
   types), the macro casts it: `LIMIT n::INT`. No opt-in for unquoted values: it would put
   argv into SQL, and a cast in the macro does the same job. There is no way to pass NULL
   except leaving a defaulted parameter out.
-- duckeye's own options and the macro's parameters:
-  - Short options (`-t`, `-Z`, `-w`, `-l` ...) are always duckeye's.
-  - A long option that duckeye knows (`--limit`, `--json`, `--tsv` ...) is duckeye's, even
-    if the macro has a parameter of that name.
-  - Everything after `--` belongs to the macro: `get_user_activity -t json -- bob
-    --limit=5` passes `limit:='5'`. A positional value that starts with `-` also goes after
-    `--`.
-  - So `fetch_activity -Z -t json alice` works as Teague wrote it.
+- duckeye's options and the macro's arguments (Teague, 2026-12-12: "all options come first
+  and end before the first positional parameter, with -- explicitly delimiting options and
+  parameters"):
+  - Options come first and are duckeye's. They end at the first positional argument, or at
+    `--`. From there on, every argument belongs to the macro, `--NAME=VALUE` included.
+  - So `get_user_activity bob --kind=authentication` passes `kind:='authentication'`, and
+    `fetch_activity -Z -t json alice` works as Teague wrote it. A name such as `--limit`
+    is duckeye's before the first positional and the macro's after it, so there is no
+    clash to settle.
+  - duckeye knows how many values each of its options takes, so in `-t json alice` the
+    `json` is the value of `-t`, not the first positional. Same for `-w N`, `-l N` and the
+    other options with a value.
+  - An option that duckeye does not know, before the first positional, exits 64 with the
+    usage. It is not passed on to the macro, so a typo in a duckeye option never becomes a
+    macro argument.
+  - A first positional that starts with `-` needs `--` before it: `get_user_activity --
+    -1`. A macro with only named parameters also starts its arguments with `--`:
+    `top_events -t json -- --since=2026-12-01`.
+  - After the options end, `--NAME` always means a named parameter. A positional value
+    that itself starts with `--` cannot be passed; give it by name instead.
 - Scalar macros and functions are listed in `overview.md` only.
 
 #### CLI features this needs (outside the mount)

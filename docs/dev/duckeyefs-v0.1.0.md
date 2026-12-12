@@ -616,7 +616,7 @@ duckeye --replace '.func#serve' - server.go < serve.go          # from stdin
 Open for the design: insert and delete (not only replace), several units in one call, and
 whether `set-format` (4.7) is the first writing verb or this is.
 
-### 4.11 Data with a hierarchy: databases, catalogs and remote sources (proposed, D16 open)
+### 4.11 Data with a hierarchy: databases, catalogs and remote sources (D16; step 1 in beta.2)
 
 Teague, 2026-12-12: "Data should support hierarchical data too: eg a duckdb database, an
 hdf file, a connection to a remote server (mcp or sql) or even a sql file that gets loaded
@@ -801,15 +801,25 @@ DuckDB names are `catalog.schema.object`. The layout follows them:
 5. `--trust FILE`, the same as `duckeyefs trust`.
 6. `--sql 'SELECT ...'` over a source, already a candidate from the data round (round 11).
 
-#### Where it fits (recommended)
+#### Where it fits
 
-Not beta.2, which already holds D11 to D14. In three steps after it:
+Teague, 2026-12-12: "Step 1 in beta.2". Three steps:
 
-1. **Local database files**: `.duckdb` and `.sqlite`, read-only, CLI items 1 and 2, and the
-   layout above. Nothing runs, so no trust.
-2. **Catalog files**: the `+x` and trust gate with a hash, the statement filter, the metadata cache, table
+1. **Local database files, in beta.2**: `.duckdb` and `.sqlite` (and `.db` when it sniffs
+   as one of them), read-only, CLI items 1 and 2, and the layout above. Their default model
+   is `data`. Nothing runs, so no trust. What that means in beta.2:
+   - Attached `(READ_ONLY)` in an in-memory session, with `autoload_known_extensions`
+     off and no `httpfs` loaded, as duckeye runs today. A view whose plan reads a remote
+     path fails with `error.txt` instead of reaching the network. Reading such views is
+     step 3.
+   - Table macros stored in the file are listed in `overview.md` only. Macros as
+     executables, with the argument rule above, come with step 2.
+   - The D13 links apply to schemas.
+   - Tests: a `.duckdb` and a `.sqlite` fixture with two schemas, a view and a macro;
+     `ls`, `stat` and `grep -r .@` stay offline; `data.FMT` matches `duckeye --table`.
+2. **Catalog files, after beta.2**: the `+x` and trust gate with a hash, the statement filter, the metadata cache, table
    macros as executables, CLI items 3 to 5.
-3. **Remote and the rest**: the remote row cap and `--no-remote`, HDF5 once a reader
+3. **Remote and the rest, after beta.2**: the remote row cap and `--no-remote`, HDF5 once a reader
    extension is checked, MCP through duckdb_mcp.
 
 ## 5. Models, file types and formats
@@ -820,6 +830,9 @@ Not beta.2, which already holds D11 to D14. In three steps after it:
 | `ast` | the languages sitting_duck reads (`.rs .py .go .js .ts .c .cpp .java` and others) | `duckeye_core::classes::definitions_sql` | sitting_duck |
 | `log` | `.log` | duck_hunt, `auto` then the line pattern `TIME LEVEL source: message` | duck_hunt |
 | `data` | `.csv`, `.tsv`, `.parquet`, `.pq`, `.json`, `.jsonl`, `.ndjson`, `.yaml`, `.yml`, `.xlsx` | `duckeye_core::data::load_sql`: `read_csv`, `read_parquet`, `read_json`; `read_yaml` for YAML; `read_xlsx` for workbooks | core and json, parquet; yaml; excel |
+
+Beta.2 adds `.duckdb`, `.sqlite` and a `.db` that sniffs as either to the `data` model, read
+with `ATTACH ... (READ_ONLY)` (the sqlite extension for SQLite files). Section 4.11, step 1.
 
 Data notes:
 
@@ -1305,12 +1318,14 @@ Decided (beta.2):
   only; a hash check, a dry-run diff and a reparse; the mount stays read-only unless
   `--write`.
 
-Open (Teague, 2026-12-12):
+Decided (Teague, 2026-12-12):
 
-- **D16 Data with a hierarchy (proposed, after beta.2).** Section 4.11: databases, catalog
-  files and remote sources under `data/`, a two-part gate for catalog files
-  (`+x` on the file and `duckeye --fs trust` with a hash; decided by Teague 2026-12-12),
-  table macros as executables (his argument rule). Waits on his yes to the three steps.
+- **D16 Data with a hierarchy.** Section 4.11: databases, catalog files and remote sources
+  under `data/`, in three steps. Step 1, read-only local `.duckdb` and `.sqlite` files, is
+  in beta.2 ("Step 1 in beta.2"). Step 2, catalog files with a two-part gate (`+x` on the
+  file and `duckeye --fs trust` with a hash) and table macros as executables (his argument
+  rule, duckeye's option loop), comes after beta.2. So does step 3: remote sources, HDF5
+  and MCP.
 
 (The old question on the default of `--bin` went away when `dynamic/` became listed under
 both options.)

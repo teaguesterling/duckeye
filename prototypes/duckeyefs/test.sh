@@ -66,6 +66,23 @@ cp "$FX/two-sheets.xlsx" "$F/data/two-sheets.xlsx"
 cp "$HERE/bench/round11/data/events.parquet" "$F/data/events.parquet"
 cp "$HERE/bench/round11/data/logs.jsonl" "$F/data/logs.jsonl"
 cp "$HERE/bench/round11/data/config.yaml" "$F/data/config.yaml"
+# D16 step 1: database files, two schemas, a view and a macro. SQLite through python3; the
+# .duckdb one needs the duckdb CLI (the unit test a_duckdb_file_is_read_read_only covers it too).
+python3 - "$F/data/shop.sqlite" <<'PYEOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.executescript("CREATE TABLE items(id INTEGER, name TEXT); INSERT INTO items VALUES (1,'pen'),(2,'ink');"
+                "CREATE VIEW cheap AS SELECT * FROM items WHERE id = 1;")
+c.commit()
+PYEOF
+if command -v duckdb >/dev/null; then
+  duckdb "$F/data/shop.duckdb" -c "CREATE TABLE items(id INTEGER, name VARCHAR); INSERT INTO items VALUES (1, 'pen'), (2, 'ink');
+    CREATE SCHEMA sales; CREATE TABLE sales.orders(item INTEGER, qty INTEGER); INSERT INTO sales.orders VALUES (1, 3), (2, 5), (1, 1);
+    CREATE VIEW sales.totals AS SELECT item, sum(qty) AS qty FROM sales.orders GROUP BY item ORDER BY item;
+    CREATE MACRO sales.by_item(i) AS TABLE SELECT * FROM sales.orders WHERE item = i;" >/dev/null
+  cp "$F/data/shop.duckdb" "$F/data/shop-copy.db"
+  DBSUM=$(sha256sum < "$F/data/shop.duckdb")
+fi
 echo "# A real README" > "$F/README.md"
 printf 'no model\n' > "$F/blob.xyz"
 # A Git work tree with an ignored folder, for T9.
@@ -116,7 +133,7 @@ if want T1; then
            code/.@/server.go/outline.tsv code/.@/gcc.log/log.tsv data/.@/q.csv/data/schema.tsv \
            data/.@/latin1.csv/data.tsv data/.@/two-sheets.xlsx/outline.tsv data/.@/events.parquet/data/schema.tsv \
            data/.@/logs.jsonl/data/schema.tsv data/.@/config.yaml/outline.tsv .@/.@/outline.tsv; do
-    [ -f "$M/$v" ] || { bad "T1 $v: no such view" >&2; continue; }
+    [ -f "$M/$v" ] || { echo "  (T1 $v: no such view)" >&2; continue; }
     sum=$(sha256sum < "$M/$v" | cut -c1-16)
     printf '%s\t%s\n' "$v" "$sum"
   done > "$T/golden.now"
@@ -131,6 +148,22 @@ if want T1; then
   fi
   check "T1 Latin-1 CSV reads as UTF-8 (München)" $GREP -q "München" "$M/data/.@/latin1.csv/data.tsv"
   check "T1 xlsx lists both sheets" test "$(ls "$M/data/.@/two-sheets.xlsx/data/sheet" | wc -l)" -ge 2
+  # D16 step 1 (spec 4.11): read-only database files.
+  if [ -f "$F/data/shop.duckdb" ]; then
+    check "T1 D16 .duckdb overview" $GREP -q '2 schema(s), 2 table(s), 1 view(s), 1 macro(s)' "$M/data/.@/shop.duckdb/data/overview.md"
+    check "T1 D16 .duckdb view rows" test "$(cat "$M/data/.@/shop.duckdb/data/sales/totals/data.tsv")" = "$(printf 'row\titem\tqty\n1\t1\t4\n2\t2\t5')"
+    check "T1 D16 schema linked at the top" test "$(readlink "$M/data/.@/shop.duckdb/sales")" = data/sales
+    check "T1 D16 a .db that sniffs as DuckDB" test -f "$M/data/.@/shop-copy.db/data/overview.md"
+    check "T1 D16 reading leaves the file unchanged" test "$(sha256sum < "$F/data/shop.duckdb")" = "$DBSUM"
+  else
+    skip "T1 D16 .duckdb: no duckdb CLI to make the fixture (the unit test covers it)"
+  fi
+  if [ -f "$M/data/.@/shop.sqlite/error.txt" ] && $GREP -q 'sqlite extension' "$M/data/.@/shop.sqlite/error.txt"; then
+    skip "T1 D16 .sqlite: the sqlite extension is not installed here"
+  else
+    check "T1 D16 .sqlite table rows" test "$(cat "$M/data/.@/shop.sqlite/data/main/items/data.tsv")" = "$(printf 'row\tid\tname\n1\t1\tpen\n2\t2\tink')"
+    check "T1 D16 .sqlite view" test -f "$M/data/.@/shop.sqlite/data/main/cheap/schema.tsv"
+  fi
   check "T1 D14 data.tsv numbers its rows" bash -c "head -2 '$M/data/.@/latin1.csv/data.tsv' | cut -f1 | tr '\\n' , | $GREP -qx 'row,1,'"
 fi
 

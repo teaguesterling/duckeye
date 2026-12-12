@@ -59,6 +59,9 @@ enum Data {
     Json,
     Yaml,
     Xlsx,
+    /// D16 step 1 (spec 4.11): a database file, attached read-only.
+    Duckdb,
+    Sqlite,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -98,6 +101,9 @@ fn model_of(name: &str) -> Option<Model> {
         (".yaml", Data::Yaml),
         (".yml", Data::Yaml),
         (".xlsx", Data::Xlsx),
+        (".duckdb", Data::Duckdb),
+        (".sqlite", Data::Sqlite),
+        (".sqlite3", Data::Sqlite),
     ] {
         if l.ends_with(ext) {
             return Some(Model::Data(d));
@@ -136,7 +142,9 @@ fn model_of_fmt(v: &str) -> Result<Model, String> {
             "json" | "jsonl" | "ndjson" => Ok(Model::Data(Data::Json)),
             "yaml" | "yml" => Ok(Model::Data(Data::Yaml)),
             "xlsx" => Ok(Model::Data(Data::Xlsx)),
-            _ => Err(format!("data:{sub}: duckeyefs reads data as csv, tsv, parquet, json, jsonl, yaml or xlsx")),
+            "duckdb" => Ok(Model::Data(Data::Duckdb)),
+            "sqlite" | "sqlite3" => Ok(Model::Data(Data::Sqlite)),
+            _ => Err(format!("data:{sub}: duckeyefs reads data as csv, tsv, parquet, json, jsonl, yaml, xlsx, duckdb or sqlite")),
         },
         "ast" => {
             if sub.is_empty() {
@@ -214,7 +222,23 @@ fn model_for(root: &Path, rel: &Path) -> Option<Result<Model, String>> {
     }
     match pin_of(root, rel) {
         Some(v) => Some(model_of_fmt(&v).map_err(|e| format!("pinned in {PIN_FILE}: {e}"))),
+        None if name.to_ascii_lowercase().ends_with(".db") => db_kind(&root.join(rel)).map(|d| Ok(Model::Data(d))),
         None => model_of(&name).map(Ok),
+    }
+}
+
+/// A `.db` file is data when its first bytes say SQLite or DuckDB (spec 4.11); otherwise it
+/// has no companion.
+fn db_kind(abs: &Path) -> Option<Data> {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    fs::File::open(abs).ok()?.read_exact(&mut b).ok()?;
+    if &b == b"SQLite format 3\0" {
+        Some(Data::Sqlite)
+    } else if &b[8..12] == b"DUCK" {
+        Some(Data::Duckdb)
+    } else {
+        None
     }
 }
 
@@ -281,6 +305,8 @@ struct Comp {
     links: BTreeMap<String, String>,
     /// D12: the pin this companion was built with, so a changed pin rebuilds it.
     pin: Option<String>,
+    /// D16: a database file's ATTACH options (`READ_ONLY` or `TYPE sqlite, READ_ONLY`).
+    attach: Option<String>,
 }
 
 impl Comp {
@@ -299,10 +325,15 @@ impl Comp {
             src: src.to_string(),
             links: BTreeMap::new(),
             pin: None,
+            attach: None,
         }
     }
     fn unit_path(&self, i: usize) -> String {
         let u = &self.units[i];
+        // D16: a database's schemas and objects sit straight under data/ (data/SCHEMA/OBJECT).
+        if u.kind == "schema" || u.kind == "object" {
+            return format!("{}/{}", self.model, u.key);
+        }
         format!("{}/{}/{}", self.model, u.kind, u.key)
     }
     fn is_dir(&self, p: &str) -> bool {
@@ -1242,6 +1273,7 @@ fn data_from(d: Data, path: &str) -> Result<(String, Vec<(String, String)>), Str
             let f = stand_in("yaml", path)?;
             (format!("read_json({}, format = 'newline_delimited')", lit(&f[0].1)), vec![])
         }
+        Data::Duckdb | Data::Sqlite => return Err("a database file has no single table".into()),
         Data::Xlsx => {
             let f = stand_in("xlsx", path)?;
             let sheets: Vec<(String, String)> = f.iter().map(|(n, p)| (n.clone(), format!("read_csv({})", lit(p)))).collect();
@@ -1250,7 +1282,165 @@ fn data_from(d: Data, path: &str) -> Result<(String, Vec<(String, String)>), Str
     })
 }
 
+/// A SQL identifier, quoted.
+fn ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// D16 step 1 (spec 4.11): a `.duckdb` or `.sqlite` file, attached read-only with no
+/// extension autoloaded, so listing it runs nothing and reaches no network. Each table and
+/// view is a folder `data/SCHEMA/OBJECT/` with the views of a data file; `data/overview.md`
+/// lists the catalog. Table macros are listed only (executables come with catalog files).
+fn build_db(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
+    let mut c = Comp::new("data", path);
+    let opts = if d == Data::Sqlite { "TYPE sqlite, READ_ONLY" } else { "READ_ONLY" };
+    let (_, auto) = query(db, "SELECT current_setting('autoload_known_extensions')::VARCHAR").unwrap_or_default();
+    let auto = auto.first().and_then(|r| r[0].clone()).unwrap_or_else(|| "true".into());
+    let _ = db.execute_batch("SET autoload_known_extensions = false; DETACH DATABASE IF EXISTS dkf_src;");
+    if d == Data::Sqlite {
+        db.execute_batch("LOAD sqlite").map_err(|e| format!("reading a SQLite file needs the sqlite extension (INSTALL sqlite): {}", es(e)))?;
+    }
+    let res = db.execute_batch(&format!("ATTACH {} AS dkf_src ({opts})", lit(path))).map_err(es).and_then(|_| db_views(db, &mut c, d));
+    let _ = db.execute_batch(&format!("DETACH DATABASE IF EXISTS dkf_src; SET autoload_known_extensions = {auto};"));
+    res?;
+    c.attach = Some(opts.into());
+    let rows = outline_rows(&c, &file_name(path));
+    put_outline(&mut c, &rows);
+    Ok(c)
+}
+
+fn db_views(db: &Connection, c: &mut Comp, d: Data) -> Result<(), String> {
+    let (_, objs) = query(
+        db,
+        "SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END, coalesce(TABLE_COMMENT, '') \
+FROM information_schema.tables WHERE table_catalog = 'dkf_src' ORDER BY 1, 2",
+    )?;
+    let (_, macros) = if d == Data::Duckdb {
+        query(
+            db,
+            "SELECT schema_name, function_name, function_type, coalesce(array_to_string(parameters, ', '), ''), coalesce(comment, '') \
+FROM duckdb_functions() WHERE database_name = 'dkf_src' AND function_type IN ('macro', 'table_macro') ORDER BY 1, 2",
+        )?
+    } else {
+        (vec![], vec![])
+    };
+    let mut schemas: Vec<String> = objs.iter().chain(macros.iter()).map(|r| r[0].clone().unwrap_or_default()).collect();
+    schemas.dedup();
+    schemas.sort();
+    schemas.dedup();
+    let kind = if d == Data::Sqlite { "SQLite" } else { "DuckDB" };
+    let nt = objs.iter().filter(|r| r[2].as_deref() == Some("table")).count();
+    let mut ov = format!(
+        "# {}\n\n{kind} database, read only. {} schema(s), {nt} table(s), {} view(s), {} macro(s).\n",
+        file_name(&c.src),
+        schemas.len(),
+        objs.len() - nt,
+        macros.len()
+    );
+    for sch in &schemas {
+        c.units.push(Unit {
+            kind: "schema",
+            key: pct(sch),
+            okind: "schema".into(),
+            level: 1,
+            name: sch.clone(),
+            start: None,
+            end: None,
+            words: None,
+            parent: None,
+            listed: true,
+        });
+        let si = c.units.len() - 1;
+        ov += &format!("\n## {sch}\n\n| object | kind | rows | columns | comment |\n|---|---|---|---|---|\n");
+        for o in objs.iter().filter(|r| r[0].as_deref() == Some(sch.as_str())) {
+            let name = o[1].clone().unwrap_or_default();
+            let okind = o[2].clone().unwrap_or_default();
+            let comment = o[3].clone().unwrap_or_default();
+            let pre = format!("data/{}/{}", pct(sch), pct(&name));
+            let from = format!("dkf_src.{}.{}", ident(sch), ident(&name));
+            let (ncols, nrows) = match db_object(db, c, &pre, &from) {
+                Ok(n) => (n.0.to_string(), n.1.to_string()),
+                Err(e) => {
+                    c.files.insert(format!("{pre}/error.txt"), format!("{e}\n").into_bytes());
+                    ("?".into(), "?".into())
+                }
+            };
+            let rows_txt = if okind == "table" { nrows.clone() } else { "-".into() };
+            ov += &format!("| {} | {okind} | {rows_txt} | {ncols} | {} |\n", md_cell(&name), md_cell(&comment));
+            c.units.push(Unit {
+                kind: "object",
+                key: format!("{}/{}", pct(sch), pct(&name)),
+                okind,
+                level: 2,
+                name,
+                start: None,
+                end: None,
+                words: nrows.parse().ok(),
+                parent: Some(si),
+                listed: true,
+            });
+        }
+        let ms: Vec<&Vec<Option<String>>> = macros.iter().filter(|r| r[0].as_deref() == Some(sch.as_str())).collect();
+        if !ms.is_empty() {
+            ov += "\nMacros (listed only; running them comes with catalog files):\n\n| macro | kind | parameters | comment |\n|---|---|---|---|\n";
+            for m in ms {
+                ov += &format!(
+                    "| {} | {} | {} | {} |\n",
+                    md_cell(m[1].as_deref().unwrap_or("")),
+                    m[2].as_deref().unwrap_or("").replace('_', " "),
+                    md_cell(m[3].as_deref().unwrap_or("")),
+                    md_cell(m[4].as_deref().unwrap_or(""))
+                );
+            }
+        }
+        // D13: each schema is linked at the companion's top, unless the name is reserved.
+        let key = pct(sch);
+        if !RESERVED_TOP.contains(&key.as_str()) {
+            c.links.insert(key.clone(), format!("data/{key}"));
+        }
+    }
+    c.files.insert("data/overview.md".into(), ov.into_bytes());
+    Ok(())
+}
+
+/// One table or view of a database: `PRE/schema.tsv`, `profile.json`, `data.tsv` (and the
+/// hidden `.csv .md .json`), `col/NAME`. Returns the column and row counts.
+fn db_object(db: &Connection, c: &mut Comp, pre: &str, from: &str) -> Result<(usize, usize), String> {
+    let (_, schema) = query(db, &format!("SELECT column_name, column_type, \"null\" FROM (DESCRIBE {from})"))?;
+    put_table(c, &format!("{pre}/schema"), &strs(&["column", "type", "null"]), &schema, false, false);
+    let cols: Vec<String> = schema.iter().map(|r| r[0].clone().unwrap_or_default()).collect();
+    let (_, rows) = query(db, &format!("SELECT COLUMNS(*)::VARCHAR FROM {from}"))?;
+    let (_, prof) = query(db, &format!("SELECT coalesce(json_group_array(to_json(t)), '[]')::VARCHAR FROM (SUMMARIZE {from}) t"))?;
+    c.files.insert(format!("{pre}/profile.json"), format!("{}\n", prof.first().and_then(|r| r[0].clone()).unwrap_or_else(|| "[]".into())).into_bytes());
+    let (ncols, nrows) = numbered_rows(&cols, &rows);
+    c.files.insert(format!("{pre}/data.tsv"), render_tsv(&ncols, &nrows).into_bytes());
+    c.hidden.insert(format!("{pre}/data.csv"), render_csv(&ncols, &nrows).into_bytes());
+    c.hidden.insert(format!("{pre}/data.md"), render_md(&ncols, &nrows).into_bytes());
+    c.hidden.insert(format!("{pre}/data.json"), render_jsonl(&ncols, &nrows).into_bytes());
+    for (j, col) in cols.iter().enumerate() {
+        let p = format!("{pre}/col/{}", pct(col));
+        let mut bare = String::new();
+        let mut tsv = String::from("row\tvalue\n");
+        for (n, r) in rows.iter().enumerate() {
+            let v = r[j].as_deref().unwrap_or("");
+            bare += &format!("{}\n", tsv_cell(v));
+            tsv += &format!("{}\t{}\n", n + 1, tsv_cell(v));
+        }
+        c.files.insert(p.clone(), bare.into_bytes());
+        c.hidden.insert(format!("{p}.tsv"), tsv.into_bytes());
+    }
+    let unit = Some(c.units.len());
+    for (n, r) in rows.iter().enumerate() {
+        let cells: Vec<String> = r.iter().map(|v| v.clone().unwrap_or_default()).collect();
+        c.blocks.push(Block { unit, start: Some(n as i64 + 1), end: Some(n as i64 + 1), text: cells.join(" "), cells });
+    }
+    Ok((cols.len(), rows.len()))
+}
+
 fn build_data(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
+    if matches!(d, Data::Duckdb | Data::Sqlite) {
+        return build_db(db, d, path);
+    }
     let mut c = Comp::new("data", path);
     let (mut from, sheets) = data_from(d, path)?;
     let mut load = db.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE dkf_data AS SELECT * FROM {from}"));
@@ -1427,10 +1617,15 @@ The `unit` column is the path to read.\n";
         "doc" => s += "- `doc.md`: the whole document as markdown.\n",
         "log" => s += "- `log.tsv` (also `.json`; `log.md` gives counts): one row per entry: file line time level source message. \
 Stack lines are joined to their entry with ` | `.\n",
+        "data" if c.attach.is_some() => {
+            s += "- `data/overview.md`: the schemas, their tables and views (row counts for tables), and the macros.\n\
+- `data/SCHEMA/OBJECT/`: one folder a table or view: `schema.tsv`, `profile.json` (SUMMARIZE, one object a column), \
+`data.tsv` (also `.csv`, `.json`, `.md`) and `col/NAME`. Each schema is also linked at this folder's top.\n";
+        }
         "data" => s += &format!("- `data.tsv` (also `.csv`, `.json`, `.md`): all {} rows.\n", c.blocks.len()),
         _ => {}
     }
-    for (k, n) in kind_counts(c) {
+    for (k, n) in kind_counts(c).into_iter().filter(|(k, _)| *k != "schema" && *k != "object") {
         let mean = KIND_MEANS.iter().find(|(a, _)| *a == k).map(|(_, b)| *b).unwrap_or("");
         let ex = examples(c, k, 3).iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ");
         s += &format!("- `{m}/{k}/` ({n}): {mean}. For example {ex}.\n");
@@ -1461,6 +1656,9 @@ it (case ignored). Several matches give a list of paths. `MODEL/KEY` with no kin
             "`ast/KIND/KEY` gives the code with file line numbers; `KEY.md` a header and fenced code; `KEY.json` one row; \
 `KEY{src_ext}` the bare code.\n"
         ),
+        "data" if c.attach.is_some() => s += "`data/SCHEMA/OBJECT/col/NAME` is one value a line; `NAME.tsv` adds the row number. \
+A `/` in a name is `%2F`. Tables: `.tsv`, `.csv`, `.md`, `.json`. The file is attached read-only and no extension is loaded for it, so a \
+view that reads a remote path gives `error.txt` instead.\n",
         "data" => s += "`data/col/NAME` is one value a line; `NAME.tsv` adds the row number; `NAME.json` is JSON Lines. A `/` in a name \
 is `%2F`. Tables: `.tsv`, `.csv`, `.md`, `.json`.\n",
         _ => s += "Tables: `.tsv`, `.json`.\n",
@@ -1509,14 +1707,19 @@ with `.`, `#` or `[`), `kind:K`, `name:GLOB`, `in:KEY`, `lines:A-B`, `level:L`, 
             "doc" => "`blocks`, `sections`, `code`, `tables`, `links` and one view per table (panduck)",
             "ast" => "`ast` (read_ast), `outline`, `fn`, `type`, `var`, `mod`",
             "log" => "`log` (the log.tsv rows)",
+            _ if c.attach.is_some() => "the database's own schemas, tables and views, read only",
             _ => "`data` (the rows, typed), `schema`, `outline`, and one view per sheet",
         };
-        s += &format!("- `bin/duckdb [-c SQL]`: DuckDB with this file as database `f`, already in use: {views}. Example: `bin/duckdb -c 'FROM outline LIMIT 5'`.\n");
+        let ex = if c.attach.is_some() { "SHOW ALL TABLES" } else { "FROM outline LIMIT 5" };
+        s += &format!("- `bin/duckdb [-c SQL]`: DuckDB with this file as database `f`, already in use: {views}. Example: `bin/duckdb -c '{ex}'`.\n");
     }
     c.files.insert("README.md".into(), s.into_bytes());
     // The model folder's own README.md.
     if c.files.keys().any(|k| k.starts_with(&format!("{m}/"))) {
         let mut r = format!("# {m}/ of `{name}`\n\n");
+        if c.attach.is_some() {
+            r += "Read `overview.md` first. One folder a schema; in it, one folder a table or view.\n\n";
+        }
         for (k, n) in kind_counts(c) {
             let ex = examples(c, k, 3).iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ");
             r += &format!("- `{k}/` ({n}): {ex}\n");
@@ -1524,7 +1727,7 @@ with `.`, `#` or `[`), `kind:K`, `name:GLOB`, `in:KEY`, `lines:A-B`, `level:L`, 
         for f in c.files.keys().filter(|k| k.starts_with(&format!("{m}/")) && k.matches('/').count() == 1) {
             r += &format!("- `{f}`\n");
         }
-        if m == "data" {
+        if m == "data" && c.attach.is_none() {
             r += &format!("\n{} rows, {} columns. First columns:\n\n", c.blocks.len(), c.cols.len());
             if let Some(schema) = c.files.get("data/schema.tsv") {
                 for l in String::from_utf8_lossy(schema).lines().skip(1).take(5) {
@@ -1585,6 +1788,7 @@ CREATE VIEW var AS FROM outline WHERE unit LIKE 'ast/var/%'; CREATE VIEW mod AS 
             lang.unwrap_or("")
         ),
         "log" => "ATTACH ':memory:' AS f; USE f; CREATE VIEW log AS SELECT * FROM read_csv('$C/log.tsv', delim = '\\t', header = true, quote = '', escape = '');".into(),
+        _ if c.attach.is_some() => format!("ATTACH {s} AS f ({}); USE f;", c.attach.as_deref().unwrap_or("READ_ONLY")),
         _ => {
             let mut v = format!("ATTACH ':memory:' AS f; USE f; CREATE VIEW data AS SELECT * FROM {}; CREATE VIEW schema AS SELECT * FROM (DESCRIBE data); {outline}", c.from);
             for (n, f) in &c.sheets {
@@ -1693,7 +1897,9 @@ fn resolve(c: &Comp, kind: Option<&str>, key: &str) -> Vec<usize> {
         return exact;
     }
     let tail = format!(".{key}");
-    let suf: Vec<usize> = pool.iter().copied().filter(|&i| c.units[i].key.ends_with(&tail)).collect();
+    // A database object's key is SCHEMA/OBJECT, so `items` finds `main/items` (D16).
+    let slash = format!("/{key}");
+    let suf: Vec<usize> = pool.iter().copied().filter(|&i| c.units[i].key.ends_with(&tail) || c.units[i].key.ends_with(&slash)).collect();
     if !suf.is_empty() {
         return suf;
     }
@@ -1744,7 +1950,8 @@ fn run_terms(c: &Comp, t: &Terms, cli: &str) -> Result<Res, String> {
     if (t.level.is_some() || t.source.is_some()) && c.model != "log" {
         return Err("level: and source: are for logs.\n".into());
     }
-    let data = c.model == "data";
+    // `in:` names a column in a data file, and a schema or table in a database (D16).
+    let data = c.model == "data" && c.attach.is_none();
     let anchor = match &t.inkey {
         Some(k) if !data => {
             let r = resolve(c, None, k);
@@ -1825,6 +2032,40 @@ fn range(a: Option<i64>, z: Option<i64>) -> String {
 }
 
 /// The header line of a hit, without the colon.
+/// D16: hits in a database: rows of different tables, so each line is `OBJECT:ROW` and the
+/// row's cells, as grep prints a file and a line.
+fn render_db(c: &Comp, hits: &[Hit]) -> BTreeMap<&'static str, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let file = file_name(&c.src);
+    let path = |h: &Hit| h.unit.map(|i| c.unit_path(i)).unwrap_or_default();
+    let rows: Vec<&Hit> = hits.iter().filter(|h| !h.cells.is_empty()).collect();
+    let units: Vec<usize> = hits.iter().filter(|h| h.cells.is_empty()).filter_map(|h| h.unit).collect();
+    let mut text = String::new();
+    let mut md = String::new();
+    let mut js = String::new();
+    for h in &rows {
+        let at = format!("{}:{}", path(h), h.start.unwrap_or(0));
+        text += &format!("{at}\t{}\n", h.cells.iter().map(|x| tsv_cell(x)).collect::<Vec<_>>().join("\t"));
+        md += &format!("- `{at}`: {}\n", md_cell(&h.cells.join(" | ")));
+        js += &format!(
+            "{{\"unit\":{},\"row\":{},\"cells\":[{}]}}\n",
+            json_str(&path(h)),
+            h.start.unwrap_or(0),
+            h.cells.iter().map(|x| json_str(x)).collect::<Vec<_>>().join(",")
+        );
+    }
+    for &i in &units {
+        text += &format!("{}\n", c.unit_path(i));
+    }
+    let none = text.is_empty();
+    out.insert("hits", if none { b"no matches\n".to_vec() } else { text.into_bytes() });
+    out.insert("hits.md", if md.is_empty() { b"no matches\n".to_vec() } else { md.into_bytes() });
+    out.insert("hits.json", js.into_bytes());
+    let urows: Rows = units.iter().map(|&i| outline_row(c, i, &file)).collect();
+    out.insert("units.tsv", render_tsv(&strs(&OUTLINE_COLS), &urows).into_bytes());
+    out
+}
+
 fn hit_head(c: &Comp, h: &Hit) -> String {
     match c.model {
         "log" => format!("log{}", range(h.start, h.end)),
@@ -1865,6 +2106,9 @@ fn hit_text(c: &Comp, h: &Hit) -> String {
 
 /// A single data file's result: hits as a TSV table with a `row` column.
 fn render_data(c: &Comp, hits: &[Hit]) -> BTreeMap<&'static str, Vec<u8>> {
+    if c.attach.is_some() {
+        return render_db(c, hits);
+    }
     let mut out = BTreeMap::new();
     let mut cols = vec!["row".to_string()];
     cols.extend(c.cols.iter().cloned());
@@ -3432,5 +3676,48 @@ mod tests {
         for (k, _) in KIND_MEANS {
             assert!(LINK_KINDS.contains(&k), "kind {k} is missing from LINK_KINDS");
         }
+    }
+
+    /// D16 step 1 (spec 4.11): a .duckdb file with two schemas, a view and a macro.
+    #[test]
+    fn a_duckdb_file_is_read_read_only() {
+        let dir = std::env::temp_dir().join(format!("dkf-db-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("shop.duckdb");
+        let _ = fs::remove_file(&f);
+        {
+            let w = Connection::open(&f).unwrap();
+            w.execute_batch(
+                "CREATE TABLE items(id INTEGER, name VARCHAR); INSERT INTO items VALUES (1, 'pen'), (2, 'ink');
+                 COMMENT ON TABLE items IS 'what we sell';
+                 CREATE SCHEMA sales; CREATE TABLE sales.orders(item INTEGER, qty INTEGER); INSERT INTO sales.orders VALUES (1, 3), (2, 5), (1, 1);
+                 CREATE VIEW sales.totals AS SELECT item, sum(qty) AS qty FROM sales.orders GROUP BY item ORDER BY item;
+                 CREATE MACRO sales.by_item(i) AS TABLE SELECT * FROM sales.orders WHERE item = i;",
+            )
+            .unwrap();
+        }
+        let before = fs::read(&f).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        let _ = db.execute_batch("LOAD json;");
+        let p = f.to_string_lossy().to_string();
+        let c = build_db(&db, Data::Duckdb, &p).unwrap();
+        let get = |k: &str| String::from_utf8(c.files.get(k).cloned().unwrap_or_else(|| panic!("no {k}: {:?}", c.files.keys().collect::<Vec<_>>()))).unwrap();
+        assert_eq!(get("data/main/items/data.tsv"), "row\tid\tname\n1\t1\tpen\n2\t2\tink\n");
+        assert_eq!(get("data/sales/totals/data.tsv"), "row\titem\tqty\n1\t1\t4\n2\t2\t5\n");
+        assert_eq!(get("data/sales/orders/col/qty"), "3\n5\n1\n");
+        assert!(get("data/main/items/schema.tsv").contains("name\tVARCHAR"));
+        assert!(get("data/main/items/profile.json").starts_with("[{"));
+        let ov = get("data/overview.md");
+        assert!(ov.contains("2 schema(s), 2 table(s), 1 view(s), 1 macro(s)"), "{ov}");
+        assert!(ov.contains("| items | table | 2 | 2 | what we sell |"), "{ov}");
+        assert!(ov.contains("| by_item | table macro | i |"), "{ov}");
+        assert_eq!(c.links.get("sales").map(String::as_str), Some("data/sales"));
+        assert!(get("outline.tsv").contains("data/sales/totals"));
+        // Nothing stays attached, and the file is unchanged.
+        let (_, att) = query(&db, "SELECT count(*)::VARCHAR FROM duckdb_databases() WHERE database_name = 'dkf_src'").unwrap();
+        assert_eq!(att[0][0].as_deref(), Some("0"));
+        assert_eq!(fs::read(&f).unwrap(), before);
+        assert_eq!(db_kind(&f), Some(Data::Duckdb));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

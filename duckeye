@@ -435,6 +435,90 @@ SELECT CASE WHEN element_type IN ('bold', 'text') OR (element_type = 'code' AND 
 FROM b ORDER BY t_first, f_first, e, part;
 EOF
 
+# The duck_blocks -> node projection: one row per node, plus the `document` root. -Q runs it
+# into sitting_duck's node schema; rel names any table or view with duck_block columns,
+# one block a row, in document order. Core SQL only, linear in rows.
+#
+# KEY RULE (domains design K1), the unit's duckeyefs path `domain/kind/KEY`:
+#   root            `domain`
+#   heading         sec/KEY. KEY is its id, else its title slugged (lower case, `-` for each
+#                   run of other characters, 48 characters, else `section`). A KEY used by two
+#                   headings takes its parent heading's KEY in front, joined with `.`.
+#   code block      code/SEC, the key of its section (the last heading before it), else `_top`
+#   table block     table/NAME, the nearest heading's id or slug, else table-N (N-th table)
+#   inline element  inline/TYPE/SEC
+#   any other       TYPE/SEC (paragraph/SEC, list_item/SEC, ...)
+# A second node with the same path takes `~2`, the third `~3`; a second table NAME takes `-2`.
+# `/` is %2F and `%` is %25 inside a KEY.
+# NOT stable across edits: any ~N, -N or table-N is a count in document order (stability for
+# ordinal keys is open). A section key is stable until its title, or a clashing title, changes.
+# Where this macro lives long-term (duckeye, sitting_duck or duck_block_utils) is open (O2).
+IFS= read -r -d '' DUCKEYE_SQL_NODES <<'EOF' || :
+CREATE OR REPLACE MACRO duckeye_doc_nodes(rel, src_file, dom := 'doc') AS TABLE
+WITH RECURSIVE
+b AS (SELECT row_number() OVER () AS ord, t.level AS lvl, t.element_type AS ty, t.kind AS knd,
+             coalesce(t.content, '') AS nm, t.attributes AS atr FROM query_table(rel) t),
+n AS (SELECT 1 AS node_id, 0 AS ord, (SELECT min(lvl) FROM b) - 1 AS lvl, 'document' AS ty, '' AS nm
+      UNION ALL SELECT ord + 1, ord, lvl, ty, nm FROM b),
+-- Each node's parent (the last node before it at a lower level) and the end of its span (the
+-- first node after it at the same level or above), one windowed pass per distinct level:
+-- correlated subqueries per node were quadratic.
+lv AS (SELECT DISTINCT lvl AS l FROM n),
+x AS (SELECT n.node_id, n.ord, n.lvl, lv.l,
+        max(CASE WHEN n.lvl < lv.l THEN n.node_id END) OVER (PARTITION BY lv.l ORDER BY n.ord
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS parent_id,
+        min(CASE WHEN n.lvl <= lv.l THEN n.ord END) OVER (PARTITION BY lv.l ORDER BY n.ord
+            ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS nxt
+      FROM n, lv),
+e AS (SELECT node_id, ord, lvl, parent_id, coalesce(nxt, (SELECT max(ord) + 1 FROM n)) AS e
+      FROM x WHERE l = lvl),
+-- Children are the nodes one level down whose parent this is.
+c AS (SELECT k.parent_id, count(*) AS n FROM e k JOIN e p ON p.node_id = k.parent_id
+      WHERE k.lvl = p.lvl + 1 GROUP BY k.parent_id),
+-- Headings are flat in the block tree: their nesting is heading_level.
+h AS (SELECT ord, coalesce(try_cast(atr['heading_level'] AS INTEGER), lvl) AS hl,
+        replace(replace(coalesce(nullif(atr['id'], ''),
+          nullif(trim(left(trim(regexp_replace(lower(nm), '[^\p{L}\p{N}]+', '-', 'g'), '-'), 48), '-'), ''),
+          'section'), '%', '%25'), '/', '%2F') AS slug
+      FROM b WHERE ty = 'heading' AND knd = 'block'),
+hx AS (SELECT h.ord, h.hl, h.slug, p.l,
+         max(CASE WHEN h.hl < p.l THEN h.ord END) OVER (PARTITION BY p.l ORDER BY h.ord
+             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS up
+       FROM h, (SELECT DISTINCT hl AS l FROM h) p),
+hp AS (SELECT ord, slug, up, count(*) OVER (PARTITION BY slug) AS uses FROM hx WHERE l = hl),
+hk(ord, k) AS (
+  SELECT ord, slug FROM hp WHERE up IS NULL OR uses = 1
+  UNION ALL
+  SELECT hp.ord, hk.k || '.' || hp.slug FROM hk JOIN hp ON hp.up = hk.ord WHERE hp.uses > 1),
+secs AS (SELECT ord, ty, knd,
+         max(CASE WHEN ty = 'heading' AND knd = 'block' THEN ord END) OVER (ORDER BY ord
+             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS sec
+       FROM b),
+p AS (SELECT s.ord, s.ty, s.knd,
+        CASE WHEN s.knd = 'inline' THEN 'inline/' || s.ty
+             WHEN s.ty = 'heading' THEN 'sec' ELSE s.ty END AS folder,
+        CASE WHEN s.ty = 'table' AND s.knd = 'block'
+             THEN coalesce(h.slug, 'table-' || count(*) FILTER (WHERE s.ty = 'table' AND s.knd = 'block')
+                  OVER (ORDER BY s.ord ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+             ELSE coalesce(hk.k, '_top') END AS base
+      FROM secs s LEFT JOIN hk ON hk.ord = s.sec LEFT JOIN h ON h.ord = s.sec),
+q AS (SELECT ord, folder, base, ty, knd,
+        row_number() OVER (PARTITION BY folder, base ORDER BY ord) AS dup FROM p),
+keys AS (SELECT ord, dom || '/' || folder || '/' || base || CASE WHEN dup = 1 THEN ''
+           WHEN folder = 'table' THEN '-' || dup ELSE '~' || dup END AS k FROM q)
+SELECT e.node_id::BIGINT AS node_id, n.ty::VARCHAR AS type, n.nm::VARCHAR AS name,
+       src_file::VARCHAR AS file_path, 'duck_block'::VARCHAR AS language,
+       e.parent_id::BIGINT AS parent_id, e.lvl::UINTEGER AS depth,
+       (row_number() OVER (PARTITION BY e.parent_id ORDER BY e.ord) - 1)::INTEGER AS sibling_index,
+       coalesce(c.n, 0)::UINTEGER AS children_count,
+       (e.e - e.ord - 1)::UINTEGER AS descendant_count, n.nm::VARCHAR AS peek,
+       dom::VARCHAR AS domain, src_file::VARCHAR AS file,
+       coalesce(keys.k, dom)::VARCHAR AS key
+FROM n JOIN e ON e.node_id = n.node_id
+LEFT JOIN c ON c.parent_id = n.node_id
+LEFT JOIN keys ON keys.ord = n.ord;
+EOF
+
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
 # planned duckdb-wasm app) ships THIS text rather than a copy of it. Each group says what
 # it needs, because DuckDB binds a macro when it is created: a host loads those extensions
@@ -451,6 +535,7 @@ emit_sql() {
   printf -- '-- group: blocks\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_BLOCKS"
   printf -- '-- group: toc\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_TOC"
   printf -- '-- group: notes\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_NOTES"
+  printf -- '-- group: nodes\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_NODES"
   printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_FAMILY"
 }
 
@@ -2408,7 +2493,7 @@ doc_select() {
   # `heading#alpha` and `heading#week-one` all match, and neither key is matched
   # loosely -- `heading#install` and `heading#INSTALLATION` still exit 1.
   #
-  # __qb, __qn and __qe are built once either way, so what pass 2 adds is one more
+  # __qb, __qa and __qe are built once either way, so what pass 2 adds is one more
   # run of the selector engine over the same rows. MEASURED on a 72,000-block
   # markdown file, three runs each: `-Q 'heading'` is unchanged at 3.2 s, and
   # `-Q 'heading#section-7'` goes from 2.7-3.0 s to 5.1-5.2 s -- about +2.4 s.
@@ -2425,28 +2510,15 @@ doc_select() {
                UNION SELECT node_id FROM ast_select_from('__qi',
                  regexp_replace('$qsel', '\\[[^\\]]*\\]', '', 'g'))"
   fi
-  premacro+="CREATE OR REPLACE TEMP TABLE __qb AS
+  premacro+="$DUCKEYE_SQL_NODES
+    CREATE OR REPLACE TEMP TABLE __qb AS
       SELECT row_number() OVER () AS ord, b.level AS lvl, b.element_type AS ty,
              b.kind AS knd,
              coalesce(b.content,'') AS nm, b.attributes AS atr, b AS blk
       FROM (SELECT unnest(blocks) AS b FROM ($doc));
-    CREATE OR REPLACE TEMP TABLE __qn AS
-      SELECT 1 AS node_id, 0 AS ord, (SELECT min(lvl) FROM __qb) - 1 AS lvl, 'document' AS ty, '' AS nm
-      UNION ALL SELECT ord + 1, ord, lvl, ty, nm FROM __qb;
-    -- Each node's parent (the last node before it at a lower level) and the end of its
-    -- span (the first node after it at the same level or above), from one windowed pass
-    -- per distinct level. These were correlated subqueries per node -- quadratic, 13 s
-    -- of the node table's build at 18,000 rows. Levels are few, so this stays linear.
-    CREATE OR REPLACE TEMP TABLE __qe AS
-      WITH lv AS (SELECT DISTINCT lvl AS l FROM __qn),
-           x AS (SELECT n.node_id, n.ord, n.lvl, lv.l,
-                   max(CASE WHEN n.lvl < lv.l THEN n.node_id END) OVER (PARTITION BY lv.l ORDER BY n.ord
-                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS parent_id,
-                   min(CASE WHEN n.lvl <= lv.l THEN n.ord END) OVER (PARTITION BY lv.l ORDER BY n.ord
-                       ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS nxt
-                 FROM __qn n, lv)
-      SELECT node_id, ord, lvl, parent_id, coalesce(nxt, (SELECT max(ord) + 1 FROM __qn)) AS e
-      FROM x WHERE l = lvl;
+    -- The node projection is duckeye_doc_nodes (see KEY RULE above it). unnest keeps __qb's
+    -- order, which is the document's.
+    CREATE OR REPLACE TEMP VIEW __qd AS SELECT unnest(blk) FROM __qb ORDER BY ord;
     -- INHERIT sitting_duck's node schema, then fill it BY NAME. A hand-written column
     -- list is what broke here: sitting_duck gained a \`receiver\` column by the time it
     -- was published for v1.5.6, the list did not have it, and ast_select_from('__qa', ..)
@@ -2462,28 +2534,21 @@ doc_select() {
     -- (receiver, semantic_type, qualified_name, parameters, scope -- and whatever is added
     -- next) is simply NULL, rather than a Binder Error on the next upstream addition. It
     -- also replaces four borrowed-type subqueries with one, which is what they were for.
-    CREATE OR REPLACE TEMP TABLE __qa AS SELECT * FROM read_ast('$qself') WHERE false;
+    CREATE OR REPLACE TEMP TABLE __qa AS
+      SELECT *, NULL::VARCHAR AS domain, NULL::VARCHAR AS file, NULL::VARCHAR AS key
+      FROM read_ast('$qself') WHERE false;
     INSERT INTO __qa (node_id, type, flags, name, signature_type, modifiers, annotations,
                       file_path, language, start_line, end_line, parent_id, depth,
-                      sibling_index, children_count, descendant_count, peek)
-      SELECT a.node_id::BIGINT, a.ty::VARCHAR,
-             0::UTINYINT, a.nm::VARCHAR,
+                      sibling_index, children_count, descendant_count, peek, domain, file, key)
+      SELECT node_id, type, 0::UTINYINT, name,
              NULL::VARCHAR, NULL::VARCHAR[], NULL::VARCHAR,
-             '$src'::VARCHAR, 'duck_block',
-             NULL::UINTEGER, NULL::UINTEGER,
-             e.parent_id::BIGINT,
-             a.lvl::UINTEGER,
-             (row_number() OVER (PARTITION BY e.parent_id ORDER BY a.ord) - 1)::INTEGER,
-             -- Children are the nodes one level down whose parent this is. The old
-             -- in-span count agreed with this on every node measured, including
-             -- level skips: a node two levels down names this parent but is no child.
-             coalesce(c.n, 0)::UINTEGER,
-             (e.e - a.ord - 1)::UINTEGER,
-             a.nm::VARCHAR
-      FROM __qn a JOIN __qe e ON e.node_id = a.node_id
-      LEFT JOIN (SELECT k.parent_id, count(*) AS n FROM __qe k JOIN __qe p ON p.node_id = k.parent_id
-                 WHERE k.lvl = p.lvl + 1 GROUP BY k.parent_id) c ON c.parent_id = a.node_id
-      ORDER BY a.node_id;
+             file_path, language, NULL::UINTEGER, NULL::UINTEGER,
+             parent_id, depth, sibling_index, children_count, descendant_count, peek,
+             domain, file, key
+      FROM duckeye_doc_nodes('__qd', '$src') ORDER BY node_id;
+    -- The selection below walks spans and parents; they are the node table's own columns.
+    CREATE OR REPLACE TEMP TABLE __qe AS
+      SELECT node_id, node_id - 1 AS ord, parent_id, node_id + descendant_count AS e FROM __qa;
     CREATE OR REPLACE TEMP TABLE __qat AS
       SELECT ord + 1 AS node_id, unnest(map_keys(atr)) AS key, unnest(map_values(atr)) AS value
       FROM __qb WHERE atr IS NOT NULL AND len(map_keys(atr)) > 0;
@@ -2549,7 +2614,7 @@ doc_select() {
   doc="WITH RECURSIVE
          m AS (SELECT e.ord, e.e FROM __qs s JOIN __qe e ON e.node_id = s.node_id),
          cover AS (SELECT n.ord, max(m.e) OVER (ORDER BY n.ord ROWS UNBOUNDED PRECEDING) AS c
-                   FROM __qn n LEFT JOIN m ON m.ord = n.ord),
+                   FROM __qe n LEFT JOIN m ON m.ord = n.ord),
          anc(node_id) AS (SELECT e.parent_id FROM m JOIN __qb b ON b.ord = m.ord
                             JOIN __qe e ON e.ord = m.ord
                           WHERE b.knd = 'block' AND e.parent_id IS NOT NULL

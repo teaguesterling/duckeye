@@ -392,7 +392,7 @@ rest is resolved as the key. So `ast/fn/Response.json` is the method, and
 A kind folder lists each unit once, by its bare key. The formats are not listed; a read
 of `KEY.fmt` builds them. (Listing every format would multiply each folder by about six.)
 
-### 4.6 `as/`: read a file as another model (proposed for beta.2, D11 open)
+### 4.6 `as/`: read a file as another model (beta.2, D11)
 
 Teague, 2026-12-11: "Every file gets an "as/" path that takes
 ".@/<file>/as/<model>/{...,fmt/<format>/...}" Which would also support un or improperly
@@ -433,16 +433,15 @@ Rules:
   reader's message (section 8), and the tables are empty with a header.
 - `as/` is never the default view: `.@/F/` keeps the model from section 5.
 
-Open before beta.2:
+Settled for beta.2 (Teague, 2026-12-12: "Add both"; the two details below are my picks,
+which he can change in a word):
 
-- `log/level/L` has no `.md` today (section 5), so Teague's example
-  `as/log/fmt/pytest_json/level/error.md` needs `.md` added to the log tables, or reads
-  `error.tsv`.
-- His example maps the level folder to `-w level=error`. The CLI's `-w` takes an SQL
-  expression, and `-f log --tsv` refuses `-w`. The level folder filters the `log.tsv`
-  table itself, so it needs no `-w`.
+- `log/level/L` gets an `.md` beside its `.tsv` (the same rows as a Markdown table, as the
+  other table views have), so his example `as/log/fmt/pytest_json/level/error.md` works.
+- The level folder filters the `log.tsv` table itself. It does not use `-w`: the CLI's
+  `-w` takes an SQL expression, and `-f log --tsv` refuses it.
 
-### 4.7 `set-format`: pin a format to files (proposed for beta.2, D12 open)
+### 4.7 `set-format`: pin a format to files (beta.2, D12)
 
 Teague, 2026-12-11: "Maybe there's a way to also add a bin file that sets the format for
 a files or files? .@/bin/set-format <format> file file glob..". `as/` (4.6) picks a model
@@ -507,13 +506,18 @@ The duckeye CLI reads the same file, so `bin/duckeye` and the views agree (D10).
 CLI change. It does not need to be in v0.28.0: nothing reads the file until
 duckeyefs does.
 
-Open before beta.2:
+Settled for beta.2 (Teague, 2026-12-12: "Add both"; the store and the two details below
+are the recommendations above, which he can change in a word):
 
+- The pin is stored in a `.duckeye-formats` file (option A). The verb is `duckeyefs set`,
+  also `duckeye --fs set` and `.@/.duckeye/bin/set-format`.
 - `set-format` is the first verb that writes. It runs as the caller, so an agent with a
-  shell could already write the file; but the help text and section 11 must say that it
-  writes into the project.
-- Whether `link` adds `.duckeye-formats` to `.git/info/exclude`, as it does `.@`. Proposal:
-  no, because a pin is often worth sharing.
+  shell could already write the file; the help text and section 11 say that it writes
+  into the project.
+- `link` does not add `.duckeye-formats` to `.git/info/exclude`, because a pin is often
+  worth sharing.
+- The duckeye CLI reading `.duckeye-formats` is part of beta.2, so `bin/duckeye` and the
+  views stay the same (D10 parity, gate G3).
 
 ### 4.8 Kind folders linked at the companion's top (proposed for beta.2, D13)
 
@@ -1297,15 +1301,13 @@ Known conflict, kept on purpose:
   class. A later change could make duckeye's selector accept `.type` for definitions; that
   is not in v0.1.0.
 
-Open:
-
-- **D11 `as/` (proposed for beta.2).** Teague, 2026-12-11, section 4.6. Waits on his yes.
-- **D12 `set-format` (proposed for beta.2).** Teague, 2026-12-11, section 4.7: where the
-  verb lives (`.@/.duckeye/bin/`, `duckeyefs set` and `duckeye --fs set`), where the pin
-  is stored (a `.duckeye-formats` file
-  recommended), and the CLI reading it. Waits on his yes.
-
 Decided (beta.2):
+
+- **D11 `as/`.** Teague, 2026-12-11, section 4.6; into beta.2 on 2026-12-12 ("Add both").
+  `.@/F/as/MODEL/[fmt/SUB/]` for every regular file; log level tables gain `.md`.
+- **D12 `set-format`.** Teague, 2026-12-11, section 4.7; into beta.2 on 2026-12-12 ("Add
+  both"). A `.duckeye-formats` file, `duckeyefs set` (also `duckeye --fs set` and
+  `.@/.duckeye/bin/set-format`), read by the CLI too; not added to `.git/info/exclude`.
 
 - **D13 Kind folders linked at the top (proposed for beta.2).** Teague, 2026-12-11,
   section 4.8: yes. Relative symlinks from `.@/F/KIND` to `MODEL/KIND` for the default

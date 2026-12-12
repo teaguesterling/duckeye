@@ -59,9 +59,20 @@ nav:
   - AI Agent Skill: skill.md
   - duckeyefs (beta):
       - Overview: duckeyefs/index.md
-      - Paths: duckeyefs/paths.md
-      - Queries and verbs: duckeyefs/queries.md
-      - Modes and safety: duckeyefs/modes.md
+      - Getting started: duckeyefs/getting-started.md
+      - How to:
+          - Documents: duckeyefs/howto-documents.md
+          - Code: duckeyefs/howto-code.md
+          - Logs: duckeyefs/howto-logs.md
+          - Data files: duckeyefs/howto-data.md
+          - Archives: duckeyefs/howto-archives.md
+          - Use from an agent: duckeyefs/howto-agent.md
+      - Reference:
+          - Paths: duckeyefs/paths.md
+          - Queries and verbs: duckeyefs/queries.md
+          - Modes, options and errors: duckeyefs/modes.md
+      - Why a mount: duckeyefs/explanation.md
+      - Troubleshooting: duckeyefs/troubleshooting.md
 
 extra:
   social:

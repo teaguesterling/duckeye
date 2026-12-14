@@ -465,6 +465,40 @@ IFS= read -r -d '' DUCKEYE_SQL_NODES <<'EOF' || :
 CREATE OR REPLACE MACRO duckeye_free_key(path, sep, r, taken) AS
   CASE WHEN r = 1 THEN path
        ELSE path || sep || (r + len(list_filter(coalesce(taken, []), lambda x, i: x - i - 1 < r - 1))) END;
+-- A log's blocks (duckeye_log_blocks) with the node types -Q reads, in the same order, one
+-- row a block: tool, file and event, then each event's parts one level under it. An event
+-- gets the attributes level (its severity) and source (its category, else its tool). The
+-- `node_key` attribute is the KEY of a tool, file or event; an event's is duck_hunt's
+-- event number, so it is not stable when the log changes.
+CREATE OR REPLACE MACRO duckeye_log_node_blocks(rel) AS TABLE
+WITH x AS (SELECT row_number() OVER () AS o, t.* FROM query_table(rel) t),
+y AS (SELECT *,
+        CASE WHEN element_type = 'heading' AND attributes['tool_name'] IS NOT NULL THEN 'tool'
+             WHEN element_type = 'heading' THEN 'file'
+             WHEN element_type = 'paragraph' THEN 'event'
+             ELSE element_type END AS ty
+      FROM x),
+z AS (SELECT *,
+        last_value(attributes['tool_name'] IGNORE NULLS) OVER w AS tool,
+        count(*) FILTER (WHERE ty = 'event') OVER w AS n,
+        last_value(CASE WHEN ty = 'event' THEN CASE WHEN attributes['ref_file'] IS NULL THEN 2 ELSE 3 END END
+                   IGNORE NULLS) OVER w AS ev
+      FROM y WINDOW w AS (ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+SELECT kind, ty AS element_type,
+       content,
+       CASE ty WHEN 'tool' THEN 1 WHEN 'file' THEN 2 WHEN 'event' THEN ev ELSE ev + 1 END AS level,
+       encoding,
+       CASE ty
+         WHEN 'tool' THEN map_concat(attributes, MAP {'node_key': duckeye_key_escape(content)})
+         WHEN 'file' THEN map_concat(attributes, MAP {'node_key': duckeye_key_escape(content)})
+         WHEN 'event' THEN map_concat(attributes, MAP {
+           'level': coalesce(attributes['severity'], 'info'),
+           'source': coalesce(attributes['category'], tool),
+           'node_key': n::VARCHAR})
+         ELSE attributes END AS attributes,
+       element_order
+FROM z ORDER BY o;
+CREATE OR REPLACE MACRO duckeye_key_escape(k) AS replace(replace(k, '%', '%25'), '/', '%2F');
 CREATE OR REPLACE MACRO duckeye_doc_nodes(rel, src_file, dom := 'doc') AS TABLE
 WITH RECURSIVE
 b AS (SELECT row_number() OVER () AS ord, t.level AS lvl, t.element_type AS ty, t.kind AS knd,
@@ -520,7 +554,8 @@ hk(ord, k) AS (
   SELECT hp.ord, duckeye_free_key(hk.k || '.' || hp.slug, '~', hp.r, ht.taken)
   FROM hk JOIN hp ON hp.pre = hk.ord LEFT JOIN ht ON ht.path = hk.k || '.' || hp.slug),
 secs AS (SELECT ord, ty, knd,
-         max(CASE WHEN ty = 'heading' AND knd = 'block' THEN ord END) OVER (ORDER BY ord
+         max(CASE WHEN ty = 'heading' AND knd = 'block'
+                    OR dom = 'log' AND atr['node_key'] IS NOT NULL THEN ord END) OVER (ORDER BY ord
              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS sec
        FROM b),
 p AS (SELECT s.ord, s.ty, s.knd,
@@ -529,8 +564,10 @@ p AS (SELECT s.ord, s.ty, s.knd,
         CASE WHEN s.ty = 'table' AND s.knd = 'block'
              THEN coalesce(h.slug, 'table-' || count(*) FILTER (WHERE s.ty = 'table' AND s.knd = 'block')
                   OVER (ORDER BY s.ord ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+             WHEN dom = 'log' THEN coalesce(lk.atr['node_key'], '_top')
              ELSE coalesce(hk.k, '_top') END AS base
-      FROM secs s LEFT JOIN hk ON hk.ord = s.sec LEFT JOIN h ON h.ord = s.sec),
+      FROM secs s LEFT JOIN hk ON hk.ord = s.sec LEFT JOIN h ON h.ord = s.sec
+                  LEFT JOIN b lk ON lk.ord = s.sec),
 -- One key per path. Each path is counted against all the paths of its folder, so a suffix
 -- never meets another node's own path (heading `Usage 2` and the second table of `Usage`,
 -- or the second code block of `setup` and the section `setup~2`).
@@ -1861,8 +1898,10 @@ if [[ -n $fmt ]]; then
       [[ -n $fam_sub ]] || die '-f ast: needs a language (e.g. -f ast:py); a bare -f ast picks it from the content' 64
       fmt=ast ast_lang=$fam_sub ;;
     log|transcript)
-      [[ -n ${selector:-} || -n $find_query ]] &&
+      [[ $fam == transcript && ( -n ${selector:-} || -n $find_query ) ]] &&
         die "-Q is for ast: -f $fam reads events, not a syntax tree. Drop -Q, or filter rows with -w" 64
+      [[ -n $find_query ]] &&
+        die "-F does not read events: -f $fam. Drop -F, or filter rows with -w" 64
       fmt=$fam fam_fmt=$fam${fam_sub:+:$fam_sub} ;;
     doc|data)
       [[ -n $fam_sub ]] || die "-f $fam: needs a format, e.g. -f doc:html or -f data:json" 64
@@ -2216,6 +2255,8 @@ elif [[ -n $fam_fmt ]]; then
   # log: duckeye calls duck_hunt's read_duck_hunt_log itself (decision b5194cf9), so the
   # one missing piece is duck_hunt. DuckDB's own LOAD error is exit 1 and names a path
   # (#61 F1); this is exit 2 and names the fix. duck_hunt is on the community repository.
+  [[ -n $find_query && $mode != raw && $mode != summary && $mode != profile ]] &&
+    die "-F does not read events: -f log. Drop -F, or filter rows with -w" 64
   fam_log=${fam_fmt#log}; fam_log=${fam_log#:}; fam_log=${fam_log:-auto}
   duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt)" >/dev/null 2>&1 ||
     die "-f $fam_fmt needs duck_hunt, which is not installed; run \`duckeye --update\`" 2
@@ -2849,6 +2890,15 @@ doc_select() {
                UNION SELECT node_id FROM ast_select_from('__qi',
                  regexp_replace('$qsel', '\\[[^\\]]*\\]', '', 'g'))"
   fi
+  # A log's blocks are renamed to tool, file and event before the projection, and the
+  # attributes -Q matches are the renamed ones. __qb keeps each block as it is, to render.
+  local qlog='' qrel="'__qd'" qdom=doc
+  if [[ ${fam_fmt:-} == log* ]]; then
+    qrel="'__ql'" qdom=log
+    qlog="CREATE OR REPLACE TEMP TABLE __ql AS SELECT * FROM duckeye_log_node_blocks('__qd');
+    UPDATE __qb SET atr = l.attributes
+      FROM (SELECT row_number() OVER () AS ord, attributes FROM __ql) l WHERE l.ord = __qb.ord;"
+  fi
   premacro+="$DUCKEYE_SQL_NODES
     CREATE OR REPLACE TEMP TABLE __qb AS
       SELECT row_number() OVER () AS ord, b.level AS lvl, b.element_type AS ty,
@@ -2858,7 +2908,7 @@ doc_select() {
     -- The node projection is duckeye_doc_nodes (see KEY RULE above it). unnest keeps __qb's
     -- order, which is the document's.
     CREATE OR REPLACE TEMP VIEW __qd AS SELECT unnest(blk) FROM __qb ORDER BY ord;
-    -- INHERIT sitting_duck's node schema, then fill it BY NAME. A hand-written column
+    ${qlog}    -- INHERIT sitting_duck's node schema, then fill it BY NAME. A hand-written column
     -- list is what broke here: sitting_duck gained a \`receiver\` column by the time it
     -- was published for v1.5.6, the list did not have it, and ast_select_from('__qa', ..)
     -- stopped binding --
@@ -2884,7 +2934,7 @@ doc_select() {
              file_path, language, NULL::UINTEGER, NULL::UINTEGER,
              parent_id, depth, sibling_index, children_count, descendant_count, peek,
              domain, file, key
-      FROM duckeye_doc_nodes('__qd', '$src') ORDER BY node_id;
+      FROM duckeye_doc_nodes($qrel, '$src', dom := '$qdom') ORDER BY node_id;
     -- The selection below walks spans and parents; they are the node table's own columns.
     CREATE OR REPLACE TEMP TABLE __qe AS
       SELECT node_id, node_id - 1 AS ord, parent_id, node_id + descendant_count AS e FROM __qa;

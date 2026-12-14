@@ -184,7 +184,9 @@ through duck_hunt, with no panduck call. `duckeye --init` and `duckeye --update`
 install duck_hunt; without it `-f log` exits 2. `transcript` needs no panduck: duckeye
 calls quackie_stack directly. quackie_stack is not on the community registry, so build
 it from its repository and install it by hand.
-`-Q` works on `ast` only. An unknown family exits 64 and lists the five.
+`-Q` works on `ast` and `log`, not yet on `transcript`. On a log it selects `tool`, `file` and
+`event` nodes (`-Q 'event[level=error]'`); see [docs/formats.md](docs/formats.md#-q-on-a-log).
+An unknown family exits 64 and lists the five.
 
 Under `-d` the input is data rather than prose, and the candidates are too easily
 confused for guessing to be safe, so stdin there requires `-f` rather than picking for

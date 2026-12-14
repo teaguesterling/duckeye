@@ -62,7 +62,9 @@ usage: duckeye [OPTION]... [FILE]
 
 ## Node Keys (`-Q`)
 
-`-Q` on a document runs on a node table, built by the `duckeye_doc_nodes(rel, file)` macro.
+`-Q` on a document or a log runs on a node table, built by the `duckeye_doc_nodes(rel, file)` macro.
+A log has its own node types and keys: see [`-Q` on a log](formats.md#-q-on-a-log). The rest of
+this section is about documents.
 `rel` names a table of duck_blocks, one block a row. Each node has `domain` (`doc`), `file`
 and `key`. No `-Q` output prints them yet. The key is `doc/KIND/KEY`.
 
@@ -123,6 +125,6 @@ The old socket, `DUCKEYE_LLM_API` and `DUCKEYE_TIINY_HOST` settings are gone. Wi
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | General error (no section match, unreadable file, SQL error) |
+| `1` | General error (no section or `-Q` match, unreadable file, SQL error) |
 | `2` | Unsupported format, or a needed extension does not load or is too old (for example `-f log` without duck_hunt) |
 | `64` | Command line usage error (invalid flag or argument) |

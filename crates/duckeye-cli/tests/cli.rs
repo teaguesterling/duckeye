@@ -42,3 +42,20 @@ fn a_closed_pipe_on_a_native_render_is_quiet() {
     assert_eq!(out.status.code(), Some(141));
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
 }
+
+/// B1: a file that exists is opened as itself. `e[1].html` beside `e1.html` is one file, not the
+/// glob for the other. Needs the extensions `duckeye --init` installs (else the run goes to the
+/// script, `false`, and the test fails with its message).
+#[test]
+fn a_native_render_opens_the_file_not_its_glob() {
+    let dir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+    let dir = std::path::Path::new(&dir).join(format!("duckeye-b1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("e[1].html"), "<html><body><h1>LIT_HT</h1></body></html>\n").unwrap();
+    std::fs::write(dir.join("e1.html"), "<html><body><h1>DECOY_HT</h1></body></html>\n").unwrap();
+    let out = duckeye_rs().args(["-t", "md"]).arg(dir.join("e[1].html")).env("DUCKEYE_SCRIPT", "/bin/false").output().unwrap();
+    let (so, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(so.contains("LIT_HT") && !so.contains("DECOY_HT"), "{so}");
+}

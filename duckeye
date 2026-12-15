@@ -89,7 +89,7 @@ DUCKEYE_VERSION=0.28.0
 
 # --init only. Separate from the LOAD lists above because installing needs to
 # know which repository each extension comes from; LOAD does not.
-: "${DUCKEYE_OFFICIAL:=http aws excel}"
+: "${DUCKEYE_OFFICIAL:=http aws excel sqlite}"
 # panduck MUST be here. Formats were routed through it in bf7ac1f without adding it,
 # so `duckeye --init` on a fresh machine installed no panduck and every docx, odt,
 # epub, org, tex, rtf, textile and mediawiki file failed -- along with rst, ipynb and
@@ -435,6 +435,164 @@ SELECT CASE WHEN element_type IN ('bold', 'text') OR (element_type = 'code' AND 
 FROM b ORDER BY t_first, f_first, e, part;
 EOF
 
+# The duck_blocks -> node projection: one row per node, plus the `document` root. -Q runs it
+# into sitting_duck's node schema; rel names any table or view with duck_block columns,
+# one block a row, in document order. Needs the markdown extension; linear in rows.
+#
+# KEY RULE (domains design K1), the unit's duckeyefs path `domain/kind/KEY`:
+#   root            `domain`
+#   heading         sec/KEY. KEY is duckeyefs's (prototypes/duckeyefs, `anchor` and `slug`):
+#                   the {#id} its rendered markdown shows, else its own slug of the title. A
+#                   KEY used by two headings takes its parent heading's final KEY in front,
+#                   joined with `.`.
+#   code block      code/SEC, the key of its section (the last heading before it), else `_top`
+#   table block     table/NAME, the nearest heading's KEY without parent, else table-N
+#   inline element  inline/TYPE/SEC
+#   any other       TYPE/SEC (paragraph/SEC, list_item/SEC, ...)
+# A second node with the same path takes `~2`, the third `~3`; a second table NAME takes `-2`.
+# A number is skipped when the suffixed path is some node's own, so keys are unique.
+# `/` is %2F and `%` is %25 inside a KEY.
+# The {#id} is read from duck_blocks_to_md, as duckeyefs reads it: it writes an `id` only when
+# it is not the one a reader generates from the title, so an explicit id equal to that one is
+# not seen. The slug keeps letters, numbers and vowel signs as Rust's is_alphanumeric does;
+# SQL has no such class, so every mark except the listed viramas, accents and tone marks
+# counts as a letter.
+# NOT stable across edits: any ~N, -N or table-N is a count in document order (stability for
+# ordinal keys is open). A section key is stable until its title, or a clashing title, changes.
+# Where this macro lives long-term (duckeye, sitting_duck or duck_block_utils) is open (O2).
+IFS= read -r -d '' DUCKEYE_SQL_NODES <<'EOF' || :
+-- The r-th use of a path: bare, then the (r-1)th number from 2 that is not in `taken`.
+CREATE OR REPLACE MACRO duckeye_free_key(path, sep, r, taken) AS
+  CASE WHEN r = 1 THEN path
+       ELSE path || sep || (r + len(list_filter(coalesce(taken, []), lambda x, i: x - i - 1 < r - 1))) END;
+-- A log's blocks (duckeye_log_blocks) with the node types -Q reads, in the same order, one
+-- row a block: tool, file and event, then each event's parts one level under it. An event
+-- gets the attributes level (its severity) and source (its category, else its tool). The
+-- `node_key` attribute is the KEY of a tool, file or event; an event's is duck_hunt's
+-- event number, so it is not stable when the log changes.
+CREATE OR REPLACE MACRO duckeye_log_node_blocks(rel) AS TABLE
+WITH x AS (SELECT row_number() OVER () AS o, t.* FROM query_table(rel) t),
+y AS (SELECT *,
+        CASE WHEN element_type = 'heading' AND attributes['tool_name'] IS NOT NULL THEN 'tool'
+             WHEN element_type = 'heading' THEN 'file'
+             WHEN element_type = 'paragraph' THEN 'event'
+             ELSE element_type END AS ty
+      FROM x),
+z AS (SELECT *,
+        last_value(attributes['tool_name'] IGNORE NULLS) OVER w AS tool,
+        count(*) FILTER (WHERE ty = 'event') OVER w AS n,
+        last_value(CASE WHEN ty = 'event' THEN CASE WHEN attributes['ref_file'] IS NULL THEN 2 ELSE 3 END END
+                   IGNORE NULLS) OVER w AS ev
+      FROM y WINDOW w AS (ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+SELECT kind, ty AS element_type,
+       content,
+       CASE ty WHEN 'tool' THEN 1 WHEN 'file' THEN 2 WHEN 'event' THEN ev ELSE ev + 1 END AS level,
+       encoding,
+       CASE ty
+         WHEN 'tool' THEN map_concat(attributes, MAP {'node_key': duckeye_key_escape(content)})
+         WHEN 'file' THEN map_concat(attributes, MAP {'node_key': duckeye_key_escape(content)})
+         WHEN 'event' THEN map_concat(attributes, MAP {
+           'level': coalesce(attributes['severity'], 'info'),
+           'source': coalesce(attributes['category'], tool),
+           'node_key': n::VARCHAR})
+         ELSE attributes END AS attributes,
+       element_order
+FROM z ORDER BY o;
+CREATE OR REPLACE MACRO duckeye_key_escape(k) AS replace(replace(k, '%', '%25'), '/', '%2F');
+CREATE OR REPLACE MACRO duckeye_doc_nodes(rel, src_file, dom := 'doc') AS TABLE
+WITH RECURSIVE
+b AS (SELECT row_number() OVER () AS ord, t.level AS lvl, t.element_type AS ty, t.kind AS knd,
+             coalesce(t.content, '') AS nm, t.attributes AS atr FROM query_table(rel) t),
+n AS (SELECT 1 AS node_id, 0 AS ord, (SELECT min(lvl) FROM b) - 1 AS lvl, 'document' AS ty, '' AS nm
+      UNION ALL SELECT ord + 1, ord, lvl, ty, nm FROM b),
+-- Each node's parent (the last node before it at a lower level) and the end of its span (the
+-- first node after it at the same level or above), one windowed pass per distinct level:
+-- correlated subqueries per node were quadratic.
+lv AS (SELECT DISTINCT lvl AS l FROM n),
+x AS (SELECT n.node_id, n.ord, n.lvl, lv.l,
+        max(CASE WHEN n.lvl < lv.l THEN n.node_id END) OVER (PARTITION BY lv.l ORDER BY n.ord
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS parent_id,
+        min(CASE WHEN n.lvl <= lv.l THEN n.ord END) OVER (PARTITION BY lv.l ORDER BY n.ord
+            ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS nxt
+      FROM n, lv),
+e AS (SELECT node_id, ord, lvl, parent_id, coalesce(nxt, (SELECT max(ord) + 1 FROM n)) AS e
+      FROM x WHERE l = lvl),
+-- Children are the nodes one level down whose parent this is.
+c AS (SELECT k.parent_id, count(*) AS n FROM e k JOIN e p ON p.node_id = k.parent_id
+      WHERE k.lvl = p.lvl + 1 GROUP BY k.parent_id),
+-- Headings are flat in the block tree: their nesting is heading_level. `md` is the first line
+-- of the heading as duck_blocks_to_md writes it, where duckeyefs looks for an explicit {#id}.
+h0 AS (SELECT ord, coalesce(try_cast(atr['heading_level'] AS INTEGER), lvl) AS hl, nm,
+         regexp_extract(duck_blocks_to_md([{kind: knd, element_type: ty, content: nm, level: lvl,
+           encoding: 'text', attributes: atr, element_order: 0}])::VARCHAR, '[^\n]*\S[^\n]*') AS md
+       FROM b WHERE ty = 'heading' AND knd = 'block'),
+h AS (SELECT ord, hl, replace(replace(coalesce(
+        nullif(regexp_extract(md, '\{#([^}\s\p{Z}]*)', 1), ''),
+        -- duckeyefs's slug. The first class is the marks that are not letters to Rust.
+        nullif(trim(left(trim(regexp_replace(regexp_replace(
+          lower(replace(split_part(nm, ' {', 1), 'İ', 'i̇')),
+          '[\x{300}-\x{344}\x{346}-\x{362}\x{483}-\x{489}\x{591}-\x{5AF}\x{93C}\x{94D}\x{9BC}\x{9CD}\x{A3C}\x{A4D}\x{ABC}\x{ACD}\x{B3C}\x{B4D}\x{BCD}\x{C4D}\x{CBC}\x{CCD}\x{D4D}\x{DCA}\x{E47}-\x{E4C}\x{EC8}-\x{ECC}\x{1AB0}-\x{1AFF}\x{1DC0}-\x{1DE6}\x{20D0}-\x{20FF}\x{3099}\x{309A}\x{FE00}-\x{FE0F}\x{FE20}-\x{FE2F}]', '-', 'g'),
+          '[^\p{L}\p{N}\p{M}\x{24B6}-\x{24E9}]+', '-', 'g'), '-'), 48), '-'), ''),
+        'section'), '%', '%25'), '/', '%2F') AS slug
+      FROM h0),
+hx AS (SELECT h.ord, h.hl, h.slug, p.l,
+         max(CASE WHEN h.hl < p.l THEN h.ord END) OVER (PARTITION BY p.l ORDER BY h.ord
+             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS up
+       FROM h, (SELECT DISTINCT hl AS l FROM h) p),
+hu AS (SELECT ord, slug, up, count(*) OVER (PARTITION BY slug) AS uses FROM hx WHERE l = hl),
+-- pre: the parent whose KEY goes in front, if any. r: which use of that path this one is.
+hp AS (SELECT ord, slug, pre, row_number() OVER (PARTITION BY pre, slug ORDER BY ord) AS r
+       FROM (SELECT ord, slug, CASE WHEN uses > 1 THEN up END AS pre FROM hu)),
+-- Numbers that headings' own KEYs already end in, such as an explicit {#setup~2}.
+ht AS (SELECT regexp_extract(slug, '^(.*)~([0-9]+)$', 1) AS path,
+         list_sort(list(DISTINCT try_cast(regexp_extract(slug, '~([0-9]+)$', 1) AS BIGINT))) AS taken
+       FROM hp WHERE pre IS NULL AND regexp_matches(slug, '~([2-9]|[1-9][0-9]+)$') GROUP BY 1),
+hk(ord, k) AS (
+  SELECT hp.ord, duckeye_free_key(hp.slug, '~', hp.r, ht.taken)
+  FROM hp LEFT JOIN ht ON ht.path = hp.slug WHERE hp.pre IS NULL
+  UNION ALL
+  SELECT hp.ord, duckeye_free_key(hk.k || '.' || hp.slug, '~', hp.r, ht.taken)
+  FROM hk JOIN hp ON hp.pre = hk.ord LEFT JOIN ht ON ht.path = hk.k || '.' || hp.slug),
+secs AS (SELECT ord, ty, knd,
+         max(CASE WHEN ty = 'heading' AND knd = 'block'
+                    OR dom = 'log' AND atr['node_key'] IS NOT NULL THEN ord END) OVER (ORDER BY ord
+             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS sec
+       FROM b),
+p AS (SELECT s.ord, s.ty, s.knd,
+        CASE WHEN s.knd = 'inline' THEN 'inline/' || s.ty
+             WHEN s.ty = 'heading' THEN 'sec' ELSE s.ty END AS folder,
+        CASE WHEN s.ty = 'table' AND s.knd = 'block'
+             THEN coalesce(h.slug, 'table-' || count(*) FILTER (WHERE s.ty = 'table' AND s.knd = 'block')
+                  OVER (ORDER BY s.ord ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+             WHEN dom = 'log' THEN coalesce(lk.atr['node_key'], '_top')
+             ELSE coalesce(hk.k, '_top') END AS base
+      FROM secs s LEFT JOIN hk ON hk.ord = s.sec LEFT JOIN h ON h.ord = s.sec
+                  LEFT JOIN b lk ON lk.ord = s.sec),
+-- One key per path. Each path is counted against all the paths of its folder, so a suffix
+-- never meets another node's own path (heading `Usage 2` and the second table of `Usage`,
+-- or the second code block of `setup` and the section `setup~2`).
+q AS (SELECT ord, folder, base, CASE WHEN folder = 'table' THEN '-' ELSE '~' END AS sep,
+        row_number() OVER (PARTITION BY folder, base ORDER BY ord) AS r FROM p),
+t AS (SELECT folder, regexp_extract(base, '^(.*)[-~]([0-9]+)$', 1) AS path,
+        list_sort(list(DISTINCT try_cast(regexp_extract(base, '[-~]([0-9]+)$', 1) AS BIGINT))) AS taken
+      FROM p WHERE regexp_matches(base,
+        CASE WHEN folder = 'table' THEN '-' ELSE '~' END || '([2-9]|[1-9][0-9]+)$')
+      GROUP BY 1, 2),
+keys AS (SELECT q.ord, dom || '/' || q.folder || '/' || duckeye_free_key(q.base, q.sep, q.r, t.taken) AS k
+         FROM q LEFT JOIN t ON t.folder = q.folder AND t.path = q.base)
+SELECT e.node_id::BIGINT AS node_id, n.ty::VARCHAR AS type, n.nm::VARCHAR AS name,
+       src_file::VARCHAR AS file_path, 'duck_block'::VARCHAR AS language,
+       e.parent_id::BIGINT AS parent_id, e.lvl::UINTEGER AS depth,
+       (row_number() OVER (PARTITION BY e.parent_id ORDER BY e.ord) - 1)::INTEGER AS sibling_index,
+       coalesce(c.n, 0)::UINTEGER AS children_count,
+       (e.e - e.ord - 1)::UINTEGER AS descendant_count, n.nm::VARCHAR AS peek,
+       dom::VARCHAR AS domain, src_file::VARCHAR AS file,
+       coalesce(keys.k, dom)::VARCHAR AS key
+FROM n JOIN e ON e.node_id = n.node_id
+LEFT JOIN c ON c.parent_id = n.node_id
+LEFT JOIN keys ON keys.ord = n.ord;
+EOF
+
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
 # planned duckdb-wasm app) ships THIS text rather than a copy of it. Each group says what
 # it needs, because DuckDB binds a macro when it is created: a host loads those extensions
@@ -451,6 +609,7 @@ emit_sql() {
   printf -- '-- group: blocks\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_BLOCKS"
   printf -- '-- group: toc\n-- needs: duck_block_utils\n%s\n' "$DUCKEYE_SQL_TOC"
   printf -- '-- group: notes\n-- needs: (DuckDB core only)\n%s\n' "$DUCKEYE_SQL_NOTES"
+  printf -- '-- group: nodes\n-- needs: markdown\n%s\n' "$DUCKEYE_SQL_NODES"
   printf -- '-- group: family\n-- needs: (DuckDB core only)\n%s' "$DUCKEYE_SQL_FAMILY"
 }
 
@@ -558,10 +717,20 @@ Options:
   -E, --extract SPEC     select and read as data (implies -x): KIND:N is the Nth block of
                          that type, from 1, blocks only (table:2, code:1); KIND#ID and KIND are -Q
                          selectors (table#my-info). Then -w, -c, -l, -t apply to its rows
+                         On a database file, -E table:SCHEMA.OBJECT is --table
+      --table SCHEMA.OBJECT  read one table or view of a database file (.duckdb, .sqlite,
+                         .sqlite3, or a .db that is one), attached read-only; OBJECT alone
+                         is in schema main. Then -w, -c, -l, -t, -z, -Z apply as to a data
+                         file. With no --table a database file prints its overview (the
+                         schemas, their tables and views with rows and columns, and the
+                         table macros, listed only), and -T lists SCHEMA.OBJECT names.
+                         A .sqlite file needs the sqlite extension (duckeye --init)
   -n, --number           number source code lines by their FILE line, like cat -n, so
                          a match can be cited as file:line. Code views only: the plain
                          view and statement -Q matches; definitions (-Q .func/.class,
                          -S/-s on code) from sitting_duck v1.19.0. Before it they refuse
+                         Markdown and text files too: the plain view and -S NAME
+                         (file lines; -Q and -s on documents come later)
   -l, --limit N          cap the rows any listing prints (-d, -z, -Z, and .zim -T/-s).
                          Was -n before 0.26; `-n 5` now refuses and names -l
       --color WHEN       auto (default), always, never. auto means colour when
@@ -885,6 +1054,11 @@ lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 # SQL single-quoted literal: double the quotes.
 q() { printf '%s' "${1//\'/\'\'}"; }
+# glob_lit PATH: PATH as a name, for the readers that read a path as a glob (read_csv, read_json,
+# read_parquet, read_xlsx, read_text, read_lines, read_html_blocks, a bare 'file'): [ * ? match
+# themselves as [[] [*] [?]. A backslash keeps the path as it is: the escape fails with one
+# (measured in #94). The caller escapes only a path that exists as written (B1).
+glob_lit() { local s=$1; [[ $s == *\\* ]] || { s=${s//\[/\[\[\]}; s=${s//\*/\[*\]}; s=${s//\?/\[?\]}; }; printf '%s' "$s"; }
 
 # cap CMD...: run CMD and keep its stdout in cap_out, its stderr in cap_err and its exit
 # status in cap_rc, with no file. The stream from the process substitution is stderr,
@@ -972,6 +1146,7 @@ fi
 arg= where= limit= fmt= color=auto out_fmt=ansi pages=
 in_file= out_file= data_fmt= columns= as_data= extract= explicit_doc= positional=()
 find_query= rank_criterion= rank_threshold= top_k= dialect= json_out= number_lines= reader= sheet= sheet_sql= html_args=
+db_table=
 
 # ---------------------------------------------------------------- intelligence layer
 # gone_setting OLD NEW -- a setting that no longer exists refuses (64) and names its
@@ -1448,7 +1623,7 @@ search_blocks() {
       *) reader=read_text ;;
     esac
     if [[ $reader == read_text ]]; then
-      parts+=("(WITH l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$q'))
+      parts+=("(WITH l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$(glob_lit "$q")'))
  SELECT '$base' AS file, n AS o, 'L' || n || ': ' || left(trim(txt), 200) AS hit FROM l WHERE true$cond)")
     elif [[ -n $reader ]]; then
       parts+=("(WITH r AS MATERIALIZED (SELECT * FROM $reader('$q')),
@@ -1464,7 +1639,7 @@ search_blocks() {
  d AS (SELECT name, replace(replace(replace(type, '_definition', ''), '_declaration', ''), '_item', '') AS kind, start_line, end_line FROM a
        WHERE is_definition(semantic_type) AND is_construct(flags) AND coalesce(name, '') <> '' AND depth > 0
          AND semantic_type_to_string(semantic_type) <> 'DEFINITION_VARIABLE'),
- l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$q')),
+ l AS (SELECT unnest(string_split(content, chr(10))) AS txt, generate_subscripts(string_split(content, chr(10)), 1) AS n FROM read_text('$(glob_lit "$q")')),
  m AS (SELECT * FROM l WHERE true$cond)
  SELECT '$base' AS file, m.n AS o, 'L' || m.n || ' ' ||
    coalesce((SELECT arg_min(d.kind || ' ' || d.name || ' (L' || d.start_line || '-' || d.end_line || ')', d.end_line - d.start_line)
@@ -1631,6 +1806,10 @@ while (( $# )); do
     -E|--extract)  [[ $# -ge 2 ]] || die '-E needs KIND:N, KIND#ID or KIND (e.g. table:1)' 64
                    extract=$2; shift ;;
     --extract=*)   extract=${1#--extract=} ;;
+    # One table or view of a database file (duckeyefs spec 4.11, D16 step 1).
+    --table)       [[ $# -ge 2 ]] || die '--table needs SCHEMA.OBJECT (or OBJECT, in schema main)' 64
+                   db_table=$2; shift ;;
+    --table=*)     db_table=${1#--table=} ;;
     # -o is the output FILE, per pandoc, gcc, curl and ld. Under duckeye's previous
     # meaning it named a FORMAT, and that spelling stays syntactically valid here --
     # `-o html doc.md` would quietly create a file called "html". Refusing a
@@ -1668,6 +1847,38 @@ while (( $# )); do
 done
 set -- "${positional[@]}"
 
+# A format pin (duckeyefs spec 4.7, D12): with no -f and one local file, the nearest
+# .duckeye-formats up the tree that has a line for the file gives -f, so the CLI and the
+# duckeyefs views read a file the same way (D10). One rule a line: PATTERN FORMAT. A
+# pattern with no '/' matches the file name; one with '/' matches the path from that
+# file's folder. In one file the last matching line wins. Case is ignored and * crosses
+# '/', as in the views. DUCKEYE_NO_PINS=1 turns it off.
+pin_for() {
+  local f=$1 dir rel base pat val hit line
+  [[ $f == /* ]] || f=$PWD/$f
+  f=${f//\/.\//\/}
+  dir=${f%/*}; base=${f##*/}
+  while :; do
+    if [[ -r $dir/.duckeye-formats ]]; then
+      rel=${f#"$dir"/}; hit=
+      while read -r pat val _ || [[ -n $pat ]]; do
+        [[ -z $pat || $pat == \#* || -z $val ]] && continue
+        pat=${pat#./}
+        if [[ $pat == */* ]]; then line=$rel; else line=$base; fi
+        shopt -s nocasematch
+        [[ $line == $pat ]] && hit=$val
+        shopt -u nocasematch
+      done < "$dir/.duckeye-formats"
+      [[ -n $hit ]] && { printf '%s' "$hit"; return 0; }
+    fi
+    [[ -z $dir ]] && return 1
+    dir=${dir%/*}
+  done
+}
+if [[ -z $fmt && $# -eq 1 && -z ${DUCKEYE_NO_PINS:-} && -f $1 && $1 != *://* ]]; then
+  fmt=$(pin_for "$1") || fmt=
+fi
+
 # -f FAMILY:SUB (chief-of-staff panduck/multiformat-readers-design.md, Layer 2). Split on
 # the FIRST ':' only and lower-case only the family: a sub such as log:regexp:^ERR or a
 # config:<path> is case-sensitive, and panduck receives it unchanged. A value with no ':'
@@ -1687,8 +1898,10 @@ if [[ -n $fmt ]]; then
       [[ -n $fam_sub ]] || die '-f ast: needs a language (e.g. -f ast:py); a bare -f ast picks it from the content' 64
       fmt=ast ast_lang=$fam_sub ;;
     log|transcript)
-      [[ -n ${selector:-} || -n $find_query ]] &&
+      [[ $fam == transcript && ( -n ${selector:-} || -n $find_query ) ]] &&
         die "-Q is for ast: -f $fam reads events, not a syntax tree. Drop -Q, or filter rows with -w" 64
+      [[ -n $find_query ]] &&
+        die "-F does not read events: -f $fam. Drop -F, or filter rows with -w" 64
       fmt=$fam fam_fmt=$fam${fam_sub:+:$fam_sub} ;;
     doc|data)
       [[ -n $fam_sub ]] || die "-f $fam: needs a format, e.g. -f doc:html or -f data:json" 64
@@ -1729,6 +1942,13 @@ fi
 # selectors, so they become -Q. KIND:N is sitting_duck's :nth-of-type(N), which it does
 # not have yet (teaguesterling/sitting_duck#359); until it does, duckeye resolves the Nth
 # block of that type itself, and -E KIND:N should then become `-Q 'KIND:Nth(N)' -x`.
+# -E table:SCHEMA.OBJECT is --table (spec 4.11): a NAME, not a number, names a table
+# of a database file. -E table:N keeps meaning the Nth table block of a document.
+if [[ $extract == table:* && ! $extract =~ ^table:[0-9]+$ ]]; then
+  [[ -z $db_table ]] || die '-E table:NAME and --table both name a table; give one' 64
+  db_table=${extract#table:} extract=
+  [[ -n $db_table ]] || die '-E table: needs SCHEMA.OBJECT' 64
+fi
 extract_kind= extract_n=
 if [[ -n $extract ]]; then
   [[ -n ${selector:-} || -n $find_query ]] && die '-E is itself a selection; give either -E or -Q/-F, not both' 64
@@ -1751,6 +1971,8 @@ fi
 [[ -n $explicit_doc && ( -n $where || -n $as_data || -n $columns ) ]] &&
   die '-D reads FILE as a document; -w, -x, -E and -c read rows. Drop one side' 64
 [[ ( -n $where || -n $as_data || -n $columns ) && $mode == full ]] && mode=raw
+# --table reads rows too, so -t takes the data formats with it (spec 4.11: -t as for data).
+[[ -n $db_table && $mode == full ]] && mode=raw
 # -T, -S and -s render a document; the data flags read rows. Combined, the data flag was
 # accepted and then silently dropped (-w as well, since only the data path reads it), so
 # refuse. "Section, then extract" is a real use; it is not built yet.
@@ -1928,6 +2150,16 @@ case $norm in
     fi ;;
 esac
 
+# dbfile_magic FILE -- sqlite or duckdb when FILE's first bytes say it is that database file:
+# "SQLite format 3" at byte 0, or "DUCK" at byte 8 (as the views read a .db, spec 4.11).
+dbfile_magic() {
+  [[ -f $1 && -r $1 ]] || return 1
+  local h; h=$(LC_ALL=C head -c 15 "$1" 2>/dev/null | LC_ALL=C tr -d '\0')
+  if [[ $h == 'SQLite format 3' ]]; then echo sqlite
+  elif [[ $(LC_ALL=C head -c 12 "$1" 2>/dev/null | tail -c 4) == DUCK ]]; then echo duckdb
+  else return 1; fi
+}
+
 # strip_ref PATH: PATH without a git://...@REF revision, for picking a reader by suffix.
 # Only a git:// path has a revision. Anywhere else @ is part of the name: a duckeyefs
 # mount path `book.epub@/sections/349.md` is markdown, and cutting at the @ read it as
@@ -1956,6 +2188,10 @@ if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
     *.sql|*.gql|*.graphql|*.tf|*.tfvars|*.hcl|*.css|\
     *.tab|*.xls|*.git|*/.git|.git|\
     *.csv|*.tsv|*.parquet|*.pq|*.ndjson|*.jsonl|*.yaml|*.yml|*.toml|*.xlsx|*.json) ;;
+    # A database file is read by attaching it (dbfile_kind, spec 4.11): no sniff. A .db is one
+    # only when its first bytes say so; any other .db is sniffed as before.
+    *.duckdb|*.sqlite|*.sqlite3) ;;
+    *.db) dbfile_magic "$f" >/dev/null || { sniff "$f" "$f"; norm=$sniffed; } ;;
     # A bare .log is -f log, by duckeye's own route: panduck's sniff answers no family, and
     # doc_reader's own 'auto' guess of a log inside panduck is going away (panduck #228).
     *.log) norm=family fam_fmt=log ;;
@@ -2019,6 +2255,8 @@ elif [[ -n $fam_fmt ]]; then
   # log: duckeye calls duck_hunt's read_duck_hunt_log itself (decision b5194cf9), so the
   # one missing piece is duck_hunt. DuckDB's own LOAD error is exit 1 and names a path
   # (#61 F1); this is exit 2 and names the fix. duck_hunt is on the community repository.
+  [[ -n $find_query && $mode != raw && $mode != summary && $mode != profile ]] &&
+    die "-F does not read events: -f log. Drop -F, or filter rows with -w" 64
   fam_log=${fam_fmt#log}; fam_log=${fam_log#:}; fam_log=${fam_log:-auto}
   duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql duck_hunt)" >/dev/null 2>&1 ||
     die "-f $fam_fmt needs duck_hunt, which is not installed; run \`duckeye --update\`" 2
@@ -2052,9 +2290,102 @@ is_pandoc_json() {
   [[ -f $target || -n ${from_stdin:-} ]] && grep -q '"pandoc-api-version"' <(head -c 4096 "$target" 2>/dev/null)
 }
 
+# dbfile_kind -- duckdb or sqlite when FILE is a database file (duckeyefs spec 4.11, D16 step
+# 1), as the views decide it: by -f duckdb|sqlite|sqlite3, by the suffix .duckdb, .sqlite or
+# .sqlite3, or for a .db by its first bytes ("SQLite format 3" at 0, "DUCK" at byte 8).
+dbfile_kind() {
+  case $fmt in
+    duckdb) echo duckdb; return 0 ;;
+    sqlite|sqlite3) echo sqlite; return 0 ;;
+    '') ;;
+    *) return 1 ;;
+  esac
+  case $key in
+    *.duckdb) echo duckdb ;;
+    *.sqlite|*.sqlite3) echo sqlite ;;
+    *.db) [[ -f $f && -r $f ]] || return 1
+          dbfile_magic "$f" ;;
+    *) return 1 ;;
+  esac
+}
+
+# dbfile_catalog md|tree -- a database file's catalog, read through $db_att. md is the text the
+# views keep as data/overview.md, byte for byte: a line of counts, then per schema a table
+# of its tables and views (rows for tables, "-" for views, "?" for an object that fails to
+# read) and the table macros it holds, listed only. tree is what -T prints: each schema,
+# then each object as SCHEMA.OBJECT, the name that --table takes, and its kind.
+dbfile_catalog() {
+  local how=$1 cat line t i sch name kind com idx ident params cnt sql= schemas= out nt=0 nv=0 nm=0 ns=0
+  local -A ncol nrow
+  # dkf_cell is md_cell, as the views escape a cell: | becomes \|, a line break a space.
+  cat=$(duckdb -no-agent -noheader -list -separator $'\x1f' -nullvalue '' -c "$db_att
+    CREATE TEMP MACRO dkf_cell(x) AS replace(replace(x, '|', '\|'), chr(10), ' ');
+    SELECT 'o', row_number() OVER (ORDER BY table_schema, table_name), table_schema, dkf_cell(table_name),
+           CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END, dkf_cell(coalesce(TABLE_COMMENT, '')),
+           'dkf_src.\"' || replace(table_schema, '\"', '\"\"') || '\".\"' || replace(table_name, '\"', '\"\"') || '\"'
+    FROM information_schema.tables WHERE table_catalog = 'dkf_src' ORDER BY table_schema, table_name;
+    SELECT 'm', 0, schema_name, dkf_cell(function_name), replace(function_type, '_', ' '),
+           dkf_cell(coalesce(array_to_string(parameters, ', '), '')), dkf_cell(coalesce(comment, ''))
+    FROM duckdb_functions() WHERE database_name = 'dkf_src' AND function_type IN ('macro', 'table_macro')
+    ORDER BY schema_name, function_name;" 2>&1) || die "cannot read $f as a $dbk database: ${cat##*$'\n'}" 1
+  while IFS=$'\x1f' read -r t idx sch name kind com ident; do
+    case $t in
+      o) sql+="SELECT $idx, (SELECT count(*) FROM (DESCRIBE $ident)), (SELECT count(*) FROM $ident);"$'\n'
+         if [[ $kind == table ]]; then ((++nt)); else ((++nv)); fi ;;
+      m) ((++nm)) ;;
+      *) continue ;;
+    esac
+    [[ $'\n'$schemas == *$'\n'"$sch"$'\n'* ]] || { schemas+=$sch$'\n'; ((++ns)); }
+  done <<<"$cat"
+  # One statement an object, read on standard input so a view that fails to read is "?"
+  # and the rest are still counted (-c stops at the first error).
+  if [[ -n $sql ]]; then
+    while IFS=$'\x1f' read -r idx i cnt; do
+      [[ $idx =~ ^[0-9]+$ ]] && ncol[$idx]=$i nrow[$idx]=$cnt
+    done < <(printf '%s%s' "$db_att" "$sql" | duckdb -no-agent -noheader -list -separator $'\x1f' 2>/dev/null)
+  fi
+  schemas=$(printf '%s' "$schemas" | LC_ALL=C sort -u)
+  if [[ $how == tree ]]; then
+    out=
+    while IFS= read -r sch; do
+      [[ -n $sch ]] || continue
+      out+=$sch$'\n'
+      while IFS=$'\x1f' read -r t idx line name kind com ident; do
+        [[ $line == "$sch" ]] || continue
+        case $t in
+          o) out+="  $sch.$name  $kind"$'\n' ;;
+          m) out+="  $sch.$name($com)  $kind"$'\n' ;;
+        esac
+      done <<<"$cat"
+    done <<<"$schemas"
+    [[ -n $out ]] || out=$'(no tables, views or macros)\n'
+    printf '%s' "$out"
+    return 0
+  fi
+  out="# ${f_no_ref##*/}"$'\n\n'"$([[ $dbk == sqlite ]] && echo SQLite || echo DuckDB) database, read only. $ns schema(s), $nt table(s), $nv view(s), $nm macro(s)."$'\n'
+  while IFS= read -r sch; do
+    [[ -n $sch ]] || continue
+    out+=$'\n'"## $sch"$'\n\n''| object | kind | rows | columns | comment |'$'\n''|---|---|---|---|---|'$'\n'
+    local macros=
+    while IFS=$'\x1f' read -r t idx line name kind com ident; do
+      [[ $line == "$sch" ]] || continue
+      case $t in
+        o) i=${ncol[$idx]:-?} cnt=${nrow[$idx]:-?}
+           [[ $kind == table ]] || cnt=-
+           out+="| $name | $kind | $cnt | $i | $com |"$'\n' ;;
+        # A macro's row is: name, kind, parameters (in com), comment (in ident).
+        m) macros+="| $name | $kind | $com | $ident |"$'\n' ;;
+      esac
+    done <<<"$cat"
+    [[ -z $macros ]] ||
+      out+=$'\nMacros (listed only; running them comes with catalog files):\n\n| macro | kind | parameters | comment |\n|---|---|---|---|\n'$macros
+  done <<<"$schemas"
+  printf '%s' "$out"
+}
+
 is_data_file() {
   case "$fmt" in
-    csv|tsv|parquet|pq|ndjson|jsonl|yaml|yml|toml|excel|xlsx|xls|zip|git|lines)
+    csv|tsv|parquet|pq|ndjson|jsonl|yaml|yml|toml|excel|xlsx|xls|zip|git|lines|duckdb|sqlite|sqlite3)
       return 0 ;;
     json)
       is_pandoc_json "$f" && return 1 || return 0 ;;
@@ -2074,7 +2405,7 @@ is_data_file() {
     *.json)
       is_pandoc_json "$f" && return 1 || return 0 ;;
   esac
-  return 1
+  dbfile_kind >/dev/null
 }
 
 # -Q on YAML or JSON reads the file as a syntax tree, as code does, and prints each
@@ -2153,10 +2484,13 @@ if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f 
 fi
 
 src=$(q "$f")
+# gsrc: for the readers that glob. A name that exists as written opens that file; one that does not
+# stays a glob (`-d 'data/*.parquet'`).
+gsrc=$src; [[ -e $f ]] && gsrc=$(glob_lit "$src")
 # The markdown reader as a table: one duck_block per row, by name or (md_text) by text.
 md_reader="read_markdown_blocks('$src')"
 [[ -n $md_text ]] &&
-  md_reader="(SELECT unnest(parse_markdown_to_duck_blocks(content), max_depth := 2) FROM read_text('$src'))"
+  md_reader="(SELECT unnest(parse_markdown_to_duck_blocks(content), max_depth := 2) FROM read_text('$gsrc'))"
 # ast:X names sitting_duck's language; empty keeps sitting_duck's own detection.
 ast_lang_arg=; [[ -n $ast_lang ]] && ast_lang_arg=", '$(q "$ast_lang")'"
 # -T on code ends a line with the lines it spans, "parse(s) -> u32  L8-10". A line
@@ -2182,6 +2516,144 @@ exts= doc= zim_open= premacro= data_pre= whole_doc= src_doc= src_doc_base= src_a
   raw|summary|profile) die "-n numbers source code lines; it does not apply to data modes" 64 ;;
   toc)                 die "-n numbers source code lines; it does not apply to -T" 64 ;;
 esac
+
+# A database file (duckeyefs spec 4.11, D16 step 1). It is attached READ_ONLY in this
+# in-memory session with no extension autoloaded or installed, so reading it runs nothing
+# and reaches no network; a view whose plan needs more fails, as in the views. With no
+# --table, duckeye prints the overview that the views keep as data/overview.md (the same
+# text), and -T lists schemas and objects. --table SCHEMA.OBJECT (or -E table:SCHEMA.OBJECT)
+# reads one table or view as a data file is read: -w -c -l -t -z -Z work as they do there.
+dbk=$(dbfile_kind) || dbk=
+[[ -n $db_table && -z $dbk ]] &&
+  die "--table reads one table or view of a database file (.duckdb, .sqlite, .sqlite3, or a .db that is one); $f is not one" 64
+db_from=
+if [[ -n $dbk ]]; then
+  db_att="SET autoload_known_extensions=false; SET autoinstall_known_extensions=false; "
+  if [[ $dbk == sqlite ]]; then
+    db_att+="$(duckeye_load_sql sqlite)ATTACH '$src' AS dkf_src (TYPE sqlite, READ_ONLY); "
+    duckdb -no-agent -c "SET autoload_known_extensions=false; $(duckeye_load_sql sqlite)" >/dev/null 2>&1 ||
+      die "reading a SQLite file needs the sqlite extension, and it did not load; run \`duckeye --init\`" 2
+  else
+    db_att+="ATTACH '$src' AS dkf_src (READ_ONLY); "
+  fi
+  if [[ -n $db_table ]]; then
+    [[ $mode == toc ]] && die "-T lists the whole database; drop --table, or drop -T to read the table" 64
+    [[ $mode == raw || $mode == summary || $mode == profile ]] ||
+      die "--table reads rows; it does not combine with -S or -s" 64
+    if [[ $db_table == *.* ]]; then db_sch=${db_table%%.*} db_obj=${db_table#*.}
+    else db_sch=main db_obj=$db_table; fi
+    [[ -n $db_sch && -n $db_obj ]] || die "--table needs SCHEMA.OBJECT, got '$db_table'" 64
+    # Refuse a name the file does not have here, with the names it does have, rather than
+    # leave DuckDB's catalog error to say it.
+    db_hit=$(duckdb -no-agent -noheader -list -c "$db_att SELECT count(*) FROM information_schema.tables
+      WHERE table_catalog = 'dkf_src' AND table_schema = '$(q "$db_sch")' AND table_name = '$(q "$db_obj")';" 2>/dev/null) ||
+      die "cannot open $f as a $dbk database" 1
+    if [[ $db_hit != 1 ]]; then
+      db_names=$(duckdb -no-agent -noheader -list -c "$db_att SELECT string_agg(table_schema || '.' || table_name, ', ' ORDER BY table_schema, table_name)
+        FROM information_schema.tables WHERE table_catalog = 'dkf_src';" 2>/dev/null)
+      die "$f has no table or view $db_sch.$db_obj${db_names:+; it has $db_names}" 64
+    fi
+    data_pre+=$db_att
+    db_from="dkf_src.\"${db_sch//\"/\"\"}\".\"${db_obj//\"/\"\"}\""
+  else
+    case $mode in
+      raw|toc) ;;
+      summary|profile)
+        die "$f is a database: -z and -Z summarise one table; name it with --table SCHEMA.OBJECT" 64 ;;
+      *) die "$f is a database, with no sections or text: read its overview (duckeye FILE) or one table (--table SCHEMA.OBJECT)" 64 ;;
+    esac
+    [[ -n $where$columns$limit$as_data${selector:-}$find_query$extract ]] &&
+      die "-w, -c, -l, -x, -Q, -F and -E read rows of one table; name it with --table SCHEMA.OBJECT" 64
+    case $out_fmt in
+      ansi|md|markdown|text) ;;
+      *) die "the overview of a database is markdown; -t $out_fmt applies to one table (--table SCHEMA.OBJECT)" 64 ;;
+    esac
+    db_out=$(dbfile_catalog "$([[ $mode == toc ]] && echo tree || echo md)") || exit $?
+    if [[ -n $out_file ]]; then
+      printf '%s\n' "$db_out" > "$out_file" || die "cannot write $out_file" 1
+    else
+      printf '%s\n' "$db_out"
+    fi
+    exit 0
+  fi
+fi
+
+# -n on a markdown or text file (duckeyefs spec 4.9, D14): its FILE lines, numbered like
+# cat -n, so `sed -n 120p FILE` finds line 120. The plain view prints the whole file; -S
+# prints the section, from its heading to the line before the next heading of the same or
+# a higher level, blank lines at its end dropped. These are the bytes of the views' `doc`
+# and doc/sec/KEY. Headings are ATX headings (# at the start of a line, then a space or a
+# tab) outside code fences; NAME matches a heading's text as -S does, a glob that may match
+# part of it with case ignored, and the first heading in the file that matches is the one.
+md_lines=
+if [[ -n $number_lines && $f != zim://* && $f != git://* && -f $f ]]; then
+  case $norm in
+    md) md_lines=1 ;;
+    '') [[ -z $fmt && ( $key == *.md || $key == *.markdown || $key == *.txt ) ]] && md_lines=1 ;;
+  esac
+fi
+if [[ -n $md_lines ]]; then
+  [[ -n ${selector:-}$find_query$extract_kind$as_data ]] &&
+    die "-n with -Q, -F or -E on a document is not built yet: its blocks carry no source lines. Use -n alone or with -S" 64
+  [[ $mode == search ]] &&
+    die "-n with -s on a document is not built yet: its matches carry no source lines. Use -n alone or with -S" 64
+  [[ $mode == full || $mode == section ]] || die "-n numbers a document's lines in the plain view and with -S" 64
+  [[ -n $sheet$reader ]] && die "-n prints the file's own lines; --sheet and --reader change blocks, not lines" 64
+  case $out_fmt in
+    ansi|md|markdown|text) ;;
+    *) die "-n prints the file's own lines as text; -t $out_fmt does not apply" 64 ;;
+  esac
+  md_a=1 md_z=
+  if [[ $mode == section ]]; then
+    md_heads=$(LC_ALL=C awk '
+      { sub(/\r$/, "") }
+      open != "" {
+        t = $0; sub(/^[ \t]+/, "", t)
+        if (index(t, open) == 1) { r = t; c = substr(open, 1, 1); while (substr(r, 1, 1) == c) r = substr(r, 2); gsub(/[ \t]/, "", r); if (r == "") open = "" }
+        next
+      }
+      { t = $0; sub(/^[ \t]+/, "", t) }
+      t ~ /^```/ || t ~ /^~~~/ { c = substr(t, 1, 1); n = 0; while (substr(t, n + 1, 1) == c) n++; open = ""; for (k = 0; k < n; k++) open = open c; next }
+      /^#/ {
+        n = 0; while (substr($0, n + 1, 1) == "#") n++
+        if (n <= 6 && substr($0, n + 1, 1) ~ /[ \t]/) {
+          x = substr($0, n + 1); sub(/^[ \t]+/, "", x); sub(/[ \t]+$/, "", x); sub(/#+$/, "", x); sub(/[ \t]+$/, "", x)
+          p = index(x, " {"); if (p) x = substr(x, 1, p - 1); sub(/[ \t]+$/, "", x)
+          printf "%d\t%d\t%s\n", NR, n, x
+        }
+      }
+      END { printf "END\t%d\n", NR }' "$f")
+    # -S's glob: * and ? as in a shell, every other character literal, case ignored.
+    md_glob=$arg; md_glob=${md_glob//\\/\\\\}; md_glob=${md_glob//[/\\[}; md_glob=${md_glob//]/\\]}
+    md_lv= md_total=
+    while IFS=$'\t' read -r md_n md_l md_t; do
+      if [[ $md_n == END ]]; then md_total=$md_l; continue; fi
+      if [[ -z $md_lv ]]; then
+        shopt -s nocasematch
+        [[ $md_t == *$md_glob* ]] && md_a=$md_n md_lv=$md_l
+        shopt -u nocasematch
+      elif [[ -z $md_z ]] && (( md_l <= md_lv )); then
+        md_z=$((md_n - 1))
+      fi
+    done <<<"$md_heads"
+    [[ -n $md_lv ]] || die "no section matching '$arg' in $f" 1
+    md_z=${md_z:-$md_total}
+  fi
+  md_out=$(LC_ALL=C awk -v a="$md_a" -v z="$md_z" -v trim="$([[ $mode == section ]] && echo 1)" '
+    { sub(/\r$/, ""); l[NR] = $0 }
+    END {
+      if (z == "") z = NR
+      if (trim) while (z > a && l[z] ~ /^[ \t]*$/) z--
+      for (i = a; i <= z && i <= NR; i++) printf "%6d\t%s\n", i, l[i]
+    }' "$f"; printf x)
+  md_out=${md_out%x}
+  if [[ -n $out_file ]]; then
+    printf '%s' "$md_out" > "$out_file" || die "cannot write $out_file" 1
+  else
+    printf '%s' "$md_out"
+  fi
+  exit 0
+fi
 
 # A ZIM entry is whatever its mimetype says, not always HTML: a Gutenberg archive is
 # mostly images, and even a Wikipedia carries CSS and JS. Dispatching on zim_mimetype
@@ -2379,7 +2851,8 @@ doc_select() {
     die "-Q: an attribute on a context node is not supported for documents yet ($selector).
        Put the attribute on the selected node, or see teaguesterling/sitting_duck#117" 64
   fi
-  exts+=" sitting_duck"
+  # markdown too: duckeye_doc_nodes reads each heading's {#id} from duck_blocks_to_md.
+  exts+=" sitting_duck markdown"
   # SEMANTIC_TYPE is not in duckdb_types(), so typed NULLs must be borrowed from a
   # zero-row read_ast() of a real source file. duckeye itself is one, and is always
   # present. sitting_duck#117 ask 2 would remove this.
@@ -2400,7 +2873,7 @@ doc_select() {
   # `heading#alpha` and `heading#week-one` all match, and neither key is matched
   # loosely -- `heading#install` and `heading#INSTALLATION` still exit 1.
   #
-  # __qb, __qn and __qe are built once either way, so what pass 2 adds is one more
+  # __qb, __qa and __qe are built once either way, so what pass 2 adds is one more
   # run of the selector engine over the same rows. MEASURED on a 72,000-block
   # markdown file, three runs each: `-Q 'heading'` is unchanged at 3.2 s, and
   # `-Q 'heading#section-7'` goes from 2.7-3.0 s to 5.1-5.2 s -- about +2.4 s.
@@ -2417,29 +2890,25 @@ doc_select() {
                UNION SELECT node_id FROM ast_select_from('__qi',
                  regexp_replace('$qsel', '\\[[^\\]]*\\]', '', 'g'))"
   fi
-  premacro+="CREATE OR REPLACE TEMP TABLE __qb AS
+  # A log's blocks are renamed to tool, file and event before the projection, and the
+  # attributes -Q matches are the renamed ones. __qb keeps each block as it is, to render.
+  local qlog='' qrel="'__qd'" qdom=doc
+  if [[ ${fam_fmt:-} == log* ]]; then
+    qrel="'__ql'" qdom=log
+    qlog="CREATE OR REPLACE TEMP TABLE __ql AS SELECT * FROM duckeye_log_node_blocks('__qd');
+    UPDATE __qb SET atr = l.attributes
+      FROM (SELECT row_number() OVER () AS ord, attributes FROM __ql) l WHERE l.ord = __qb.ord;"
+  fi
+  premacro+="$DUCKEYE_SQL_NODES
+    CREATE OR REPLACE TEMP TABLE __qb AS
       SELECT row_number() OVER () AS ord, b.level AS lvl, b.element_type AS ty,
              b.kind AS knd,
              coalesce(b.content,'') AS nm, b.attributes AS atr, b AS blk
       FROM (SELECT unnest(blocks) AS b FROM ($doc));
-    CREATE OR REPLACE TEMP TABLE __qn AS
-      SELECT 1 AS node_id, 0 AS ord, (SELECT min(lvl) FROM __qb) - 1 AS lvl, 'document' AS ty, '' AS nm
-      UNION ALL SELECT ord + 1, ord, lvl, ty, nm FROM __qb;
-    -- Each node's parent (the last node before it at a lower level) and the end of its
-    -- span (the first node after it at the same level or above), from one windowed pass
-    -- per distinct level. These were correlated subqueries per node -- quadratic, 13 s
-    -- of the node table's build at 18,000 rows. Levels are few, so this stays linear.
-    CREATE OR REPLACE TEMP TABLE __qe AS
-      WITH lv AS (SELECT DISTINCT lvl AS l FROM __qn),
-           x AS (SELECT n.node_id, n.ord, n.lvl, lv.l,
-                   max(CASE WHEN n.lvl < lv.l THEN n.node_id END) OVER (PARTITION BY lv.l ORDER BY n.ord
-                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS parent_id,
-                   min(CASE WHEN n.lvl <= lv.l THEN n.ord END) OVER (PARTITION BY lv.l ORDER BY n.ord
-                       ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS nxt
-                 FROM __qn n, lv)
-      SELECT node_id, ord, lvl, parent_id, coalesce(nxt, (SELECT max(ord) + 1 FROM __qn)) AS e
-      FROM x WHERE l = lvl;
-    -- INHERIT sitting_duck's node schema, then fill it BY NAME. A hand-written column
+    -- The node projection is duckeye_doc_nodes (see KEY RULE above it). unnest keeps __qb's
+    -- order, which is the document's.
+    CREATE OR REPLACE TEMP VIEW __qd AS SELECT unnest(blk) FROM __qb ORDER BY ord;
+    ${qlog}    -- INHERIT sitting_duck's node schema, then fill it BY NAME. A hand-written column
     -- list is what broke here: sitting_duck gained a \`receiver\` column by the time it
     -- was published for v1.5.6, the list did not have it, and ast_select_from('__qa', ..)
     -- stopped binding --
@@ -2454,28 +2923,21 @@ doc_select() {
     -- (receiver, semantic_type, qualified_name, parameters, scope -- and whatever is added
     -- next) is simply NULL, rather than a Binder Error on the next upstream addition. It
     -- also replaces four borrowed-type subqueries with one, which is what they were for.
-    CREATE OR REPLACE TEMP TABLE __qa AS SELECT * FROM read_ast('$qself') WHERE false;
+    CREATE OR REPLACE TEMP TABLE __qa AS
+      SELECT *, NULL::VARCHAR AS domain, NULL::VARCHAR AS file, NULL::VARCHAR AS key
+      FROM read_ast('$qself') WHERE false;
     INSERT INTO __qa (node_id, type, flags, name, signature_type, modifiers, annotations,
                       file_path, language, start_line, end_line, parent_id, depth,
-                      sibling_index, children_count, descendant_count, peek)
-      SELECT a.node_id::BIGINT, a.ty::VARCHAR,
-             0::UTINYINT, a.nm::VARCHAR,
+                      sibling_index, children_count, descendant_count, peek, domain, file, key)
+      SELECT node_id, type, 0::UTINYINT, name,
              NULL::VARCHAR, NULL::VARCHAR[], NULL::VARCHAR,
-             '$src'::VARCHAR, 'duck_block',
-             NULL::UINTEGER, NULL::UINTEGER,
-             e.parent_id::BIGINT,
-             a.lvl::UINTEGER,
-             (row_number() OVER (PARTITION BY e.parent_id ORDER BY a.ord) - 1)::INTEGER,
-             -- Children are the nodes one level down whose parent this is. The old
-             -- in-span count agreed with this on every node measured, including
-             -- level skips: a node two levels down names this parent but is no child.
-             coalesce(c.n, 0)::UINTEGER,
-             (e.e - a.ord - 1)::UINTEGER,
-             a.nm::VARCHAR
-      FROM __qn a JOIN __qe e ON e.node_id = a.node_id
-      LEFT JOIN (SELECT k.parent_id, count(*) AS n FROM __qe k JOIN __qe p ON p.node_id = k.parent_id
-                 WHERE k.lvl = p.lvl + 1 GROUP BY k.parent_id) c ON c.parent_id = a.node_id
-      ORDER BY a.node_id;
+             file_path, language, NULL::UINTEGER, NULL::UINTEGER,
+             parent_id, depth, sibling_index, children_count, descendant_count, peek,
+             domain, file, key
+      FROM duckeye_doc_nodes($qrel, '$src', dom := '$qdom') ORDER BY node_id;
+    -- The selection below walks spans and parents; they are the node table's own columns.
+    CREATE OR REPLACE TEMP TABLE __qe AS
+      SELECT node_id, node_id - 1 AS ord, parent_id, node_id + descendant_count AS e FROM __qa;
     CREATE OR REPLACE TEMP TABLE __qat AS
       SELECT ord + 1 AS node_id, unnest(map_keys(atr)) AS key, unnest(map_values(atr)) AS value
       FROM __qb WHERE atr IS NOT NULL AND len(map_keys(atr)) > 0;
@@ -2541,7 +3003,7 @@ doc_select() {
   doc="WITH RECURSIVE
          m AS (SELECT e.ord, e.e FROM __qs s JOIN __qe e ON e.node_id = s.node_id),
          cover AS (SELECT n.ord, max(m.e) OVER (ORDER BY n.ord ROWS UNBOUNDED PRECEDING) AS c
-                   FROM __qn n LEFT JOIN m ON m.ord = n.ord),
+                   FROM __qe n LEFT JOIN m ON m.ord = n.ord),
          anc(node_id) AS (SELECT e.parent_id FROM m JOIN __qb b ON b.ord = m.ord
                             JOIN __qe e ON e.ord = m.ord
                           WHERE b.knd = 'block' AND e.parent_id IS NOT NULL
@@ -2567,16 +3029,16 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
         from="read_yaml('$src')"
         exts="yaml"
       elif [[ $key == *.toml ]]; then
-        from="(SELECT parse_toml(content) AS toml FROM read_text('$src'))"
+        from="(SELECT parse_toml(content) AS toml FROM read_text('$gsrc'))"
         exts="toml"
       elif [[ $key == *.xlsx || $key == *.xls ]]; then
-        from="read_xlsx('$src')"
+        from="read_xlsx('$gsrc')"
         exts="excel"
       elif [[ $key == *.zip ]]; then
         from="zip_contents('$src')"
         exts="zipfs"
       elif [[ $key == *.json || $key == *.ndjson || $key == *.jsonl ]]; then
-        from="read_json('$src')"
+        from="read_json('$gsrc')"
       # All three data modes (-d, -z, -Z) share this one reader selection, so a document
       # routed here is readable by all three. That was guarded to `mode == raw` when #27
       # landed, because Teague had deferred the document profile ("a future state",
@@ -2595,7 +3057,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       elif [[ $key == *.md || $key == *.markdown ]]; then
         from=$md_reader; exts="markdown"
       elif [[ $key == *.htm || $key == *.html ]]; then
-        from="read_html_blocks('$src')"; exts="webbed"
+        from="read_html_blocks('$gsrc')"; exts="webbed"
       elif [[ $key == *.docx || $key == *.odt || $key == *.epub || $key == *.org || \
               $key == *.tex || $key == *.rtf || $key == *.textile || \
               $key == *.mediawiki || $key == *.ipynb ]]; then
@@ -2646,27 +3108,27 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
             from="read_text('$src')"
           fi
         else
-          from="'$src'"
+          from="'$gsrc'"
         fi
       fi ;;
-    csv|tsv|txt|text)  from="read_csv('$src')" ;;
-    parquet|pq)        from="read_parquet('$src')" ;;
-    json|ndjson|jsonl) from="read_json('$src')" ;;
+    csv|tsv|txt|text)  from="read_csv('$gsrc')" ;;
+    parquet|pq)        from="read_parquet('$gsrc')" ;;
+    json|ndjson|jsonl) from="read_json('$gsrc')" ;;
     pdf)               from="read_pdf('$src')"; exts="pdf" ;;
     yaml|yml)          from="read_yaml('$src')"; exts="yaml" ;;
-    toml)              from="(SELECT parse_toml(content) AS toml FROM read_text('$src'))"; exts="toml" ;;
-    excel|xlsx|xls)    from="read_xlsx('$src')"; exts="excel" ;;
+    toml)              from="(SELECT parse_toml(content) AS toml FROM read_text('$gsrc'))"; exts="toml" ;;
+    excel|xlsx|xls)    from="read_xlsx('$gsrc')"; exts="excel" ;;
     zip)               from="zip_contents('$src')"; exts="zipfs" ;;
     # Documents by name, so stdin can be read as blocks too (stdin under -d needs -f).
     md|markdown)       from=$md_reader; exts="markdown" ;;
-    html|htm)          from="read_html_blocks('$src')"; exts="webbed" ;;
+    html|htm)          from="read_html_blocks('$gsrc')"; exts="webbed" ;;
     # One table block's content on its own, {"headers": [...], "rows": [[...]]} -- what
     # `-t blocks` writes in a table's content field. panduck reads it back, typed.
-    table)             data_pre+="SET VARIABLE __duckeye_x = (SELECT content FROM read_text('$src')); "
+    table)             data_pre+="SET VARIABLE __duckeye_x = (SELECT content FROM read_text('$gsrc')); "
                        from="panduck_table_read(getvariable('__duckeye_x'))"; exts="panduck" ;;
     git)               local_repo=${src%/.git}; local_repo=${local_repo%.git}
                        from="git_log('${local_repo:-.}')"; exts="duck_tails" ;;
-    lines)             from="read_lines('$src')"; exts="read_lines" ;;
+    lines)             from="read_lines('$gsrc')"; exts="read_lines" ;;
     ast|code)          if [[ -n ${selector:-} ]]; then
                          from="ast_select('$src', '$(q "$selector")'${ast_lang:+, language := '$(q "$ast_lang")'})"
                        else
@@ -2679,8 +3141,11 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     # quackie_stack's own rows, called directly (decision b5194cf9; see the probe).
     transcript)        from="read_session('$src', runtime := '$(q "$fam_runtime")', filename := false)"
                        exts="markdown duck_block_utils quackie_stack" ;;
+    duckdb|sqlite|sqlite3) ;;           # a database file's table: db_from, below
     *)                 die "unknown format for -d: $fmt" ;;
   esac
+  # --table: one table or view of the attached database file, read as any other source.
+  [[ -n $db_from ]] && from=$db_from exts=
 
   if [[ $f == git://* ]]; then
     exts="$exts duck_tails"
@@ -3196,7 +3661,7 @@ case "$case_key" in                # NB: patterns unquoted, or globbing is disab
     doc="SELECT list(b) AS blocks FROM $md_reader b" ;;
   *.htm|*.html)
     exts="webbed"
-    doc="SELECT list(b) AS blocks FROM read_html_blocks('$src'$html_args) b" ;;
+    doc="SELECT list(b) AS blocks FROM read_html_blocks('$gsrc'$html_args) b" ;;
   *.pdf)
     exts="markdown pdf"
     # Both paths go through read_pdf, which is the only reader that knows where the
@@ -3476,7 +3941,7 @@ CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "
   http*://*)
     # Assume http(s):// with no extension is HTML
     exts="webbed"
-    doc="SELECT list(b) AS blocks FROM read_html_blocks('$src'$html_args) b" ;;
+    doc="SELECT list(b) AS blocks FROM read_html_blocks('$gsrc'$html_args) b" ;;
   *)
     die "unsupported extension: ${f##*/}" 2 ;;
 esac
@@ -3664,7 +4129,7 @@ esac
 # -Q .func, -S/-s on code), and numbering it from 1 would print WRONG numbers -- so refuse
 # it, loudly. From v1.19.0 those blocks carry start_line and this never fires.
 if [[ -n $number_lines ]]; then
-  [[ -n ${code_src:-} ]] || die "-n numbers source code lines; '$f' is not source code" 64
+  [[ -n ${code_src:-} ]] || die "-n numbers source code and markdown or text files by their lines; '$f' is neither (block numbers for DOCX, EPUB and HTML come later)" 64
   doc="SELECT CASE
   WHEN len(list_filter(blocks, lambda b: b.element_type = 'code' AND b.attributes['start_line'] IS NULL)) > 0
   THEN error('-n: line numbers for definitions (-Q .func/.class, -S/-s on code) need sitting_duck''s ast_to_blocks to carry start_line (teaguesterling/duckeye#14)')

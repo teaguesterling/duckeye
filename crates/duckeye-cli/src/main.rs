@@ -64,7 +64,8 @@ fn print_line(s: &str) {
 }
 
 /// The document in one connection: load the extensions the query needs, then run the core's
-/// SQL with the path as its one parameter.
+/// SQL with the path as its one parameter. The plan makes a Render only for a file that exists, so the
+/// path is escaped for a reader that globs (B1): it opens that file.
 fn render(r: &plan::Render) -> Result<String, String> {
     let sql = duckeye_core::reader::render_sql(r.reader, r.output, r.reading).ok_or("no render SQL")?;
     let conn = duckdb::Connection::open_in_memory().map_err(|e| e.to_string())?;
@@ -73,7 +74,7 @@ fn render(r: &plan::Render) -> Result<String, String> {
         load += &format!("LOAD {e}; ");
     }
     conn.execute_batch(&load).map_err(|e| format!("load: {e}"))?;
-    let out: Option<String> = conn.query_row(&sql, [&r.path], |row| row.get(0)).map_err(|e| e.to_string())?;
+    let out: Option<String> = conn.query_row(&sql, [duckeye_core::data::reader_path(r.reader, &r.path).as_ref()], |row| row.get(0)).map_err(|e| e.to_string())?;
     match out {
         // duckdb prints a blank line for a NULL row; the script then reports "nothing". Its job.
         Some(s) if s.chars().any(|c| !c.is_whitespace()) => Ok(s),

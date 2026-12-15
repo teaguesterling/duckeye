@@ -47,8 +47,9 @@ usage: duckeye [OPTION]... [FILE]
 | `-w` | `--where EXPR` | SQL `WHERE` expression for filtering; implies data mode |
 | `-c` | `--columns A,B` | Keep only these columns, in order, after `-w` and `-l`. Each name is quoted for you (`-c 'Name,Model ID'`); implies data mode |
 | `-x` | `--as-data` | Read a selection (`-Q`, `-E`) as data: a lone table block, or a `csv`/`tsv`/`json`/`jsonl` code block, becomes its rows. With no selection, reads the document's only table, or else its only embedded data block |
-| `-E` | `--extract SPEC` | Select and read as data: `KIND:N` is the Nth block of that type from 1 (`table:2`, `code:1`); `KIND#ID` and `KIND` are `-Q` selectors (`table#my-info`). Implies `-x` |
-| `-n` | `--number` | Number source code lines by file line, like `cat -n` (code views only) |
+| `-E` | `--extract SPEC` | Select and read as data: `KIND:N` is the Nth block of that type from 1 (`table:2`, `code:1`); `KIND#ID` and `KIND` are `-Q` selectors (`table#my-info`). Implies `-x`. On a database file, `-E table:SCHEMA.OBJECT` is `--table` |
+| | `--table SCHEMA.OBJECT` | Read one table or view of a database file (`.duckdb`, `.sqlite`, `.sqlite3`, or a `.db` whose first bytes say it is one), attached read-only with no extension autoloaded. `OBJECT` alone is in schema `main`. Then `-w`, `-c`, `-l`, `-t`, `-z`, `-Z` apply as to a data file. With no `--table`, a database file prints its overview (the same text as the duckeyefs `data/overview.md`), and `-T` lists each schema and its objects as `SCHEMA.OBJECT`. A name the file does not have exits 64 and lists the names it has. `.sqlite` needs the `sqlite` extension (`duckeye --init`) |
+| `-n` | `--number` | Number lines by file line, like `cat -n`: code views, and markdown or text files (plain view and `-S`) |
 | `-l` | `--limit N` | Cap row count in data modes or ZIM search listings (was `-n` before 0.26) |
 | | `--color WHEN` | Color handling: `auto` (default), `always`, `never` |
 | | `--init` | Install DuckDB extensions and exit |
@@ -59,6 +60,40 @@ usage: duckeye [OPTION]... [FILE]
 
 ---
 
+## Node Keys (`-Q`)
+
+`-Q` on a document or a log runs on a node table, built by the `duckeye_doc_nodes(rel, file)` macro.
+A log has its own node types and keys: see [`-Q` on a log](formats.md#-q-on-a-log). The rest of
+this section is about documents.
+`rel` names a table of duck_blocks, one block a row. Each node has `domain` (`doc`), `file`
+and `key`. No `-Q` output prints them yet. The key is `doc/KIND/KEY`.
+
+| Node | Key |
+|---|---|
+| Document root | `doc` |
+| Heading | `doc/sec/KEY`. KEY is an explicit `{#id}`, else a slug of the title (see below). A KEY used by two headings takes its parent heading's KEY in front, joined with `.` |
+| Code block | `doc/code/SEC`, where SEC is the key of its section (the last heading before it), else `_top` |
+| Table | `doc/table/NAME`: the KEY of the nearest heading, without its parent, else `table-N` (the N-th table) |
+| Inline element | `doc/inline/TYPE/SEC` |
+| Any other block | `doc/TYPE/SEC`, for example `doc/paragraph/SEC` |
+
+The KEY of a heading is the duckeyefs rule. The slug is the title in lower case, with `-` for
+each run of characters that are not letters, numbers or vowel signs (48 characters at most,
+else `section`). The id that a reader generates for a heading is not used. An explicit
+`{#id}` that is the same as that generated id cannot be seen, so the slug applies.
+SQL has no exact copy of the duckeyefs letter test. Some rare marks, and characters that are
+newer than DuckDB's Unicode tables, can give a different slug.
+
+A second node with the same path takes `~2`, the third `~3`. A second table name takes `-2`.
+A number is skipped when the suffixed path is the path of another node, so keys are unique.
+In a KEY, `/` is `%2F` and `%` is `%25`.
+
+Keys are not stable across every edit. A `~N`, `-N` or `table-N` is a count in document
+order, so an edit above can change it. A section key changes when its title changes, or when
+another heading takes the same title.
+
+---
+
 ## Environment Variables
 
 | Variable | Default | Purpose |
@@ -66,7 +101,7 @@ usage: duckeye [OPTION]... [FILE]
 | `DUCKEYE_BASE` | `duck_block_utils` | DuckDB extensions always loaded for document rendering |
 | `DUCKEYE_EXTS` | `""` | Extra DuckDB extensions to `LOAD` on startup |
 | `DUCKEYE_PAGER`| `less -R` | Pager binary executed when `-p` is active |
-| `DUCKEYE_OFFICIAL` | `http aws excel` | Official extensions installed by `--init` |
+| `DUCKEYE_OFFICIAL` | `http aws excel sqlite` | Official extensions installed by `--init` |
 | `DUCKEYE_COMMUNITY` | `duck_block_utils markdown webbed zim pdf yaml toml read_lines duck_tails zipfs sitting_duck panduck dmb duck_hunt` | Community extensions installed by `--init` |
 | `DUCKEYE_QUERYFARM` | `textplot http_client` | Extensions `--init` installs from Query.Farm's repository, a third-party source. Set it empty to decline: `-Z` then has no sparklines, and `-F` and `-R` do not work |
 | `DUCKEYE_QUERYFARM_URL` | `https://duckdb-extensions.query.farm` | Prefix of Query.Farm's repository |
@@ -90,6 +125,6 @@ The old socket, `DUCKEYE_LLM_API` and `DUCKEYE_TIINY_HOST` settings are gone. Wi
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | General error (no section match, unreadable file, SQL error) |
+| `1` | General error (no section or `-Q` match, unreadable file, SQL error) |
 | `2` | Unsupported format, or a needed extension does not load or is too old (for example `-f log` without duck_hunt) |
 | `64` | Command line usage error (invalid flag or argument) |

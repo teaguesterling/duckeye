@@ -1917,8 +1917,9 @@ chmod 755 "$TMP/ro-tmpdir"
 # -n USED to be the row limit. Reading `-n 5` as "number lines, file 5" would fail far
 # from the cause, so a bare number after -n refuses and names the new flag.
 dies_with 'old -n N names -l'  'use -l' $DUCKEYE -r -n 2 "$TMP/test_code.py"
-# A document has no source lines to cite; ignoring -n there would be a silent no-op.
-dies_with '-n on a document refuses' 'source code' $DUCKEYE -n "$TMP/doc.md"
+# HTML has no source lines to cite (block numbers come later, D14); ignoring -n there
+# would be a silent no-op. Markdown and text files are numbered: see the D14 section.
+dies_with '-n on an HTML document refuses' 'block numbers' $DUCKEYE -n "$TMP/doc.html"
 
 echo 'code & document intelligence'
 has 'find ASTCSS mock'            'execute'        env DUCKEYE_MOCK_ASTCSS='.func#execute' $DUCKEYE --find "find execute function" "$TMP/test_code.py"
@@ -3343,6 +3344,60 @@ has '--emit-sql: duckeye_toc_text runs in a bare duckdb' $'Top\n  Sub' \
 # the rules here could drift from the one both duckeyes run.
 no_leak '--emit-sql has no reader macros' 'duckeye_reader' $DUCKEYE --emit-sql
 no_leak '--emit-sql has no reader group' '-- group: reader' $DUCKEYE --emit-sql
+# duckeye_doc_nodes is the one projection from blocks to addressable nodes: -Q, duckeyefs and
+# later indexes all name a unit by its `key`, so the key rule is the contract these pin. Hand
+# built blocks, so no reader decides the ids: one heading has none and takes a title slug.
+cat >"$TMP/nodes.sql" <<'EOF'
+CREATE TEMP TABLE t AS FROM (VALUES
+  ('block', 'heading', 'Installer options', 1, 'text', MAP {'heading_level': '1', 'id': 'installer-options'}, 0),
+  ('block', 'code', 'ls', 1, 'text', MAP {'language': 'sh'}, 1),
+  ('block', 'code', 'pwd', 1, 'text', MAP {'language': 'sh'}, 2),
+  ('block', 'heading', 'What''s new, 2/3?', 1, 'text', MAP {'heading_level': '2'}, 3),
+  ('block', 'heading', 'Installer options', 1, 'text', MAP {'heading_level': '2', 'id': 'installer-options'}, 4),
+  ('block', 'table', '', 1, 'json', MAP {}, 5)
+) v(kind, element_type, content, level, encoding, attributes, element_order);
+EOF
+nodes_q() { env -u AI_AGENT -u CLAUDECODE duckdb -list -noheader \
+    -s "LOAD markdown; LOAD duck_block_utils; $(cat "$TMP/core.sql")" -s "$(cat "$TMP/nodes.sql")" -s "$1;"; }
+exact 'duckeye_doc_nodes: section keys (id, title slug, parent in front of a clash)' \
+    $'doc/sec/installer-options\ndoc/sec/what-s-new-2-3\ndoc/sec/installer-options.installer-options' \
+    nodes_q "SELECT key FROM duckeye_doc_nodes('t', 'x.md') WHERE type = 'heading' ORDER BY node_id"
+exact 'duckeye_doc_nodes: code keys name their section, the second with ~2' \
+    $'doc/code/installer-options\ndoc/code/installer-options~2' \
+    nodes_q "SELECT key FROM duckeye_doc_nodes('t', 'x.md') WHERE type = 'code' ORDER BY node_id"
+exact 'duckeye_doc_nodes: the root and table keys' $'doc\ndoc/table/installer-options' \
+    nodes_q "SELECT key FROM duckeye_doc_nodes('t', 'x.md') WHERE type IN ('document', 'table') ORDER BY node_id"
+exact 'duckeye_doc_nodes: domain and file are filled on every node' 'doc|x.md|7' \
+    nodes_q "SELECT domain, file, count(*) FROM duckeye_doc_nodes('t', 'x.md') GROUP BY ALL"
+# The same macro over the real markdown reader, which puts an `id` on every heading. A key
+# slug is duckeyefs's: the {#id} its rendered markdown shows, else its own slug of the title,
+# never the reader's generated id. No suffix may meet a key another node already has.
+md_q() { printf '%s\n' "$1" >"$TMP/nodes-md.md"; env -u AI_AGENT -u CLAUDECODE duckdb -list -noheader \
+    -s "LOAD markdown; LOAD duck_block_utils; $(cat "$TMP/core.sql")" \
+    -s "CREATE TEMP TABLE t AS FROM read_markdown_blocks('$TMP/nodes-md.md');" -s "$2;"; }
+md_keys() { md_q "$1" "SELECT key FROM duckeye_doc_nodes('t', 'x.md') WHERE type = '$2' ORDER BY node_id"; }
+md_dups() { md_q "$1" "SELECT count(*) || ' nodes, ' || (count(*) - count(DISTINCT key)) || ' duplicate' FROM duckeye_doc_nodes('t', 'x.md')"; }
+tbl=$'| a |\n|---|\n| 1 |\n'
+f1=$'# Usage\n\n'"$tbl"$'\n'"$tbl"$'\n# Usage 2\n\n'"$tbl"
+exact 'duckeye_doc_nodes: a table suffix steps over a heading slug' \
+    $'doc/table/usage\ndoc/table/usage-3\ndoc/table/usage-2' md_keys "$f1" table
+exact 'duckeye_doc_nodes: table keys stay unique' '6 nodes, 0 duplicate' md_dups "$f1"
+f2=$'# Setup {#setup~2}\n\n# Setup\n\n# Setup\n'
+exact 'duckeye_doc_nodes: a ~N suffix steps over an explicit id' \
+    $'doc/sec/setup~2\ndoc/sec/setup\ndoc/sec/setup~3' md_keys "$f2" heading
+fence=$'```sh\nls\n```\n'
+f2b=$'# Setup\n\n'"$fence"$'\n'"$fence"$'\n# Setup\n\n'"$fence"
+exact 'duckeye_doc_nodes: a code suffix steps over a suffixed section' \
+    $'doc/code/setup\ndoc/code/setup~3\ndoc/code/setup~2' md_keys "$f2b" code
+exact "duckeye_doc_nodes: titles slug as duckeyefs slugs them, not as the reader's ids" \
+    $'doc/sec/what-s-new-2-3\ndoc/sec/installer-options-v1-2\ndoc/sec/हिन-दी-परिचय\ndoc/sec/code-and-link-x' \
+    md_keys $'# What\'s New, 2/3?\n\n## Installer_options v1.2\n\n## हिन्दी परिचय\n\n## `code` and [link](x)\n' heading
+exact 'duckeye_doc_nodes: an explicit {#id} wins when duckeyefs can see it' \
+    $'doc/sec/My_Id\ndoc/sec/what-s-new\ndoc/sec/a%2Fb' \
+    md_keys $'# First {#My_Id}\n\n# What\'s New {#whats-new}\n\n# Third {#a/b}\n' heading
+exact 'duckeye_doc_nodes: a repeated parent gives its suffixed key to the child' \
+    $'doc/sec/setup\ndoc/sec/setup.usage\ndoc/sec/setup~2\ndoc/sec/setup~2.usage' \
+    md_keys $'# Setup\n\n## Usage\n\n# Setup\n\n## Usage\n' heading
 # Like --version, it prints text the script already holds, so it must not need duckdb.
 # `has`, not `ok`: rc 0 with empty or broken output would pass `ok`. The last group's name
 # shows the output is whole. And the stderr check, for the reason the --version pair above
@@ -3683,8 +3738,7 @@ refuses64 'data: with no format is refused'          'data:'      $DUCKEYE -f da
 refuses64 '-z with doc:X is refused'                 'doc:'       $DUCKEYE -z -f doc:md "$TMP/doc.md"
 refuses64 'doc:parquet names the data family'        'data:parquet' $DUCKEYE -f doc:parquet "$TMP/cols.csv"
 refuses64 'data:docx names the doc family'           'doc:docx'   $DUCKEYE -f data:docx "$TMP/doc.md"
-# 5. -Q is for ast. Red at 1c25885: no log or transcript family to refuse.
-refuses64 '-Q with log is refused'                   '-Q is for ast' $DUCKEYE -Q function -f log "$TMP/ci.log"
+# 5. -Q does not read a transcript yet (logs: case 13). Red at 1c25885: no family to refuse.
 refuses64 '-Q with transcript is refused'            '-Q is for ast' $DUCKEYE -Q function -f transcript:claude-code "$TMP/session.jsonl"
 # 6 and 7 (a .log with no -f; -f log on a panduck without families) are gone with the
 #    probe: -f log no longer asks panduck, and case 11 checks the missing piece.
@@ -3750,6 +3804,46 @@ families ok '-f log:BAD gives one stderr line' bash -c \
   "$DUCKEYE -f log:bogusfmt '$TMP/build.log' 2>'$TMP/badfmt.err'; [[ \$(wc -l <'$TMP/badfmt.err') == 1 ]]"
 families ok '-f log:regexp:... still reaches duck_hunt' bash -c \
   "$DUCKEYE -f 'log:regexp:^(error)' '$TMP/build.log' >/dev/null 2>&1; [[ \$? != 64 ]]"
+# 13. -Q reads a log (domains P2). The node types are tool, file and event; an event has
+#     level (its severity) and source (its category, else its tool).
+cat >"$TMP/q.log" <<'LOG'
+src/main.c:10:5: error: use of undeclared identifier 'quince'
+src/util.c:22:1: warning: unused variable 'medlar' [-Wunused-variable]
+make: *** [all] Error 1
+LOG
+families has     '-Q event[level=error] returns the error event'   'quince' $DUCKEYE -t md -f log -Q 'event[level=error]' "$TMP/q.log"
+families no_leak '-Q event[level=error] drops the warning'        'medlar' $DUCKEYE -t md -f log -Q 'event[level=error]' "$TMP/q.log"
+families has     '-Q on a bare .log reads the log nodes'          'quince' $DUCKEYE -t md -Q 'event[level=error]' "$TMP/q.log"
+families has     '-Q event[source=...] selects by category'       'medlar' $DUCKEYE -t md -f log -Q 'event[source=compilation]' "$TMP/q.log"
+families has     '-Q with a tool selector over events'            'kumquat' $DUCKEYE -t md -f log -Q 'tool#pytest event[level=error]' "$TMP/ci.log"
+families no_leak '-Q with a tool selector drops the passed test'  'test_ok' $DUCKEYE -t md -f log -Q 'tool#pytest event[level=error]' "$TMP/ci.log"
+families has     '-Q file selects a file node'                    '## src/util.c' $DUCKEYE -t md -f log -Q 'file[ref_file=src/util.c]' "$TMP/q.log"
+families no_leak '-Q file drops the other file'                   'quince' $DUCKEYE -t md -f log -Q 'file[ref_file=src/util.c]' "$TMP/q.log"
+families has     '-Q composes with -S on a log'                   'quince' $DUCKEYE -t md -f log -S src/main.c -Q event "$TMP/q.log"
+families exits_with '-Q with no match on a log exits 1' 1 'event[level=fatal]' $DUCKEYE -f log -Q 'event[level=fatal]' "$TMP/q.log"
+families exits_with '-Q with -d on a log is refused'  64 'read as data' $DUCKEYE -d -f log -Q event "$TMP/q.log"
+refuses64 '-F with log is refused'                   '-F does not read events' $DUCKEYE -F errors -f log "$TMP/q.log"
+families exits_with '-F on a bare .log is refused'    64 '-F does not read events' $DUCKEYE -F errors "$TMP/q.log"
+# The key of each log node, from hand-built log blocks: no duck_hunt, no reader.
+cat >"$TMP/lognodes.sql" <<'SQL'
+CREATE TEMP TABLE l AS FROM (VALUES
+  ('block', 'heading', 'make', 1, 'text', MAP {'heading_level': '1', 'tool_name': 'make'}, 0),
+  ('block', 'paragraph', NULL, 1, 'text', MAP {'severity': 'error', 'category': 'build'}, 1),
+  ('inline', 'bold', 'error', 2, 'text', MAP {}, 2),
+  ('block', 'heading', 'src/a.c', 2, 'text', MAP {'heading_level': '2', 'ref_file': 'src/a.c'}, 3),
+  ('block', 'paragraph', NULL, 1, 'text', MAP {'ref_file': 'src/a.c'}, 4),
+  ('block', 'code', 'a.c:1: x', 1, 'text', MAP {'language': 'text'}, 5)
+) v(kind, element_type, content, level, encoding, attributes, element_order);
+CREATE TEMP TABLE n AS FROM duckeye_log_node_blocks('l');
+SQL
+logq() { env -u AI_AGENT -u CLAUDECODE duckdb -list -noheader \
+    -s "LOAD markdown; LOAD duck_block_utils; $(cat "$TMP/core.sql")" -s "$(cat "$TMP/lognodes.sql")" -s "$1;"; }
+exact 'log node keys: tool, file, event number and the parts of an event' \
+  $'log\nlog/tool/make\nlog/event/1\nlog/inline/bold/1\nlog/file/src%2Fa.c\nlog/event/2\nlog/code/2' \
+  logq "SELECT key FROM duckeye_doc_nodes('n', 'x.log', dom := 'log') ORDER BY node_id"
+exact 'log events sit under their tool or file, with level and source' \
+  $'2|error|build\n3|info|make' \
+  logq "SELECT level, attributes['level'], attributes['source'] FROM n WHERE element_type = 'event' ORDER BY element_order"
 # 9. A transcript turn says WHO speaks, and a tool call reads as a tool call, not as one
 #    more heading among the agent's own. Needs quackie_stack, which the community
 #    repository does not serve (case 7), so these skip, by name, without it. Red at
@@ -3902,6 +3996,111 @@ exits_with '--fs keeps duckeyefs exit status' 3 '' env PATH="$TMP/fsbin:$PATH" "
 has 'eyesup is --fs mount' 'fs: [mount] [src]' env PATH="$TMP/fsbin:$PATH" "$TMP/fsbin/eyesup" src
 has 'eyesup -d is --fs unmount' 'fs: [unmount]' env PATH="$TMP/fsbin:$PATH" "$TMP/fsbin/eyesup" -d
 exits_with '--mount is gone (use --fs mount)' 64 'unknown option' "$SCRIPT" --mount
+
+# B1, CLI: a file or folder that exists as written is opened as that file, not read as a glob.
+# Each name has a decoy that the glob reading of it would also match. A name that does not exist
+# stays a glob (last two cases).
+lp=$TMP/lit; mkdir -p "$lp/h[1]" "$lp/h1" "$lp/g"
+printf 'id\nLIT_BR\n' >"$lp/a[1].csv";  printf 'id\nDECOY_BR\n' >"$lp/a1.csv"
+printf 'id\nLIT_ST\n' >"$lp/b*.csv";    printf 'id\nDECOY_ST\n' >"$lp/bz.csv"
+printf 'id\nLIT_QM\n' >"$lp/c?.csv";    printf 'id\nDECOY_QM\n' >"$lp/cz.csv"
+printf 'id\nLIT_DIR\n' >"$lp/h[1]/f.csv"; printf 'id\nDECOY_DIR\n' >"$lp/h1/f.csv"
+printf '# LIT_MD\n\ntext\n' >"$lp/d[1].md";  printf '# DECOY_MD\n\ntext\n' >"$lp/d1.md"
+printf '<html><body><h1>LIT_HT</h1></body></html>\n' >"$lp/e[1].html"
+printf '<html><body><h1>DECOY_HT</h1></body></html>\n' >"$lp/e1.html"
+printf 'id\nG_ONE\n' >"$lp/g/x1.csv"; printf 'id\nG_TWO\n' >"$lp/g/x2.csv"
+printf 'id\nLIT_JS\n' >"$lp/j1.csv"
+for c in 'a[1].csv:LIT_BR:DECOY_BR' 'b*.csv:LIT_ST:DECOY_ST' 'c?.csv:LIT_QM:DECOY_QM' 'h[1]/f.csv:LIT_DIR:DECOY_DIR'; do
+  IFS=: read -r nm want decoy <<<"$c"
+  has     "literal path $nm opens that file"  "$want"  $DUCKEYE -d "$lp/$nm"
+  no_leak "literal path $nm is not a glob"    "$decoy" $DUCKEYE -d "$lp/$nm"
+done
+has     'literal path d[1].md opens that file'    LIT_MD   $DUCKEYE -d "$lp/d[1].md"
+no_leak 'literal path d[1].md is not a glob'      DECOY_MD $DUCKEYE -d "$lp/d[1].md"
+has     'literal path e[1].html opens that file'  LIT_HT   $DUCKEYE -d "$lp/e[1].html"
+no_leak 'literal path e[1].html is not a glob'    DECOY_HT $DUCKEYE -d "$lp/e[1].html"
+has     'literal path e[1].html renders that file'    LIT_HT   $DUCKEYE -t md "$lp/e[1].html"
+no_leak 'literal path e[1].html render is no glob'    DECOY_HT $DUCKEYE -t md "$lp/e[1].html"
+has     'a real glob still matches the first file'  G_ONE $DUCKEYE -d "$lp/g/*.csv"
+has     'a real glob still matches the second file' G_TWO $DUCKEYE -d "$lp/g/*.csv"
+has     'a glob that names no file stays a glob'    LIT_JS $DUCKEYE -d "$lp/j?.csv"
+
+echo "database files (duckeyefs spec 4.11, D16 step 1)"
+db=$TMP/shop.duckdb
+duckdb -noheader -c "ATTACH '$db' AS s; USE s;
+  CREATE TABLE items(id INTEGER, name VARCHAR); INSERT INTO items VALUES (1, 'pen'), (2, 'ink');
+  COMMENT ON TABLE items IS 'what we | sell';
+  CREATE SCHEMA sales; CREATE TABLE sales.orders(item INTEGER, qty INTEGER); INSERT INTO sales.orders VALUES (1, 4), (2, 5);
+  CREATE VIEW sales.totals AS SELECT item, sum(qty)::INTEGER AS qty FROM sales.orders GROUP BY item ORDER BY item;
+  CREATE MACRO sales.top_n(n) AS TABLE SELECT * FROM sales.orders LIMIT n;
+  CREATE TABLE gone(x INTEGER); CREATE VIEW broken AS SELECT * FROM gone; DROP TABLE gone;" >/dev/null 2>&1
+dbsum=$(sha256sum <"$db")
+db_ov=$'# shop.duckdb\n\nDuckDB database, read only. 2 schema(s), 2 table(s), 2 view(s), 1 macro(s).\n\n## main\n\n| object | kind | rows | columns | comment |\n|---|---|---|---|---|\n| broken | view | - | ? |  |\n| items | table | 2 | 2 | what we \\| sell |\n\n## sales\n\n| object | kind | rows | columns | comment |\n|---|---|---|---|---|\n| orders | table | 2 | 2 |  |\n| totals | view | - | 2 |  |\n\nMacros (listed only; running them comes with catalog files):\n\n| macro | kind | parameters | comment |\n|---|---|---|---|\n| top_n | table macro | n |  |'
+_run $DUCKEYE "$db"
+if [[ $_rc == 0 && $_out == "$db_ov" ]]; then pass=$((pass+1)); echo '  ok   .duckdb: the overview, as the views write overview.md'
+else fail=$((fail+1)); printf '  FAIL .duckdb: the overview (rc %s)\n%s\n' "$_rc" "$_out"; fi
+_run $DUCKEYE -T "$db"
+if [[ $_rc == 0 && $_out == $'main\n  main.broken  view\n  main.items  table\nsales\n  sales.orders  table\n  sales.totals  view\n  sales.top_n(n)  table macro' ]]; then
+  pass=$((pass+1)); echo '  ok   .duckdb -T: schemas, then SCHEMA.OBJECT and kind'
+else fail=$((fail+1)); printf '  FAIL .duckdb -T (rc %s)\n%s\n' "$_rc" "$_out"; fi
+_run $DUCKEYE "$db" --table sales.totals -t tsv
+[[ $_rc == 0 && $_out == $'item\tqty\n1\t4\n2\t5' ]] && { pass=$((pass+1)); echo '  ok   --table SCHEMA.VIEW reads the view'; } ||
+  { fail=$((fail+1)); printf '  FAIL --table SCHEMA.VIEW (rc %s) %q\n' "$_rc" "$_out"; }
+_run $DUCKEYE "$db" --table items -w 'id > 1' -c name -t tsv
+[[ $_rc == 0 && $_out == $'name\nink' ]] && { pass=$((pass+1)); echo '  ok   --table OBJECT is schema main; -w and -c apply'; } ||
+  { fail=$((fail+1)); printf '  FAIL --table with -w -c (rc %s) %q\n' "$_rc" "$_out"; }
+_run $DUCKEYE "$db" -E table:sales.orders -l 1 -t tsv
+[[ $_rc == 0 && $_out == $'item\tqty\n1\t4' ]] && { pass=$((pass+1)); echo '  ok   -E table:SCHEMA.OBJECT is --table; -l applies'; } ||
+  { fail=$((fail+1)); printf '  FAIL -E table:NAME (rc %s) %q\n' "$_rc" "$_out"; }
+has       '--table with -z summarises that table'      'column_name'        $DUCKEYE "$db" --table items -z -t csv
+refuses64 'a name the file does not have lists the names' 'it has main.broken, main.items, sales.orders, sales.totals' $DUCKEYE "$db" --table nope
+refuses64 '--table on a file that is not a database' 'is not one'           $DUCKEYE "$TMP/d.csv" --table x
+refuses64 '-z with no --table names --table'          'name it with --table' $DUCKEYE "$db" -z
+refuses64 '-w with no --table names --table'          'name it with --table' $DUCKEYE "$db" -w 'id = 1'
+refuses64 '-S on a database refuses'                  'no sections'          $DUCKEYE "$db" -S x
+refuses64 '-T with --table refuses'                   '-T lists the whole database' $DUCKEYE "$db" -T --table items
+refuses64 '-E table:A and --table together refuse'    'give one'             $DUCKEYE "$db" -E table:items --table items
+cp "$db" "$TMP/shop-copy.db"
+has       'a .db that is a DuckDB file reads as one'  'DuckDB database, read only' $DUCKEYE "$TMP/shop-copy.db"
+cp "$db" "$TMP/shopnosuffix"
+has       '-f data:duckdb names a database file'      'DuckDB database, read only' $DUCKEYE -f data:duckdb "$TMP/shopnosuffix"
+[[ $(sha256sum <"$db") == "$dbsum" ]] && { pass=$((pass+1)); echo '  ok   reading leaves the database file unchanged'; } ||
+  { fail=$((fail+1)); echo '  FAIL reading changed the database file'; }
+python3 - "$TMP/shop.sqlite" <<'PYEOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.executescript("CREATE TABLE items(id INTEGER, name TEXT); INSERT INTO items VALUES (1, 'pen'), (2, 'ink'); CREATE VIEW cheap AS SELECT * FROM items WHERE id = 1;")
+c.commit()
+PYEOF
+if duckdb -c 'SET autoload_known_extensions=false; LOAD sqlite;' >/dev/null 2>&1; then
+  has     '.sqlite: the overview'                     'SQLite database, read only. 1 schema(s), 1 table(s), 1 view(s), 0 macro(s).' $DUCKEYE "$TMP/shop.sqlite"
+  _run $DUCKEYE "$TMP/shop.sqlite" --table cheap -t tsv
+  [[ $_rc == 0 && $_out == $'id\tname\n1\tpen' ]] && { pass=$((pass+1)); echo '  ok   .sqlite --table reads a view'; } ||
+    { fail=$((fail+1)); printf '  FAIL .sqlite --table (rc %s) %q\n' "$_rc" "$_out"; }
+else
+  dies_with '.sqlite with no sqlite extension names it' 'needs the sqlite extension' $DUCKEYE "$TMP/shop.sqlite"
+  skipping '.sqlite overview and --table' 'the sqlite extension is not installed'
+fi
+
+
+echo "line numbers on documents (duckeyefs spec, D14)"
+nmd=$TMP/n.md
+printf '%s\n' '# Guide' '' 'Intro.' '' '## Setup' '' 'Install it.' '' '```sh' '# not a heading' '```' '' '### Options' '' 'Pick one.' '' '## Usage' '' 'Run it.' '' >"$nmd"
+_run $DUCKEYE -n "$nmd"
+[[ $_rc == 0 && $_out == "$(cat -n "$nmd")" ]] && { pass=$((pass+1)); echo '  ok   -n on markdown is cat -n of the file'; } ||
+  { fail=$((fail+1)); printf '  FAIL -n on markdown (rc %s) %q\n' "$_rc" "$_out"; }
+_run $DUCKEYE -n -S setup "$nmd"
+[[ $_rc == 0 && $_out == "$(cat -n "$nmd" | sed -n 5,15p)" ]] && { pass=$((pass+1)); echo '  ok   -n -S keeps file line numbers; a fenced # is not a heading'; } ||
+  { fail=$((fail+1)); printf '  FAIL -n -S setup (rc %s) %q\n' "$_rc" "$_out"; }
+_run $DUCKEYE -n -S usage "$nmd"
+[[ $_rc == 0 && $_out == "$(cat -n "$nmd" | sed -n 17,19p)" ]] && { pass=$((pass+1)); echo '  ok   -n -S drops trailing blank lines'; } ||
+  { fail=$((fail+1)); printf '  FAIL -n -S usage (rc %s) %q\n' "$_rc" "$_out"; }
+printf 'one\ntwo\n' >"$TMP/n.txt"
+_run $DUCKEYE -n "$TMP/n.txt"
+[[ $_rc == 0 && $_out == $'     1\tone\n     2\ttwo' ]] && { pass=$((pass+1)); echo '  ok   -n on a .txt file'; } ||
+  { fail=$((fail+1)); printf '  FAIL -n on .txt (rc %s) %q\n' "$_rc" "$_out"; }
+dies_with '-n -S with no match says so' 'no section matching' $DUCKEYE -n -S nope "$nmd"
+refuses64 '-n -s on a document is not built yet' 'not built yet' $DUCKEYE -n -s 1 "$nmd"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

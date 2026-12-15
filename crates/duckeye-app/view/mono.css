@@ -7,3 +7,11 @@
 h1, h2, h3, h4 { font-size: 1em; color: var(--accent); margin: 1.4em 0 .4em; }
 h1::before { content: "# "; } h2::before { content: "## "; } h3::before { content: "### "; } h4::before { content: "#### "; }
 blockquote { font-style: normal; }
+
+/* WebView before 123 has no light-dark() (#131): the plain colours, and the dark ones under prefers-color-scheme. */
+@supports not (color: light-dark(#000, #fff)) {
+  :root { --bg: #f6f9fb; --ink: #12202f; --muted: #5a6b7d; --line: #cdd9e2; --link: #1f7a70; --accent: #b8770f; --code-bg: #eef3f7; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #080d17; --ink: #d8e2ec; --muted: #8a9cb0; --line: #1e2f47; --link: #43c0b1; --accent: #e8a840; --code-bg: #0f1626; }
+  }
+}

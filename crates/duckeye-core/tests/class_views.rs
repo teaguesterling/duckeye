@@ -454,3 +454,27 @@ fn the_contents_point_where_the_section_starts() {
     // The CLI prints CSV, which doubles each quote.
     assert!(out.contains("\"\"line\"\":1"), "the Contents and the code view share one rule: {out}");
 }
+
+// ---- #122: Contents and sections stop at the same depth
+
+/// A Python file whose functions nest `depth` deep: def f0(): def f1(): ... pass.
+fn nested_defs_py(depth: usize) -> String {
+    let mut s = String::new();
+    for i in 0..depth { s += &format!("{}def f{i}():\n", "    ".repeat(i)); }
+    s + &format!("{}pass\n", "    ".repeat(depth))
+}
+
+#[test]
+fn contents_list_no_deeper_than_the_sections_do() {
+    let depth = 40;
+    let path = std::env::temp_dir().join(format!("deep-{}.py", std::process::id()));
+    std::fs::write(&path, nested_defs_py(depth)).unwrap();
+    let out = run_sql(&duckeye_core::reader::code_toc_sql("python").unwrap(), path.to_str().unwrap());
+    std::fs::remove_file(&path).unwrap();
+    let entries = out.matches("\"title\"").count();
+    // The sections for the same definitions: one per nest level up to the cap (ast_html's MAX_NEST).
+    let defs: Vec<Definition> = (0..depth as u32).map(|n| Definition { name: format!("f{n}"), kind: "function_definition".into(), signature: format!("def f{n}():"), start_line: n + 1, end_line: depth as u32 + 1, nest: n }).collect();
+    let sections = ast_html(&nested_defs_py(depth), &defs, Variant::Reader).matches("<section class=\"ast-def\"").count();
+    assert!(sections < depth, "the cap cuts sections ({sections} of {depth})");
+    assert_eq!(entries, sections, "each Contents entry has a section to go to: {out}");
+}

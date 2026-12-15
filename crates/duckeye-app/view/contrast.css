@@ -5,3 +5,11 @@
   --font-body: "IBM Plex Sans", system-ui, sans-serif; --font-code: "IBM Plex Mono", monospace;
   --size: 20px; --lh: 1.6; --measure: 36rem; --head-weight: 700; }
 a { text-decoration-thickness: 2px; font-weight: 600; }
+
+/* WebView before 123 has no light-dark() (#131): the plain colours, and the dark ones under prefers-color-scheme. */
+@supports not (color: light-dark(#000, #fff)) {
+  :root { --bg: #ffffff; --ink: #000000; --muted: #222222; --line: #000000; --link: #0000cc; --accent: #000000; --code-bg: #eeeeee; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #000000; --ink: #ffffff; --muted: #e0e0e0; --line: #ffffff; --link: #ffff00; --accent: #ffff00; --code-bg: #1a1a1a; }
+  }
+}

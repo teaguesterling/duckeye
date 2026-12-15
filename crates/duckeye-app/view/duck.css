@@ -6,3 +6,13 @@
   --size: 17.5px; --lh: 1.6; --measure: 38rem; --head-weight: 800; }
 h1, h2 { color: light-dark(#92400e, #fcd34d); }
 a { text-decoration-color: var(--accent); text-decoration-thickness: 2px; }
+
+/* WebView before 123 has no light-dark() (#131): the plain colours, and the dark ones under prefers-color-scheme. */
+@supports not (color: light-dark(#000, #fff)) {
+  :root { --bg: #fffaf0; --ink: #2b2410; --muted: #6b5a33; --line: #f1dfb6; --link: #b45309; --accent: #f59e0b; --code-bg: #fff1d6; }
+  h1, h2 { color: #92400e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #17140c; --ink: #f3ead2; --muted: #c2b38c; --line: #3a3016; --link: #fbbf24; --accent: #fbbf24; --code-bg: #241e10; }
+    h1, h2 { color: #fcd34d; }
+  }
+}

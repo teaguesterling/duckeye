@@ -76,9 +76,12 @@ fn lookup(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
     std::net::ToSocketAddrs::to_socket_addrs(netloc).map(|a| a.collect())
 }
 
-/// share::public_addrs; an address is this device's own when a socket can bind to it.
+/// An address is this device's own when a socket can bind to it (#134, #129).
+fn held(ip: std::net::IpAddr) -> bool { std::net::UdpSocket::bind((ip, 0)).is_ok() }
+
+/// share::public_addrs, with `held` as the device's own addresses.
 fn public(host: &str, port: u16, lookup: impl Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>) -> std::io::Result<Vec<std::net::SocketAddr>> {
-    duckeye_core::share::public_addrs(&format!("{host}:{port}"), lookup, |ip| std::net::UdpSocket::bind((ip, 0)).is_ok())
+    duckeye_core::share::public_addrs(&format!("{host}:{port}"), lookup, held)
 }
 
 /// A confirmed URL's bytes, as a copy in `dir` (#134): DuckDB reads the copy, never the web.
@@ -164,7 +167,7 @@ impl ureq::unversioned::resolver::Resolver for LocalNetwork {
             return Err(ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
                 format!("{asked} sent a redirect to {host}: duckeye reads only from the host you said yes to"))));
         }
-        let addrs = if self.typed.is_some() { public(host, port, lookup) } else { duckeye_core::share::local_network_addrs(&netloc, self.granted, self.link, lookup) }
+        let addrs = if self.typed.is_some() { public(host, port, lookup) } else { duckeye_core::share::local_network_addrs_own(&netloc, self.granted, self.link, lookup, held) }
             .map_err(ureq::Error::Io)?;
         let mut out = self.empty();
         // ResolvedSocketAddrs holds 16 addresses; push past that would panic.
@@ -189,6 +192,110 @@ mod tests {
         let e = resolve("https://b.invalid/x");
         assert!(e.contains("a.invalid") && e.contains("b.invalid") && e.contains("redirect"), "{e}");
         for same in ["https://a.invalid/other", "https://A.INVALID:8443/x"] { assert!(!resolve(same).contains("redirect"), "{same}"); }
+    }
+
+    // fetch_image's guard (#95, from the #93 review F5). Every refusal is shown by a listener on
+    // 127.0.0.1 that gets no connection; nothing here leaves the machine.
+    use std::net::TcpListener;
+    fn listener() -> (TcpListener, u16) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
+        (l, port)
+    }
+    /// A connection is waiting in the listener's queue (the kernel completes it before the client's connect returns).
+    fn touched(l: &TcpListener) -> bool { l.accept().is_ok() }
+
+    #[test]
+    fn a_link_image_never_reaches_this_phone() {
+        for granted in [false, true] {
+            let (l, port) = listener();
+            for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]", "0.0.0.0"] {
+                let e = fetch_image(&format!("https://{host}:{port}/a.png"), true, granted).unwrap_err();
+                assert!(e.contains("this phone itself"), "{host} granted={granted}: {e}");
+            }
+            assert!(!touched(&l), "the link guard let a connection through (granted={granted})");
+        }
+    }
+
+    /// #142 review F1: the real `held` wiring of #129. An address this phone holds that is not loopback
+    /// (here one added to `lo`) is refused for a link, and no connection is made. Swap the resolver's
+    /// `local_network_addrs_own(.., held)` for `local_network_addrs(..)` and this test fails.
+    /// It needs an address on the device, so it is ignored in a plain run. Run it with:
+    ///   unshare -rn bash -c 'ip link set lo up; ip addr add 203.0.113.7/32 dev lo;
+    ///     DUCKEYE_TEST_HELD_ADDR=203.0.113.7 cargo test -p duckeye --lib a_link_never_reaches_an_address_this_phone_holds -- --ignored'
+    #[test]
+    #[ignore = "needs an address added to lo: see the doc comment"]
+    fn a_link_never_reaches_an_address_this_phone_holds() {
+        let addr = std::env::var("DUCKEYE_TEST_HELD_ADDR").expect("DUCKEYE_TEST_HELD_ADDR: an address added to lo (see the doc comment)");
+        let l = TcpListener::bind((addr.as_str(), 0)).expect("the address is held by this machine");
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
+        for granted in [false, true] {
+            let e = fetch_image(&format!("https://{addr}:{port}/a.png"), true, granted).unwrap_err();
+            assert!(e.contains("this phone itself"), "granted={granted}: {e}");
+        }
+        assert!(!touched(&l), "a link reached an address this phone holds");
+    }
+
+    /// The other guard kind: a page the reader opened themselves may reach loopback (Teague, 2026-11-23,
+    /// reversing #8). This pins the difference, so "both guard kinds" in #95 is read as: the kinds differ here.
+    #[test]
+    fn a_page_the_reader_opened_may_reach_loopback() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { if let Ok((s, _)) = l.accept() { drop(s); let _ = tx.send(()); } });
+        let r = fetch_image(&format!("https://127.0.0.1:{port}/a.png"), false, false);
+        assert!(r.is_err(), "a listener that is no TLS server cannot give an image");
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "the guard refused a loopback address for a page the reader opened");
+    }
+
+    #[test]
+    fn an_image_on_the_local_network_asks_for_the_permission_for_both_kinds() {
+        for link in [false, true] {
+            // 10.0.0.1 is a literal: the resolver refuses it before any connection.
+            let e = fetch_image("https://10.0.0.1/a.png", link, false).unwrap_err();
+            assert!(e.starts_with("local-network 10.0.0.1 "), "link={link}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_link_image_over_http_is_refused() {
+        let (l, port) = listener();
+        for url in [format!("http://127.0.0.1:{port}/a.png"), "http://203.0.113.9/a.png".to_string()] {
+            let e = fetch_image(&url, true, true).unwrap_err();
+            assert!(e.starts_with("fetch failed") && e.to_ascii_lowercase().contains("https"), "{url}: {e}");
+        }
+        assert!(!touched(&l), "plain http reached the listener");
+    }
+
+    /// A redirect is a new connection: the resolver checks the hop (ureq asks it for each). The first hop
+    /// is a loopback http server of a page the reader opened; it sends the client to a local-network address.
+    #[test]
+    fn a_redirect_to_the_local_network_is_refused() {
+        use std::io::{Read, Write};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        // #142 review F3: a client that cannot connect (loopback down) fails this test; it does not hang it.
+        l.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut s = loop {
+                match l.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    Err(e) => panic!("the client never connected: {e}"),
+                }
+            };
+            s.set_nonblocking(false).unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            s.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://10.0.0.1/b.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let e = fetch_image(&format!("http://127.0.0.1:{port}/a.png"), false, false).unwrap_err();
+        server.join().expect("the server saw the client connect");
+        assert!(e.starts_with("local-network 10.0.0.1 "), "{e}");
     }
 
     /// No DNS before the yes (#134): a name is looked up only by the fetch.

@@ -199,6 +199,8 @@ const WORKBOOK_XML_MAX: u64 = 4 * 1024 * 1024;
 
 /// A workbook's sheet names, in order, from xl/workbook.xml inside the .xlsx zip.
 pub fn xlsx_sheets(bytes: &[u8]) -> Result<Vec<String>, String> {
+    // The whole workbook, before read_xlsx reads its sheets (#104): the same cap as a docx.
+    crate::reader::check_unpacked(bytes, "xlsx")?;
     let xml = zip_entry(bytes, "xl/workbook.xml", WORKBOOK_XML_MAX)?;
     let xml = String::from_utf8_lossy(&xml);
     let names = workbook_sheets(&xml);
@@ -319,6 +321,30 @@ mod tests {
         // bomb-lies.xlsx says 100 bytes; only the cap while inflating can refuse it.
         let e = xlsx_sheets(&fixture("bomb-lies.xlsx")).unwrap_err();
         assert!(e.contains("too large") && !e.contains("bytes)"), "refused while inflating, not by the stated size: {e}");
+    }
+    /// #104: the sizes in a zip's directory, summed: an .xlsx that unpacks to more than a document may
+    /// is refused as a docx is (reader::check_archive), before anything reads its parts.
+    #[test] fn a_workbook_that_unpacks_past_the_cap_is_refused() {
+        let mut cd = Vec::new();
+        for (name, size) in [("xl/workbook.xml", 100u32), ("xl/worksheets/sheet1.xml", 300 << 20)] {
+            cd.extend_from_slice(&0x02014b50u32.to_le_bytes());
+            cd.extend_from_slice(&[20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            cd.extend_from_slice(&100u32.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&[0; 16]);
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let mut z = vec![0u8; 50];
+        let off = z.len() as u32;
+        z.extend_from_slice(&cd);
+        z.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        z.extend_from_slice(&[0, 0, 0, 0, 2, 0, 2, 0]);
+        z.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        z.extend_from_slice(&off.to_le_bytes());
+        z.extend_from_slice(&[0, 0]);
+        let e = xlsx_sheets(&z).unwrap_err();
+        assert!(e.contains("unpacks to 300"), "{e}");
     }
     #[test] fn a_sheet_reads_through_read_xlsx() {
         let s = Table::sheet("/c/it's.xlsx", "R&D Zones");

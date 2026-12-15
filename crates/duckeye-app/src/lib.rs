@@ -325,7 +325,7 @@ fn with_conn<T>(state: &AppState, f: impl FnOnce(&duckdb::Connection) -> Result<
     let mut guard = state.conn.lock().unwrap();
     if guard.is_none() {
         // The cache only: every file DuckDB reads is a copy there. No cache: SQL reads no file.
-        let allowed: Vec<String> = state.cache().ok().map(|d| { let _ = std::fs::create_dir_all(&d); d.display().to_string() }).into_iter().collect();
+        let allowed: Vec<String> = state.cache().ok().map(|d| copy_folders(&d)).unwrap_or_default();
         *guard = Some(engine::open(state.ca_file.lock().unwrap().as_deref(), &allowed)?);
     }
     f(guard.as_ref().unwrap())
@@ -404,6 +404,12 @@ fn viz_view(c: &duckdb::Connection, table: &str, ch: &Choice) -> Result<(String,
     })
 }
 
+/// duck_hunt's format guess costs about a second per 2 KB of one line (#138: 11 s for 8.6 KB, up to
+/// three times per open). A guess that nobody asked for skips a file with a longer line; "Parse as
+/// Log" asks, and gets it whatever the length.
+const LOG_GUESS_MAX_LINE: usize = 2_000;
+fn log_guess_ok(text: &str, ch: &Choice) -> bool { ch.as_log || text.lines().all(|l| l.len() <= LOG_GUESS_MAX_LINE) }
+
 /// Class views (design 9): a code tree or a log as Doc blocks, for Doc's Reader, Full and Outline in
 /// the View format; "Lines" (and every other format) keeps the numbered lines. None when the file is
 /// neither (no grammar for its language, or text duck_hunt does not read as a log).
@@ -412,6 +418,7 @@ fn class_view(state: &AppState, path: &PathBuf, text: &str, language: &str, ch: 
     let p = path.display().to_string();
     // The class is known whatever the variant or format, so the toolbar keeps offering Lines.
     let is_log = matches!(language, "" | "log");
+    if is_log && !log_guess_ok(text, ch) { return None; }
     let (class, parsed) = if is_log {
         let events = with_conn(state, |c| Ok(engine::events(c, &p))).ok().flatten()?;
         ("log", (Some(events), None))
@@ -439,13 +446,37 @@ fn show_front_matter(html: &str) -> String {
     format!("<pre class=\"frontmatter\">{text}</pre>{body}")
 }
 
+/// A copy of `path` named for reader `r`, when its name is not already (#99): fetch names a copy after
+/// the reader chosen then (`page-1.html`), and a reader picks its input by name (duckdb_markdown takes
+/// only .md). The copy sits beside it, in the cache, and goes with the next open's pruning.
+fn named_for(path: &PathBuf, r: Reader) -> Result<PathBuf, String> {
+    let ext = duckeye_core::reader::cache_ext(r, &path.display().to_string());
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if name.to_ascii_lowercase().ends_with(&format!(".{ext}")) { return Ok(path.clone()); }
+    let copy = path.with_file_name(format!("{name}.{ext}"));
+    std::fs::copy(path, &copy).map_err(|e| format!("could not read {name} as {ext}: {e}"))?;
+    Ok(copy)
+}
+
 /// Builds the view of what was opened, in the chosen mode, output, style and theme.
+/// The engine's parsers (duck_hunt on a long line) recurse deeply and overflow the 2 MB
+/// stack of a spawn_blocking thread (#144 review F1), so the work runs on a thread with room.
 fn build(state: &AppState, opened: &Opened, ch: &Choice, t0: Instant) -> Result<View, String> {
+    std::thread::scope(|s| {
+        std::thread::Builder::new().name("duckeye-build".into()).stack_size(ENGINE_STACK).spawn_scoped(s, || build_on_this_thread(state, opened, ch, t0))
+            .map_err(|e| e.to_string())?
+            .join().map_err(|_| "the engine stopped while reading this file".to_string())?
+    })
+}
+const ENGINE_STACK: usize = 64 << 20;
+
+fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Instant) -> Result<View, String> {
     let detected = match opened { Opened::File { reader, .. } => *reader, Opened::Text { .. } => Reader::Text };
     let reparsed;
     let opened = match (opened, ch.parse_as) {
-        (Opened::File { path, base_url, title, .. }, Some(r)) => {
-            reparsed = Opened::File { path: path.clone(), reader: r, base_url: base_url.clone(), title: title.clone() };
+        (Opened::File { path, reader, base_url, title }, Some(r)) => {
+            let path = if r == *reader { path.clone() } else { named_for(path, r)? };
+            reparsed = Opened::File { path, reader: r, base_url: base_url.clone(), title: title.clone() };
             &reparsed
         }
         _ => opened,
@@ -530,7 +561,7 @@ fn build(state: &AppState, opened: &Opened, ch: &Choice, t0: Instant) -> Result<
             let csv = engine::text(c, &data::csv_sql(table, &cols, ch.row_limit))?;
             // Share sends markdown: a data file's table, or a document's own markdown.
             let gapped = |md: String| match gap { Some((h, skipped)) => data::markdown_gap(&md, h, skipped, cols.len()), None => md };
-            let markdown = if reader.is_data() || *reader == Reader::Blocks {
+            let markdown = if reader.is_data() || matches!(*reader, Reader::Blocks | Reader::Lines) {
                 gapped(engine::text(c, &data::markdown_sql(table, &cols, ch.row_limit))?)
             } else {
                 engine::markdown(c, *reader, &p, reading_on)?
@@ -588,7 +619,7 @@ fn build(state: &AppState, opened: &Opened, ch: &Choice, t0: Instant) -> Result<
             let md = duckeye_core::view::lines_markdown(&text, if ch.as_log { "log" } else { duckeye_core::reader::language_of(title) });
             let lines = duckeye_core::view::lines_html(&text);
             // #24: a log (not code) shows duck_hunt's counts above its lines, failures linked.
-            let lines = if ch.as_log || matches!(duckeye_core::reader::language_of(title), "" | "log") {
+            let lines = if log_guess_ok(&text, ch) && (ch.as_log || matches!(duckeye_core::reader::language_of(title), "" | "log")) {
                 match with_conn(state, |c| Ok(engine::log_summary(c, &path.display().to_string()))).ok().flatten() {
                     Some(s) => duckeye_core::logs::summary_html(&s) + &lines,
                     None => lines,
@@ -612,7 +643,7 @@ fn build(state: &AppState, opened: &Opened, ch: &Choice, t0: Instant) -> Result<
             let text = read_text(path)?;
             // #24: CI logs often download as .txt. One duck_hunt knows reads as numbered lines with
             // its summary, in View; other text, and the other formats, stay as they were.
-            let log = if output == Output::Html && !ch.code { with_conn(state, |c| Ok(engine::log_summary(c, &path.display().to_string()))).ok().flatten() } else { None };
+            let log = if output == Output::Html && !ch.code && log_guess_ok(&text, ch) { with_conn(state, |c| Ok(engine::log_summary(c, &path.display().to_string()))).ok().flatten() } else { None };
             let fragment = match &log { Some(s) => duckeye_core::logs::summary_html(s) + &duckeye_core::view::lines_html(&text), None => text_fragment(&text) };
             let classed = class_view(state, path, &text, "", ch);
             class_name = classed.as_ref().map(|c| c.0);
@@ -686,6 +717,14 @@ fn ensure_loaded(state: &AppState, c: &duckdb::Connection, path: &PathBuf, reade
         *loaded = Some(key);
     }
     Ok(())
+}
+
+/// A table share (history, Recent) attaches the database copy it points at.
+fn attach_table_share(state: &AppState, path: &str, name: &str) -> Result<Db, String> {
+    open_saved_copy(path, name)?;   // a copy the cap or the pruning removed says "gone:" (#143 review F1)
+    let kind = std::fs::File::open(path).ok().and_then(|mut f| { let mut h = [0u8; 16]; let n = std::io::Read::read(&mut f, &mut h).ok()?; source::sniff(&h[..n]) })
+        .or_else(|| source::by_name(None, Some(name))).ok_or("this file is not a database")?;
+    attach_db(state, path, kind, name)
 }
 
 /// Attaches the database at `path` READ_ONLY as duckeye_src (USE'd), unless it already is,
@@ -871,7 +910,8 @@ fn open_sql(state: &AppState, text: &str, dir: &std::path::Path, gen: u64) -> Re
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // Earlier results stay until this one is on screen (open_share): a failed expression must
     // not delete the file the page on screen still reads (review of acd71fb..86fb74d, #3).
-    let path = dir.join(format!("{gen}.parquet"));
+    // `gen` restarts with the app, and a history entry may still point at an earlier file (#116).
+    let path = fetched::unique_path(dir, &gen.to_string(), "parquet");
     let reader = with_conn(state, |c| {
         let copy = data::copy_parquet_sql(&source, &path.display().to_string());
         statements::one(&copy)?;   // the batch would run a second statement too (review A #1)
@@ -986,9 +1026,7 @@ pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String
         db_label = Some(label);
         o
     } else if let ShareIn::Table { path, name, table, confirm, web } = &share {
-        let kind = std::fs::File::open(path).ok().and_then(|mut f| { let mut h = [0u8; 16]; let n = std::io::Read::read(&mut f, &mut h).ok()?; source::sniff(&h[..n]) })
-            .or_else(|| source::by_name(None, Some(name))).ok_or("this file is not a database")?;
-        let db = attach_db(&st, path, kind, name)?;
+        let db = attach_table_share(&st, path, name)?;
         let (o, label) = open_db_table(&st, &db, table, *confirm, web, &cache.join("sql"), gen)?;
         db_label = Some(label);
         o
@@ -1062,10 +1100,15 @@ pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String
             .and_then(|s| match &s.opened { Opened::File { path, .. } => Some(path.clone()), _ => None });
         let keep: Vec<&std::path::Path> = std::iter::once(path.as_path()).chain(doc_path.as_deref()).collect();
         // The attached database, and what history and Recent point at, stay too (#112 F2, #113).
+        let attached: Vec<String> = state.db.lock().unwrap().as_ref().map(|d| d.path.clone()).into_iter().collect();
         let mut held = held;
-        held.extend(state.db.lock().unwrap().as_ref().map(|d| d.path.clone()));
+        held.extend(attached.iter().cloned());
         fetched::remove_other_fetches(&cache.join("fetched"), &keep, &held);
         fetched::remove_other_fetches(&cache.join("sql"), &keep, &held);
+        // What history and Recent hold is capped in total, oldest first (#114): an entry whose copy
+        // went opens as a cleared cache does. The screen and the attached database stay.
+        fetched::cap_total(&cache.join("fetched"), &keep, &attached, fetched::MAX_TOTAL_BYTES);
+        fetched::cap_total(&cache.join("sql"), &keep, &attached, fetched::MAX_TOTAL_BYTES);
     }
     *state.last.lock().unwrap() = Some(opened);
     Ok(view)
@@ -1302,6 +1345,17 @@ pub fn dispatch(state: &AppState, cmd: &str, args: serde_json::Value) -> Result<
     }
 }
 
+/// The folders SQL may use (#137): the ones the app puts copies in, not the cache root, where the
+/// WebView keeps its own HTTP cache. `spill` is first: DuckDB's spill folder goes inside it.
+/// Shared and fetched copies, SQL results, the self test page, and the browser view's pages and snapshots.
+fn copy_folders(cache: &std::path::Path) -> Vec<String> {
+    ["spill", "shared", "fetched", "sql", "selftest", "browser", "snapshots"].iter().map(|n| {
+        let d = cache.join(n);
+        let _ = std::fs::create_dir_all(&d);
+        d.display().to_string()
+    }).collect()
+}
+
 #[cfg(test)]
 mod front_matter {
     /// CI runs this one: tests/frontmatter.rs needs an engine with the markdown extension linked in.
@@ -1480,5 +1534,174 @@ mod typed_urls {
         }
         assert!(l.accept().is_err(), "no connection was made");
         assert!(fetch::check_typed("https://user@example.test/a").is_err(), "no user name in an address: it hides the host");
+    }
+}
+
+#[cfg(test)]
+mod data_of_source {
+    use super::*;
+
+    fn choice(mode: Mode) -> Choice<'static> {
+        Choice { output: Output::Html, code: false, mode, data_output: DataOutput::View, data_variant: DataVariant::Table, viz_output: VizOutput::View,
+            viz_chart: viz::Chart::Auto, viz_x: "", viz_y: "", viz_s: "", viz_by: viz::By::named(""), row_limit: data::row_limit(1000).unwrap(), more: 0,
+            style: "system", origin: "http://app.test", theme: Theme::Auto, reading: false, doc_variant: "reader", query: "", parse_as: None, as_log: false, fetch_ms: 0, original: false }
+    }
+
+    /// #128: Data mode on a source or log file is its lines as rows. Share and Copy send those rows as markdown.
+    #[test]
+    fn data_mode_on_a_code_or_log_file_gives_its_lines() {
+        let cache = std::env::temp_dir().join(format!("duckeye-lines-{}", std::process::id()));
+        std::fs::create_dir_all(cache.join("shared")).unwrap();
+        let state = AppState::new(Ok(cache.clone()), None);
+        for (name, body) in [("a.py", "import os\nprint(os.name)\n"), ("a.log", "first line\nsecond line\n")] {
+            let path = cache.join("shared").join(name);   // a copy folder (#137), as the app saves a share
+            std::fs::write(&path, body).unwrap();
+            let opened = Opened::File { path, reader: Reader::Lines, base_url: None, title: name.into() };
+            let view = build(&state, &opened, &choice(Mode::Data), Instant::now()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(view.markdown.contains(body.lines().next().unwrap()), "{name}: the rows are the file's lines: {}", view.markdown);
+        }
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    /// #138: duck_hunt's format guess takes about a second per 2 KB of one line (11 s for 8.6 KB,
+    /// run up to three times per open). Opening a long-line .log or .txt must not wait for it.
+    /// Bound: 5 s. The fixed open takes well under 1 s on a Slurm node; the unfixed one about 16 s.
+    #[test]
+    fn a_long_line_does_not_wait_for_the_log_guess() {
+        // `build` now has its own large stack (#144 review F1/F5): no wrapper thread needed.
+        let cache = std::env::temp_dir().join(format!("duckeye-long-{}", std::process::id()));
+        std::fs::create_dir_all(cache.join("shared")).unwrap();
+        let state = AppState::new(Ok(cache.clone()), None);
+        with_conn(&state, |_| Ok(())).unwrap(); // the engine's start is not what is timed
+        for (name, reader) in [("long.log", Reader::Lines), ("long.txt", Reader::Text)] {
+            let path = cache.join("shared").join(name);
+            std::fs::write(&path, format!("{}\n", "x".repeat(8_627))).unwrap();
+            let opened = Opened::File { path, reader, base_url: None, title: name.into() };
+            let t = Instant::now();
+            build(&state, &opened, &choice(Mode::Doc), Instant::now()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(t.elapsed().as_secs_f64() < 5.0, "{name}: opening one 8.6 KB line took {:?}", t.elapsed());
+        }
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    /// #144 review F1: Parse as > Log on a file with a very long line aborted the process
+    /// (`thread has overflowed its stack`) on the default 2 MB thread that the app's
+    /// spawn_blocking uses. This test runs on the test thread's default stack, on purpose.
+    #[test]
+    fn parse_as_log_on_a_long_line_does_not_overflow_the_default_stack() {
+        let cache = std::env::temp_dir().join(format!("duckeye-aslog-{}", std::process::id()));
+        std::fs::create_dir_all(cache.join("shared")).unwrap();
+        let state = AppState::new(Ok(cache.clone()), None);
+        let path = cache.join("shared").join("long.log");
+        std::fs::write(&path, format!("{}\n", "x".repeat(100_000))).unwrap();
+        let opened = Opened::File { path, reader: Reader::Lines, base_url: None, title: "long.log".into() };
+        let mut ch = choice(Mode::Doc);
+        ch.parse_as = Some(Reader::Lines);
+        ch.as_log = true;
+        let r = build(&state, &opened, &ch, Instant::now());
+        assert!(r.is_ok() || r.err().is_some_and(|e| !e.is_empty()), "an answer, not an abort");
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod copy_names {
+    use super::*;
+
+    fn cache(name: &str) -> PathBuf {
+        let c = std::env::temp_dir().join(format!("duckeye-names-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&c);
+        std::fs::create_dir_all(&c).unwrap();
+        c
+    }
+    fn path_of(o: Opened) -> PathBuf { match o { Opened::File { path, .. } => path, _ => panic!("not a file") } }
+
+    /// #116: `gen` restarts with the app, so `sql/<gen>.parquet` can be a file that a history entry
+    /// still points at. A new result must not write over it.
+    #[test]
+    fn a_new_sql_result_does_not_overwrite_an_older_one() {
+        let c = cache("sql");
+        std::fs::create_dir_all(c.join("shared")).unwrap();
+        let (a, b) = (c.join("shared").join("a.csv"), c.join("shared").join("b.csv"));
+        std::fs::write(&a, "x\n1\n").unwrap();
+        std::fs::write(&b, "x\n1\n2\n").unwrap();
+        let state = AppState::new(Ok(c.clone()), None);
+        let dir = c.join("sql");
+        let first = path_of(open_sql(&state, &format!("read_csv('{}')", a.display()), &dir, 1).unwrap());
+        let second = path_of(open_sql(&state, &format!("read_csv('{}')", b.display()), &dir, 1).unwrap());
+        assert_ne!(first, second, "the second result took the first one's name");
+        let rows = |p: &PathBuf| with_conn(&state, |c| c.query_row(&format!("SELECT count(*) FROM read_parquet('{}')", p.display()), [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())).unwrap();
+        assert_eq!((rows(&first), rows(&second)), (1, 2));
+        std::fs::remove_dir_all(&c).unwrap();
+    }
+
+    /// #143 review F1: a history or Recent table share whose database copy the cap removed gives
+    /// the `gone:` message (the page drops that Recent entry on any failed reopen), not the engine's
+    /// raw open error.
+    #[test]
+    fn a_table_share_whose_copy_the_cap_removed_is_gone() {
+        let c = cache("tablegone");
+        let fetched = c.join("fetched");
+        std::fs::create_dir_all(&fetched).unwrap();
+        let db = fetched.join("page-1-a.duckdb");
+        let state = AppState::new(Ok(c.clone()), None);
+        with_conn(&state, |conn| conn.execute_batch(&format!("ATTACH '{}' AS mk; CREATE TABLE mk.t AS SELECT 1 AS x; DETACH mk", db.display())).map_err(|e| e.to_string())).unwrap();
+        assert!(db.exists());
+        duckeye_core::fetched::cap_total(&fetched, &[], &[], 0);
+        assert!(!db.exists(), "the cap removed the copy");
+        let e = attach_table_share(&state, &db.display().to_string(), "page-1-a.duckdb").err().expect("no copy, no database");
+        assert!(e.starts_with("gone:"), "{e}");
+        std::fs::remove_dir_all(&c).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lock_folders {
+    use super::*;
+
+    /// #137: SQL reads the folders the app puts copies in, not the whole cache. The WebView's own
+    /// HTTP cache can live in the cache root, beside them.
+    #[test]
+    fn sql_reads_the_copy_folders_and_not_the_cache_root() {
+        let cache = std::env::temp_dir().join(format!("duckeye-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let c = cache.display();
+        let dirs = copy_folders(&cache);
+        for d in ["shared", "fetched", "sql", "selftest", "browser", "snapshots"] { std::fs::create_dir_all(cache.join(d)).unwrap(); std::fs::write(cache.join(d).join("a.csv"), "a\n1\n").unwrap(); }
+        std::fs::write(cache.join("webview.csv"), "a\n1\n").unwrap();
+        let conn = engine::open(None, &dirs).unwrap();
+        let read = |p: String| conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE t AS FROM read_csv('{p}')")).map_err(|e| e.to_string());
+        for d in ["shared", "fetched", "sql", "selftest", "browser", "snapshots"] { read(format!("{c}/{d}/a.csv")).unwrap_or_else(|e| panic!("{d}: {e}")); }
+        let e = read(format!("{c}/webview.csv")).expect_err("a file in the cache root is not a copy");
+        assert!(e.contains("Permission Error"), "{e}");
+        let spill = engine::text(&conn, "SELECT current_setting('temp_directory')").unwrap();
+        assert!(dirs.iter().any(|d| spill.starts_with(d.as_str())) && spill.starts_with(&c.to_string()), "spill files stay in an allowed folder: {spill}");
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod parse_as {
+    use super::*;
+
+    /// #99: "Parse as Markdown" on a fetched page whose saved copy is `page-1.html` (the reader chosen at
+    /// fetch time names the copy). duckdb_markdown accepts only .md/.markdown names, so the copy needs the
+    /// chosen reader's suffix before it is read.
+    #[test]
+    fn parse_as_markdown_reads_a_copy_saved_as_html() {
+        let cache = std::env::temp_dir().join(format!("duckeye-parse-as-{}", std::process::id()));
+        std::fs::create_dir_all(cache.join("fetched")).unwrap();
+        let path = cache.join("fetched").join("page-1.html");
+        std::fs::write(&path, "# Alpha heading\n\nbody text of the page.\n\n## Beta heading\n\nmore.\n").unwrap();
+        let state = AppState::new(Ok(cache.clone()), None);
+        let opened = Opened::File { path: path.clone(), reader: Reader::Html, base_url: None, title: "guard".into() };
+        let ch = Choice { output: Output::Html, code: false, mode: Mode::Doc, data_output: DataOutput::View, data_variant: DataVariant::Table,
+            viz_output: VizOutput::View, viz_chart: viz::Chart::named("auto"), viz_x: "", viz_y: "", viz_s: "", viz_by: viz::By::named("auto"),
+            row_limit: 1000, more: 0, style: "deepfield", origin: "http://app.test", theme: Theme::Auto, reading: false, doc_variant: "reader",
+            query: "", parse_as: Some(Reader::Markdown), as_log: false, fetch_ms: 0, original: false };
+        let view = build(&state, &opened, &ch, Instant::now());
+        let _ = std::fs::remove_dir_all(&cache);
+        let view = view.unwrap_or_else(|e| panic!("Parse as Markdown failed on the saved .html copy: {e}"));
+        assert!(view.document.contains("Alpha heading") && view.document.contains("Beta heading"), "{}", view.document);
     }
 }

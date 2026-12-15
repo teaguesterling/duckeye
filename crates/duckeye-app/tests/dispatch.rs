@@ -30,10 +30,11 @@ fn ok(state: &AppState, cmd: &str, a: Value) -> Value {
 #[test]
 fn each_command_takes_the_object_app_js_sends() {
     let dir = std::env::temp_dir().join(format!("duckeye-app-dispatch-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let csv = dir.join("trips.csv");
+    // Shares are saved in the cache's shared/ folder: SQL reads only the copy folders (#137).
+    std::fs::create_dir_all(dir.join("shared")).unwrap();
+    let csv = dir.join("shared").join("trips.csv");
     std::fs::write(&csv, "city,fare\nOslo,12\nBergen,30\nOslo,7\n").unwrap();
-    let html = dir.join("page.html");
+    let html = dir.join("shared").join("page.html");
     std::fs::write(&html, "<html><body><table><tr><th>city</th><th>fare</th></tr><tr><td>Oslo</td><td>12</td></tr></table></body></html>").unwrap();
     let state = AppState::new(Ok(dir.clone()), None);
     let csv_path = csv.display().to_string();
@@ -156,7 +157,8 @@ fn as_database_takes_the_object_app_js_sends() {
     let state = AppState::new(Ok(dir.clone()), None);
     let ask = |kind: &str| dispatch(&state, "as_database", json!({ "parseAs": kind }));
     assert_eq!(ask("duckdb").unwrap_err(), "no file is open");
-    let file = dir.join("trips.csv");
+    std::fs::create_dir_all(dir.join("shared")).unwrap();   // SQL reads only the copy folders (#137)
+    let file = dir.join("shared").join("trips.csv");
     std::fs::write(&file, "city,fare\nOslo,12\n").unwrap();
     let path = file.display().to_string();
     let mut open = args("data");

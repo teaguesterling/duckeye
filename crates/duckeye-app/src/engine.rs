@@ -87,8 +87,8 @@ const HAS_SQLITE: &str = "SELECT count(*) > 0 FROM duckdb_functions() WHERE func
 
 /// Opens the engine. Autoload and autoinstall are off, so any hidden LOAD fails loudly:
 /// every extension the app uses must be linked in.
-/// `allowed`: the only folders SQL may read or write: the app's cache. Every file the app
-/// opens is a copy in the cache, and the app fetches links itself, so DuckDB needs no network.
+/// `allowed`: the only folders SQL may read or write: the folders the app puts copies in (not the
+/// whole cache, #137). The first holds the spill folder. Every file the app opens is a copy there, and the app fetches links itself, so DuckDB needs no network.
 /// Empty refuses every file.
 /// `ca_file`: the CA certificates httpfs checks https:// and s3:// against (engine p5).
 /// Android has no /etc/ssl, where httpfs's OpenSSL looks by default.
@@ -118,10 +118,10 @@ pub fn open(ca_file: Option<&str>, allowed: &[String]) -> Result<Connection, Str
         conn.execute_batch(&format!("SET ca_cert_file = '{}'", f.replace('\'', "''"))).map_err(|e| format!("ca_cert_file: {e}"))?;
     }
     let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    // Spill files: the default is ./.tmp, outside the lock.
-    if let Some(d) = allowed.first() {
-        conn.execute_batch(&format!("SET temp_directory = {}", lit(&format!("{d}/duckdb-tmp")))).map_err(|e| format!("temp_directory: {e}"))?;
-    }
+    // Spill files: the default is ./.tmp, outside the lock. With no folder allowed, spilling is off
+    // (an empty name): a query that needs more memory fails, and nothing is written outside (#137).
+    let spill = allowed.first().map(|d| format!("{d}/duckdb-tmp")).unwrap_or_default();
+    conn.execute_batch(&format!("SET temp_directory = {}", lit(&spill))).map_err(|e| format!("temp_directory: {e}"))?;
     // Nothing after this may change the engine's settings: not a typed expression, not a
     // stored macro (second-session's plan review, 2026-11-12). Measured: tables, views and
     // COPY still work; SET is refused.
@@ -148,8 +148,9 @@ pub fn render(conn: &Connection, reader: Reader, output: Output, path: &str, rea
 /// fits). One scan gives both.
 pub fn render_capped(conn: &Connection, reader: Reader, output: Output, path: &str, reading: bool, cap: usize) -> Result<(String, u64), String> {
     let sql = duckeye_core::reader::render_and_count_sql(reader, output, reading, cap).ok_or("no DuckDB reader for plain text")?;
-    let (body, n) = conn.query_row(&sql, [duckeye_core::data::reader_path(reader, path).as_ref()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(|e| e.to_string())?;
-    Ok((body, (n.max(0) as u64).saturating_sub(cap as u64)))
+    // A page with no content blocks (a script-only shell) has an empty list: both columns are NULL (#83).
+    let (body, n) = conn.query_row(&sql, [duckeye_core::data::reader_path(reader, path).as_ref()], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?))).map_err(|e| e.to_string())?;
+    Ok((body.unwrap_or_default(), (n.unwrap_or(0).max(0) as u64).saturating_sub(cap as u64)))
 }
 
 /// The markdown that Share and Copy send: duckeye -t md.
@@ -414,6 +415,21 @@ mod tests {
         assert!(wrong.is_empty(), "{} calls opened the wrong file:\n{}", wrong.len(), wrong.join("\n"));
     }
 
+    /// #83: a page with nothing to read (a script-only shell: no content blocks, so its block count is NULL) renders as an empty document, not an error.
+    #[test]
+    fn a_page_with_no_content_blocks_renders_empty() {
+        let root = std::env::temp_dir().join(format!("duckeye-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let page = root.join("empty.html");
+        std::fs::write(&page, "<!doctype html><html><body><script>var app = 1</script></body></html>").unwrap();
+        let conn = open(None, &[root.display().to_string()]).unwrap();
+        let got = render_capped(&conn, Reader::Html, Output::Html, &page.display().to_string(), false, 100_000);
+        std::fs::remove_dir_all(&root).unwrap();
+        let (body, left) = got.expect("an empty page is a page, not an error");
+        assert_eq!(left, 0);
+        assert!(!body.contains("<p"), "{body}");
+    }
+
     /// A folder the engine may use, beside a canary it may not (cosmic-duckeye#10, F1's reach).
     #[test]
     fn the_engine_reads_only_its_own_folders() {
@@ -439,6 +455,14 @@ mod tests {
         assert_eq!(yaml(&conn, "y", &cache.join("y.yaml"), 5).unwrap().is_empty(), false);
         assert!(text(&conn, "SELECT current_setting('temp_directory')").unwrap().starts_with(&cache.display().to_string()), "spill files go to the cache");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// #137: with no folder allowed, DuckDB's spill folder stays at its default, `.tmp`, outside the lock.
+    /// Empty turns spilling off: a query that needs more memory fails instead of writing there.
+    #[test]
+    fn an_engine_with_no_folder_has_no_spill_folder() {
+        let conn = open(None, &[]).unwrap();
+        assert_eq!(text(&conn, "SELECT current_setting('temp_directory')").unwrap(), "");
     }
 
     /// The #133 review, finding A: SQLite opens files itself, where DuckDB's lock does not look.

@@ -5,3 +5,11 @@
   --font-body: "Spectral", Georgia, serif; --font-head: "Spectral", Georgia, serif; --font-code: "IBM Plex Mono", monospace;
   --size: 19px; --lh: 1.6; --measure: 36rem; --head-weight: 600; }
 p { hyphens: auto; }
+
+/* WebView before 123 has no light-dark() (#131): the plain colours, and the dark ones under prefers-color-scheme. */
+@supports not (color: light-dark(#000, #fff)) {
+  :root { --bg: #f4ecd8; --ink: #3b2f20; --muted: #6e5d43; --line: #d9cba8; --link: #8a4b14; --accent: #a0612a; --code-bg: #ebe0c6; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #2b2418; --ink: #e6d9bd; --muted: #b4a585; --line: #4a3e2a; --link: #e0a96d; --accent: #d79a5c; --code-bg: #362d1f; }
+  }
+}

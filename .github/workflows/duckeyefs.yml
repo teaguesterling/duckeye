@@ -39,8 +39,10 @@ jobs:
       - name: Initialize duckeye extensions
         run: ./duckeye --init
 
-      - name: Install openpyxl (the xlsx fixture)
-        run: python3 -m pip install --user openpyxl
+      # System-wide: duckeyefs runs `python3 -I`, which ignores the user site, so a --user
+      # install is not seen.
+      - name: Install openpyxl (the xlsx reader)
+        run: sudo python3 -m pip install --break-system-packages openpyxl
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -51,7 +53,9 @@ jobs:
         run: ls -l /dev/fuse && command -v fusermount3
 
       - name: test.sh T1 and T3
-        run: prototypes/duckeyefs/test.sh T1 T3 | tee /tmp/duckeyefs-t1t3.txt
+        run: |
+          set -o pipefail
+          prototypes/duckeyefs/test.sh T1 T3 | tee /tmp/duckeyefs-t1t3.txt
 
       # Not a pass: a run that passed no checks, or skipped any.
       - name: Count the checks

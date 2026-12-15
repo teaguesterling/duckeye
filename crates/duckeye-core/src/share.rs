@@ -121,6 +121,14 @@ fn loopback_name(host: &str) -> bool {
 /// does not gate loopback, so its prompt is no gate there. The fetch uses this as ureq's resolver,
 /// so it runs for every connection, redirects included.
 pub fn local_network_addrs(netloc: &str, granted: bool, link: bool, lookup: impl Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    local_network_addrs_own(netloc, granted, link, lookup, |_| false)
+}
+
+/// `local_network_addrs`, with `held`: whether an address is one this phone holds (#129). A link may not
+/// reach it, as it may not reach loopback: a listener bound to all addresses answers there. The caller
+/// asks the interfaces, so the guard stays testable on the host.
+pub fn local_network_addrs_own(netloc: &str, granted: bool, link: bool, lookup: impl Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>, held: impl Fn(std::net::IpAddr) -> bool) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::IpAddr;
     let ask = |m: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, m);
     let host = netloc.rsplit_once(':').map(|(h, _)| h).unwrap_or(netloc);
     let own = |m: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, m);
@@ -129,7 +137,9 @@ pub fn local_network_addrs(netloc: &str, granted: bool, link: bool, lookup: impl
     let addrs = lookup(netloc)?;
     if addrs.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{host} has no address"))); }
     if link {
-        if let Some(a) = addrs.iter().find(|a| loopback_ip(a.ip())) {
+        // An address this phone holds, in its IPv4-mapped form too.
+        let mine = |ip: IpAddr| held(ip) || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| held(IpAddr::V4(v4))));
+        if let Some(a) = addrs.iter().find(|a| loopback_ip(a.ip()) || mine(a.ip())) {
             return Err(own(format!("{host} resolves to this phone itself ({}): a link from another app may not open it", a.ip())));
         }
     }
@@ -426,6 +436,24 @@ mod tests {
             let to = move |_: &str| Ok(vec![SocketAddr::new(a.parse().unwrap(), 443)]);
             assert!(local_network_addrs("embedded.example:443", true, true, to).is_err(), "{a}");
         }
+    }
+
+    /// #129: a link to an address this phone holds (its own global IPv6, or a public IPv4 it has) is this
+    /// phone itself, as loopback is. `own` is the interface list as a question, so the test stays on the host.
+    #[test] fn a_link_refuses_an_address_this_phone_holds() {
+        use std::net::{IpAddr, SocketAddr};
+        let own = |ip: IpAddr| ip == "2001:db8::5".parse::<IpAddr>().unwrap() || ip == "203.0.113.7".parse::<IpAddr>().unwrap();
+        let at = |ip: &'static str| move |_: &str| Ok(vec![SocketAddr::new(ip.parse().unwrap(), 443)]);
+        for ip in ["2001:db8::5", "203.0.113.7", "::ffff:203.0.113.7"] {
+            // A literal, and a name that resolves to it (a rebind to the phone's own address).
+            for netloc in [format!("[{ip}]:443"), "rebind.example:443".to_string()] {
+                let e = local_network_addrs_own(&netloc, true, true, at(ip), own).expect_err(&netloc).to_string();
+                assert!(e.contains("this phone itself"), "{netloc} -> {ip}: {e}");
+            }
+        }
+        // Another address stays open, and so does this one for a page the reader opened (not a link).
+        assert!(local_network_addrs_own("h.example:443", true, true, at("2001:db8::6"), own).is_ok());
+        assert!(local_network_addrs_own("h.example:443", true, false, at("2001:db8::5"), own).is_ok());
     }
 
     #[test] fn a_typed_address_reaches_public_hosts_only() { // #134

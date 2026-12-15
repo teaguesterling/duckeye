@@ -227,8 +227,10 @@ pub fn reader_for(mime: Option<&str>, name: Option<&str>) -> Option<Reader> {
 
 /// The reader for a fetched page: its `Content-Type`, with `text/plain` weak against the
 /// URL path's suffix (raw.githubusercontent.com serves README.md as text/plain). With no
-/// `Content-Type` (koowee.org's guard.md, 0.2.0 S1), the suffix chooses, else HTML.
+/// `Content-Type` (koowee.org's guard.md, 0.2.0 S1), the suffix chooses, else HTML. A header that
+/// says nothing (empty, or `application/octet-stream`, as in `reader_for`) counts as none (#100).
 pub fn reader_for_page(content_type: Option<&str>, url: &str) -> Result<Reader, String> {
+    let content_type = content_type.filter(|c| !matches!(essence(c).as_str(), "" | "application/octet-stream"));
     let Some(content_type) = content_type else {
         return Ok(by_suffix(url_path(url)).unwrap_or(Reader::Html));
     };
@@ -364,8 +366,8 @@ pub fn code_toc_sql(language: &str) -> Option<String> {
     const P7_GRAMMARS: &[&str] = &["bash", "c", "cpp", "go", "java", "javascript", "python", "rust", "sql", "typescript"];
     if !P7_GRAMMARS.contains(&language) { return None; }
     Some(format!("{} SELECT to_json(list(struct_pack(title := name || CASE WHEN callable THEN '()' ELSE '' END, \
-            level := nest + 1, indent := nest, line := start_line) ORDER BY start_line, node_id))::VARCHAR FROM n HAVING count(*) > 0",
-        crate::classes::definitions_cte(language)))
+            level := nest + 1, indent := nest, line := start_line) ORDER BY start_line, node_id))::VARCHAR FROM n WHERE nest <= {} HAVING count(*) > 0",
+        crate::classes::definitions_cte(language), crate::classes::MAX_NEST))
 }
 
 /// The SQL that renders a file: one `?` parameter (the path), one VARCHAR result.
@@ -474,15 +476,20 @@ pub fn zip_unpacked_size(bytes: &[u8]) -> Result<u64, String> {
     Ok(total)
 }
 
+/// Refuses a zip whose parts unpack to more than MAX_BYTES; `ext` names it in the message.
+pub fn check_unpacked(bytes: &[u8], ext: &str) -> Result<(), String> {
+    let total = zip_unpacked_size(bytes)?;
+    if total > MAX_BYTES {
+        return Err(format!("this .{ext} unpacks to {} MiB; duckeye opens at most {} MiB", total >> 20, MAX_BYTES >> 20));
+    }
+    Ok(())
+}
+
 /// Refuses a docx, odt or epub whose parts unpack to more than MAX_BYTES.
 pub fn check_archive(reader: Reader, path: &str) -> Result<(), String> {
     if !matches!(reader, Reader::Docx | Reader::Odt | Reader::Epub) { return Ok(()); }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let total = zip_unpacked_size(&bytes)?;
-    if total > MAX_BYTES {
-        return Err(format!("this .{} unpacks to {} MiB; duckeye opens at most {} MiB", reader.info().1, total >> 20, MAX_BYTES >> 20));
-    }
-    Ok(())
+    check_unpacked(&bytes, reader.info().1)
 }
 
 #[cfg(test)]
@@ -511,6 +518,17 @@ mod tests {
         assert_eq!(reader_for_page(Some("text/plain; charset=utf-8"), "https://raw.githubusercontent.com/o/r/main/README.md"), Ok(Reader::Markdown));
         assert_eq!(reader_for_page(Some("text/html"), "https://e.com/a.md"), Ok(Reader::Html));
         assert_eq!(reader_for_page(Some("text/plain"), "https://e.com/notes"), Ok(Reader::Text));
+    }
+    /// #100: a header that is present but says nothing (empty, blank, octet-stream) is no type,
+    /// as it is for a shared file (reader_for): the URL path's suffix chooses, else HTML.
+    #[test] fn an_empty_or_octet_stream_content_type_is_no_type() {
+        for ct in ["", "   ", "application/octet-stream", "Application/Octet-Stream; charset=binary"] {
+            assert_eq!(reader_for_page(Some(ct), "https://e.com/a.md"), Ok(Reader::Markdown), "{ct:?}");
+            assert_eq!(reader_for_page(Some(ct), "https://e.com/data/a.csv?x=1"), Ok(Reader::Csv), "{ct:?}");
+            assert_eq!(reader_for_page(Some(ct), "https://e.com/notes"), Ok(Reader::Html), "{ct:?}");
+        }
+        // A type that names a reader the app lacks stays an error: only "says nothing" is no type.
+        assert!(reader_for_page(Some("application/pdf"), "https://e.com/a.md").is_err());
     }
     #[test] fn no_content_type_reads_the_path_suffix() { // 0.2.0 phone run S1: guard.md came with no Content-Type
         // A page with no Content-Type header: its URL path's suffix chooses the reader.

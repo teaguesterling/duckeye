@@ -113,7 +113,7 @@ fn numbered(lines: &[(u32, &str)]) -> String {
 }
 
 /// Sections nest this deep at most: a fetched file chooses its depth, and each level is a stack frame.
-const MAX_NEST: u32 = 32;
+pub(crate) const MAX_NEST: u32 = 32;
 
 /// The section of `defs[*i]`, with the definitions nested in it inside it, in file order (#119), so a
 /// block's line numbers have no gap. Lines before `from` are already shown. Moves `i` past them all.

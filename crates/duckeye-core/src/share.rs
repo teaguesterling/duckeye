@@ -139,6 +139,23 @@ pub fn local_network_addrs(netloc: &str, granted: bool, link: bool, lookup: impl
     Ok(addrs)
 }
 
+/// A typed query's address (#134): public hosts only. A local-network address, this phone itself
+/// (`own`: an address this device holds) and a .local name are refused, never asked about.
+pub fn public_addrs(netloc: &str, lookup: impl Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>, own: impl Fn(std::net::IpAddr) -> bool) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::io::{Error, ErrorKind::PermissionDenied};
+    let host = netloc.rsplit_once(':').map(|(h, _)| h).unwrap_or(netloc);
+    let no = |why: &str| Error::new(PermissionDenied, format!("{host} is {why}: a query may not read from it"));
+    // As a link without the permission: it already refuses all of these. Its messages would
+    // make the page ask Android, so they are replaced.
+    let addrs = local_network_addrs(netloc, false, true, lookup).map_err(|e| match e.kind() {
+        PermissionDenied if loopback_name(host) || e.to_string().contains("this phone") => no("this phone itself"),
+        PermissionDenied => no("on your local network"),
+        _ => e,
+    })?;
+    if addrs.iter().any(|a| own(a.ip())) { return Err(no("this phone itself")); }
+    Ok(addrs)
+}
+
 /// A database by its first bytes where they are strictly one's (#112 F1: a database named .csv);
 /// else by its name or MIME type; else, for a name no reader knows (`.db`, none), by its first
 /// bytes. A file that cannot be read is not a database here; its open says why later.
@@ -409,5 +426,16 @@ mod tests {
             let to = move |_: &str| Ok(vec![SocketAddr::new(a.parse().unwrap(), 443)]);
             assert!(local_network_addrs("embedded.example:443", true, true, to).is_err(), "{a}");
         }
+    }
+
+    #[test] fn a_typed_address_reaches_public_hosts_only() { // #134
+        let at = |ip: &'static str| move |_: &str| Ok(vec![std::net::SocketAddr::new(ip.parse().unwrap(), 443)]);
+        for ip in ["127.0.0.1", "::1", "0.0.0.0", "::", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "2002:7f00:1::", "64:ff9b::a00:1"] {
+            let e = public_addrs("h.test:443", at(ip), |_| false).expect_err(ip).to_string();
+            assert!(!e.starts_with("local-network"), "{ip}: that cue makes the page ask: {e}");
+        }
+        for name in ["localhost:443", "printer.local:443", "[::1]:443"] { public_addrs(name, at("93.184.216.34"), |_| false).expect_err(name); }
+        public_addrs("h.test:443", at("93.184.216.34"), |_| true).expect_err("this device's own public address");
+        assert_eq!(public_addrs("h.test:443", at("93.184.216.34"), |_| false).unwrap().len(), 1);
     }
 }

@@ -86,6 +86,64 @@ pub fn sql_source(text: &str) -> Result<String, String> {
     Ok(if matches!(first.as_str(), "SELECT" | "WITH" | "FROM") { q.to_string() } else { format!("SELECT * FROM {q}") })
 }
 
+/// The `'https://…'` literals of a typed query (#134): where each is, and its address.
+pub fn https_literals(q: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = vec![];
+    walk(q, |at, quoted| {
+        if !quoted { return; }
+        let text = q[at.start + 1..at.end - 1].replace("''", "'");
+        if text.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) { out.push((at, text)); }
+    });
+    out
+}
+
+/// Is the literal at `at` an address the query reads (#136): the first argument of a read
+/// function, or a table named after FROM or JOIN, alone or in a list? Any other string is data.
+/// A form not named here is not offered, so the locked engine refuses it.
+pub fn is_read_path(q: &str, at: &std::ops::Range<usize>) -> bool {
+    // The tokens before the literal: a word in lower case, a string as "'", else one character.
+    let (mut t, mut end) = (Vec::<String>::new(), 0);
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    walk(q, |r, quoted| {
+        let c = q.as_bytes()[r.start];
+        if r.start >= at.start || (!quoted && c.is_ascii_whitespace()) { return; }
+        if quoted { t.push("'".into()); return; }
+        let c_lower = c.to_ascii_lowercase() as char;
+        match t.last_mut() {
+            Some(w) if word(c) && end == r.start && word(w.as_bytes()[0]) => w.push(c_lower),
+            _ => t.push(c_lower.to_string()),
+        }
+        end = r.end;
+    });
+    // A path in a list stands where its list stands: back over `[` and the paths before it.
+    let mut n = t.len();
+    while n >= 2 && t[n - 1] == "," && t[n - 2] == "'" { n -= 2; }
+    let t = if n > 0 && t[n - 1] == "[" { &t[..n - 1] } else { &t[..] };
+    let n = t.len();
+    match t.last().map(String::as_str) {
+        None => true, // the whole text: `'https://…'` is read as a table
+        Some("(") => n >= 2 && { let f = t[n - 2].as_str(); f.starts_with("read_") || f.starts_with("parquet_") || f.ends_with("_scan") || f == "sniff_csv" || f == "st_read" },
+        Some("from") => n < 2 || t[n - 2] != "distinct", // IS DISTINCT FROM compares
+        Some("join") => true,
+        Some(",") => {
+            // `FROM a, 'b'`: the nearest clause word outside brackets is FROM or JOIN.
+            let mut depth = 0;
+            for w in t.iter().rev() {
+                match w.as_str() {
+                    ")" | "]" => depth += 1,
+                    "(" | "[" if depth == 0 => return false,
+                    "(" | "[" => depth -= 1,
+                    "from" | "join" if depth == 0 => return true,
+                    "select" | "where" | "by" | "having" | "on" | "using" | "values" | "limit" | "qualify" if depth == 0 => return false,
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// The table expression's result, saved as parquet: from then on it is a file like any other.
 pub fn copy_parquet_sql(source: &str, path: &str) -> String {
     format!("COPY ({source}\n) TO {} (FORMAT parquet)", lit(path))
@@ -176,20 +234,23 @@ pub fn query_sql(query: &str) -> Result<String, String> {
     Ok(format!("CREATE OR REPLACE TEMP TABLE duckeye_rows AS ({q}\n)"))
 }
 
-/// A ; outside strings ('…', E'…' with \\ escapes, "…", $$…$$) and comments (-- and /* */).
-fn has_bare_semicolon(q: &str) -> bool {
+/// Walks a query past its strings ('…', E'…' with \\ escapes, "…", $$…$$) and comments (-- and /* */):
+/// `f` gets each other byte (quoted false), and each plain '…' string as a whole (quoted true).
+fn walk(q: &str, mut f: impl FnMut(std::ops::Range<usize>, bool)) {
     let b = q.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        let rest = &q[i..];
-        if rest.starts_with("--") {
-            i += rest.find('\n').unwrap_or(rest.len());
-        } else if rest.starts_with("/*") {
-            i += rest[2..].find("*/").map(|n| n + 4).unwrap_or(rest.len());
-        } else if rest.starts_with("$$") {
-            i += rest[2..].find("$$").map(|n| n + 4).unwrap_or(rest.len());
+        // Bytes, not &q[i..]: i may stand inside a multi-byte character.
+        let rest = &b[i..];
+        let find = |pat: &[u8], from: usize| rest[from..].windows(pat.len()).position(|w| w == pat);
+        if rest.starts_with(b"--") {
+            i += find(b"\n", 0).unwrap_or(rest.len());
+        } else if rest.starts_with(b"/*") {
+            i += find(b"*/", 2).map(|n| n + 4).unwrap_or(rest.len());
+        } else if rest.starts_with(b"$$") {
+            i += find(b"$$", 2).map(|n| n + 4).unwrap_or(rest.len());
         } else if b[i] == b'\'' || b[i] == b'"' {
-            let quote = b[i];
+            let (quote, start) = (b[i], i);
             let escapes = quote == b'\'' && i > 0 && (b[i - 1] == b'E' || b[i - 1] == b'e');
             i += 1;
             while i < b.len() {
@@ -201,14 +262,21 @@ fn has_bare_semicolon(q: &str) -> bool {
                 i += 1;
             }
             i += 1;
-        } else if b[i] == b';' {
-            return true;
+            if quote == b'\'' && !escapes && i <= b.len() { f(start..i, true); }
         } else {
+            f(i..i + 1, false);
             i += 1;
         }
     }
-    false
 }
+
+/// A ; outside strings and comments.
+fn has_bare_semicolon(q: &str) -> bool {
+    let mut found = false;
+    walk(q, |at, quoted| found |= !quoted && q.as_bytes()[at.start] == b';');
+    found
+}
+
 /// The most rows the table view shows.
 pub const TABLE_ROWS: usize = 1000;
 
@@ -578,6 +646,28 @@ mod tests {
         }
         for r in [Reader::Html, Reader::Lines, Reader::Csv, Reader::Json, Reader::Parquet, Reader::Blocks] { assert_eq!(reader_path(r, "/c/a[1]"), "/c/a[[]1]", "{r:?}"); }
     }
+    #[test] fn only_single_quoted_https_literals_count() { // #134: the confirm is for what the user typed as an address
+        let q = "FROM read_csv(['https://a.test/1.csv', 'HTTPS://b.test/o''k']) -- 'https://comment.test'\n/* 'https://c.test' */ WHERE x = 'see https://d.test' AND y = 'http://e.test' AND z = 's3://f' AND \"https://ident.test\" = E'https://esc.test' AND w = $$'https://dollar.test'$$";
+        let got = https_literals(q);
+        assert_eq!(got.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>(), ["https://a.test/1.csv", "HTTPS://b.test/o'k"]);
+        assert_eq!(&q[got[0].0.clone()], "'https://a.test/1.csv'");
+    }
+
+    #[test] fn only_a_literal_that_is_read_is_a_read_path() { // #136: data that looks like an address is data
+        let reads = |q: &str| https_literals(q).iter().filter(|(at, _)| is_read_path(q, at)).map(|(_, u)| u.clone()).collect::<Vec<_>>();
+        for q in ["'https://r'", "['https://r']", "read_csv('https://r')", "READ_PARQUET ( 'https://r' )", "read_json_auto(/* c */'https://r')",
+            "parquet_scan('https://r')", "FROM 'https://r'", "SELECT * FROM t JOIN 'https://r' USING (a)", "FROM read_csv('x', delim = ','), 'https://r'",
+            "SELECT * FROM (FROM 'https://r')"] {
+            assert_eq!(reads(q), ["https://r"], "{q}");
+        }
+        assert_eq!(reads("read_csv(['https://a', 'https://b'], header = true)"), ["https://a", "https://b"]);
+        for q in ["SELECT 'https://d' AS u", "SELECT a, 'https://d' FROM t", "FROM t WHERE x LIKE 'https://d'", "FROM t WHERE starts_with(x, 'https://d')",
+            "FROM t WHERE x = 'https://d'", "FROM t WHERE x IN ('https://a', 'https://d')", "FROM t WHERE x IN ['https://d']",
+            "FROM t WHERE x IS DISTINCT FROM 'https://d'", "FROM t ORDER BY a, 'https://d'", "SELECT lower('https://d')", "read_csv('x', nullstr = 'https://d')"] {
+            assert!(reads(q).is_empty(), "{q}");
+        }
+    }
+
     #[test] fn a_typed_table_expression_becomes_a_query() { // Teague: a call such as read_parquet('…') in the address bar
         assert_eq!(sql_source("read_parquet('a.pq')").unwrap(), "SELECT * FROM read_parquet('a.pq')");
         assert_eq!(sql_source("  SELECT 1 AS x; ").unwrap(), "SELECT 1 AS x");

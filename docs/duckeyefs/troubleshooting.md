@@ -2,24 +2,15 @@
 
 ## DuckDB setup for bin verbs
 
-`bin/duckdb` runs your own `duckdb` program. It does not load extensions for `doc` and
-`ast` files. In this version, a stock DuckDB gives errors such as these:
+`bin/duckdb` runs your own `duckdb` program. It loads the extensions that a
+`doc` or `ast` file needs (`markdown`, `duck_block_utils`, `panduck` or `sitting_duck`)
+before your query, so `~/.duckdbrc` needs no `LOAD` lines. The extensions must be
+installed: run `duckeye --init` for the DuckDB version of your `duckdb` program. If they
+are not, you get an error such as:
 
 ```text
 Catalog Error: Table Function with name read_ast does not exist!
-Invalid Input Error: panduck: ... needs the markdown extension
 ```
-
-Add these lines to `~/.duckdbrc`, after `duckeye --init`:
-
-```sql
-LOAD markdown;
-LOAD duck_block_utils;
-LOAD sitting_duck;
-LOAD panduck;
-```
-
-`data` and `log` files do not need this.
 
 ## A view is `error.txt` only
 

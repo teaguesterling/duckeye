@@ -1917,9 +1917,22 @@ chmod 755 "$TMP/ro-tmpdir"
 # -n USED to be the row limit. Reading `-n 5` as "number lines, file 5" would fail far
 # from the cause, so a bare number after -n refuses and names the new flag.
 dies_with 'old -n N names -l'  'use -l' $DUCKEYE -r -n 2 "$TMP/test_code.py"
-# HTML has no source lines to cite (block numbers come later, D14); ignoring -n there
-# would be a silent no-op. Markdown and text files are numbered: see the D14 section.
-dies_with '-n on an HTML document refuses' 'block numbers' $DUCKEYE -n "$TMP/doc.html"
+# HTML, DOCX, ODT and EPUB have no source lines to cite, so -n numbers their blocks
+# (D14): each text block starts with its place in the whole document. Markdown and text
+# files are numbered by line: see the D14 section.
+has '-n numbers HTML blocks'          '¶1 Head'     $DUCKEYE -n "$TMP/doc.html"
+has '-n -S keeps whole-doc numbers'   '¶3 Sub'      $DUCKEYE -n -S sub "$TMP/doc.html"
+if [[ -f $TMP/z.docx ]]; then
+  has '-n numbers DOCX blocks'        '¶1 '         $DUCKEYE -n "$TMP/z.docx"
+  _run $DUCKEYE -n -t md "$TMP/z.docx"
+  if (( _rc == 0 )) && [[ $_out == *'¶1 '* && $_out != *'block='* ]]; then
+    pass=$((pass+1)); printf '  ok   %s\n' '-n -t md on DOCX leaves no block attribute'
+  else
+    fail=$((fail+1)); printf '  FAIL %s (rc %s, out %q)\n' '-n -t md on DOCX leaves no block attribute' "$_rc" "${_out:0:160}"
+  fi
+else
+  skipping '-n on DOCX' 'needs pandoc'
+fi
 
 echo 'code & document intelligence'
 has 'find ASTCSS mock'            'execute'        env DUCKEYE_MOCK_ASTCSS='.func#execute' $DUCKEYE --find "find execute function" "$TMP/test_code.py"

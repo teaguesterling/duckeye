@@ -92,6 +92,6 @@ form.
 - `as/doc/fmt/markdown/doc.md`
 
 A file with no model, such as `stock.dat`, lists these paths in its `README.md`. When the
-reader fails, `as/MODEL/error.txt` says why. The markdown reader refuses a file whose name
-is not markdown, so `as/doc/fmt/markdown/` fails for a `.txt` file in this version.
+reader fails, `as/MODEL/error.txt` says why. `as/doc/fmt/markdown/` works for a file with
+any name, such as `notes.txt`.
 `as/` has no `dynamic/` or `bin/`.

@@ -670,6 +670,33 @@ SELECT s.n, s.title, s.level::INTEGER, s.element_order::BIGINT, \
 FROM s, d ORDER BY n";
 
 const WHOLE_SQL: &str = "SELECT duck_blocks_to_md(list(b)) FROM READER(?) b";
+/// D14 (spec 4.9): block numbers for a document with no source lines. Each block that holds
+/// text is numbered from 1 in document order, as `duckeye -n` numbers it; a container (a
+/// list, an EPUB section) holds no text and takes no number.
+const BLOCK_NUMS_SQL: &str = "SELECT element_order::BIGINT, CASE WHEN kind = 'block' AND content IS NOT NULL \
+THEN count(*) FILTER (WHERE kind = 'block' AND content IS NOT NULL) OVER (ORDER BY element_order) END::BIGINT \
+FROM READER(?) ORDER BY element_order";
+/// The same blocks as markdown with each number written as `¶N`, as `duckeye -n -t md` writes
+/// it: in front of a paragraph's, heading's or list item's text, else as a paragraph of its own
+/// before the block. NUMS is a MAP literal from element_order to block number (from
+/// BLOCK_NUMS_SQL: a window here, under a later list(), MEASURED gives NULL lists), and RANGES a
+/// VALUES list of (view, first element_order, stop or -1). DOCX and ODT drop the Word style
+/// class, as the CLI's -t md does.
+const MARKED_SQL: &str = "WITH r AS (SELECT kind, element_type, content, level, encoding, \
+  CASE WHEN DROPCLASS THEN map_from_entries(list_filter(map_entries(attributes), lambda e: e.key <> 'class')) ELSE attributes END AS attributes, \
+  element_order, (NUMS)[element_order] AS n FROM READER(?)), \
+u AS (SELECT element_order AS eo, 0 AS j, kind, 'paragraph' AS element_type, '¶' || n AS content, level, 'text' AS encoding, \
+        map_from_entries([]::STRUCT(key VARCHAR, value VARCHAR)[]) AS attributes, element_order FROM r \
+      WHERE n IS NOT NULL AND NOT (encoding = 'text' AND element_type IN ('paragraph', 'heading', 'list_item')) \
+      UNION ALL \
+      SELECT element_order, 1, kind, element_type, CASE WHEN n IS NOT NULL AND encoding = 'text' \
+        AND element_type IN ('paragraph', 'heading', 'list_item') THEN '¶' || n || ' ' || content ELSE content END, \
+        level, encoding, attributes, element_order FROM r), \
+d AS MATERIALIZED (SELECT list({'kind': kind, 'element_type': element_type, 'content': content, 'level': level, \
+  'encoding': encoding, 'attributes': attributes, 'element_order': element_order} ORDER BY eo, j) AS blocks FROM u), \
+g(i, a, z) AS (VALUES RANGES) \
+SELECT g.i::BIGINT, duck_blocks_to_md(list_filter(d.blocks, lambda x: x.element_order >= g.a AND (g.z < 0 OR x.element_order < g.z))) \
+FROM g, d ORDER BY g.i";
 const CODE_SQL: &str = "SELECT element_order::BIGINT, coalesce(attributes['language'], ''), content FROM READER(?) \
 WHERE kind = 'block' AND element_type = 'code' ORDER BY element_order";
 
@@ -748,12 +775,37 @@ fn md_tables(lines: &[&str], fences: &[(usize, usize)]) -> Vec<usize> {
     out
 }
 
+/// The markdown reader refuses a file whose name does not end in `.md` or `.markdown`, so a
+/// file read as markdown under another name (`as/doc/fmt/markdown/`, a `doc:markdown` pin) is
+/// read through a `doc.md` link to it in the cache.
+fn md_name(path: &str) -> Result<String, String> {
+    let l = path.to_ascii_lowercase();
+    if l.ends_with(".md") || l.ends_with(".markdown") {
+        return Ok(path.to_string());
+    }
+    let dir = cache_dir(path);
+    fs::create_dir_all(&dir).map_err(es)?;
+    let link = dir.join("doc.md");
+    let target = fs::canonicalize(path).map_err(es)?;
+    if fs::read_link(&link).ok().as_deref() != Some(target.as_path()) {
+        let _ = fs::remove_file(&link);
+        match std::os::unix::fs::symlink(&target, &link) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(es(e)),
+        }
+    }
+    Ok(link.to_string_lossy().into_owned())
+}
+
 fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("doc", path);
+    let rd = if reader == "read_markdown_blocks" { md_name(path)? } else { path.to_string() };
+    let rd = rd.as_str();
     let rows: Vec<(i64, String, i32, i64, Option<String>)> = {
         let mut st = db.prepare_cached(&SECTIONS_SQL.replace("READER", reader)).map_err(es)?;
         let r = st
-            .query_map([path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .query_map([rd], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .map_err(es)?
             .collect::<Result<_, _>>()
             .map_err(es)?;
@@ -763,6 +815,18 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
     let text = if lined { fs::read_to_string(path).map_err(es)? } else { String::new() };
     let lines: Vec<&str> = text.lines().collect();
     let (heads, fences) = if lined { scan_md(&lines) } else { (Vec::new(), Vec::new()) };
+    // D14 (spec 4.9): with no source lines, a section's start and end are block numbers.
+    let bnums: Vec<(i64, Option<i64>)> = if lined {
+        Vec::new()
+    } else {
+        let mut st = db.prepare_cached(&BLOCK_NUMS_SQL.replace("READER", reader)).map_err(es)?;
+        let r = st.query_map([rd], |r| Ok((r.get(0)?, r.get(1)?))).map_err(es)?.collect::<Result<_, _>>().map_err(es)?;
+        r
+    };
+    // Each section's stop: the element_order of the next heading at its level or above.
+    let stops: Vec<Option<i64>> = (0..rows.len())
+        .map(|k| rows[k + 1..].iter().find(|r| r.2 <= rows[k].2).map(|r| r.3))
+        .collect();
 
     // Keys: the {#id}, else the slug; a key used twice takes its parent's key in front.
     let base = |title: &str, md: &str| anchor(md).unwrap_or_else(|| slug(bare_title(title)));
@@ -775,7 +839,7 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
     let mut hpos = 0usize;
     let mut sec_orders: Vec<(i64, usize)> = Vec::new();
     let mut sec_md: Vec<String> = Vec::new();
-    for (_, title, level, eo, md) in rows {
+    for (ri, (_, title, level, eo, md)) in rows.into_iter().enumerate() {
         let md = md.unwrap_or_default();
         let b = base(&title, &md);
         while stack.last().is_some_and(|(l, _)| *l >= level) {
@@ -803,6 +867,11 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
                 end = Some(z as i64);
                 hpos = k + 1;
             }
+        } else {
+            let inside = bnums.iter().filter(|(o, _)| *o >= eo && stops[ri].is_none_or(|z| *o < z));
+            let ns: Vec<i64> = inside.filter_map(|(_, n)| *n).collect();
+            start = ns.first().copied();
+            end = ns.last().copied();
         }
         c.units.push(Unit {
             kind: "sec",
@@ -821,13 +890,35 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
         sec_orders.push((eo, i));
         sec_md.push(md);
     }
+    // With no source lines, the bare views carry block numbers: view 0 is the whole
+    // document (doc/lines), view k + 1 the k-th section.
+    let mut marked: HashMap<i64, String> = HashMap::new();
+    if !lined && bnums.iter().any(|(_, n)| n.is_some()) {
+        let mut ranges = vec!["(0, -1, -1)".to_string()];
+        for (k, (eo, _)) in sec_orders.iter().enumerate() {
+            let z = stops.get(k).copied().flatten().unwrap_or(-1);
+            ranges.push(format!("({}, {eo}, {z})", k + 1));
+        }
+        let nums = bnums.iter().filter_map(|(o, n)| n.map(|n| format!("{o}: {n}"))).collect::<Vec<_>>().join(", ");
+        let drop = matches!(reader, "read_docx_blocks" | "read_odt_blocks");
+        let sql = MARKED_SQL
+            .replace("READER", reader)
+            .replace("NUMS", &format!("MAP {{{nums}}}"))
+            .replace("DROPCLASS", if drop { "true" } else { "false" })
+            .replace("RANGES", &ranges.join(", "));
+        let mut st = db.prepare(&sql).map_err(es)?;
+        let r: Vec<(i64, Option<String>)> = st.query_map([rd], |r| Ok((r.get(0)?, r.get(1)?))).map_err(es)?.collect::<Result<_, _>>().map_err(es)?;
+        for (i, m) in r {
+            marked.insert(i, m.unwrap_or_default());
+        }
+    }
     // Section views.
     for (k, (_, i)) in sec_orders.iter().enumerate() {
         let u = c.units[*i].clone();
         let p = format!("doc/sec/{}", u.key);
-        let bare = match (u.start, u.end) {
-            (Some(a), Some(z)) => numbered(&lines, a as usize, z as usize),
-            _ => sec_md[k].clone(),
+        let bare = match (u.start, u.end, lined) {
+            (Some(a), Some(z), true) => numbered(&lines, a as usize, z as usize),
+            _ => marked.get(&(k as i64 + 1)).cloned().unwrap_or_else(|| sec_md[k].clone()),
         };
         c.files.insert(p.clone(), bare.into_bytes());
         c.hidden.insert(format!("{p}.md"), sec_md[k].clone().into_bytes());
@@ -850,7 +941,7 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
     let code: Vec<(i64, String, String)> = {
         let mut st = db.prepare_cached(&CODE_SQL.replace("READER", reader)).map_err(es)?;
         let r = st
-            .query_map([path], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default())))
+            .query_map([rd], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default())))
             .map_err(es)?
             .collect::<Result<_, _>>()
             .map_err(es)?;
@@ -900,7 +991,7 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
         });
     }
     // Tables, links, images, metadata: panduck's ATTACH views.
-    if db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(path))).is_ok() {
+    if db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(rd))).is_ok() {
         let tabs = query(db, "SELECT view, coalesce(title, ''), element_order::VARCHAR FROM dkf_doc.tables ORDER BY n").map(|r| r.1).unwrap_or_default();
         // D14: a table's rows carry their source lines in `.json` when the file has lines and
         // its pipe tables match panduck's tables one for one.
@@ -957,12 +1048,15 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
         let _ = db.execute_batch("DETACH dkf_doc");
     }
     let whole: Option<String> =
-        db.prepare_cached(&WHOLE_SQL.replace("READER", reader)).and_then(|mut s| s.query_row([path], |r| r.get(0))).map_err(es)?;
+        db.prepare_cached(&WHOLE_SQL.replace("READER", reader)).and_then(|mut s| s.query_row([rd], |r| r.get(0))).map_err(es)?;
     c.files.insert("doc.md".into(), whole.unwrap_or_default().into_bytes());
     // D14 (spec 4.9): the whole file by its lines, numbered like cat -n, the bytes of
     // `duckeye -n FILE`. A bare `doc` cannot sit beside the `doc/` folder, so it is `doc/lines`.
     if lined {
         c.files.insert("doc/lines".into(), numbered(&lines, 1, lines.len()).into_bytes());
+    } else if let Some(m) = marked.get(&0) {
+        // No source lines: the whole document by its blocks, as `duckeye -n -t md FILE`.
+        c.files.insert("doc/lines".into(), m.clone().into_bytes());
     }
 
     // Blocks for search.
@@ -1699,8 +1793,13 @@ The `unit` column is the path to read.\n";
     match m {
         "doc" => {
             s += "- `doc.md`: the whole document as markdown.\n";
-            if c.files.contains_key("doc/lines") {
+            // cat -n's layout starts every numbered file this way; block numbers do not.
+            if c.files.get("doc/lines").is_some_and(|b| b.is_empty() || b.starts_with(b"     1\t")) {
                 s += "- `doc/lines`: the whole file by its lines, numbered like `cat -n` (the same bytes as `duckeye -n`).\n";
+            } else if c.files.contains_key("doc/lines") {
+                s += "- `doc/lines`: this file has no source lines, so each block that holds text starts with `¶N`, its number in the \
+document from 1, as `duckeye -n` numbers it. The bare `doc/sec/KEY` views carry the same numbers, and `outline.tsv` \
+gives `start` and `end` as block numbers.\n";
             }
         }
         "log" => s += "- `log.tsv` (also `.json`; `log.md` gives counts): one row per entry: file line time level source message. \
@@ -1868,9 +1967,17 @@ s=$(printf '%s' \"$1\" | sed 's/%/%25/g; s#/#%2F#g')\nexec cat \"$d/${{k}}sel:$s
     let s = lit(&src[0]);
     let outline = "CREATE VIEW outline AS SELECT * FROM read_csv('$C/outline.tsv', delim = '\\t', header = true, quote = '', escape = '');";
     let setup = match c.model {
-        "doc" => format!("ATTACH {s} AS f (TYPE panduck, READ_ONLY); USE f;"),
+        // A stock duckdb loads no extensions by itself, so the doc and ast setups load the ones
+        // they use (installed by `duckeye --init`); a LOAD of one already loaded does nothing.
+        "doc" => {
+            // panduck picks its reader by the file's name; a file read as markdown under
+            // another name goes through its doc.md link.
+            let l = src[0].to_ascii_lowercase();
+            let s = if DOC_READERS.iter().any(|(e, _)| l.ends_with(e)) { s.clone() } else { md_name(&src[0]).map(|p| lit(&p)).unwrap_or_else(|_| s.clone()) };
+            format!("LOAD markdown; LOAD duck_block_utils; LOAD panduck; ATTACH {s} AS f (TYPE panduck, READ_ONLY); USE f;")
+        }
         "ast" => format!(
-            "ATTACH ':memory:' AS f; USE f; CREATE VIEW ast AS SELECT * FROM read_ast({s}, '{}'); {outline} \
+            "LOAD sitting_duck; ATTACH ':memory:' AS f; USE f; CREATE VIEW ast AS SELECT * FROM read_ast({s}, '{}'); {outline} \
 CREATE VIEW fn AS FROM outline WHERE unit LIKE 'ast/fn/%'; CREATE VIEW type AS FROM outline WHERE unit LIKE 'ast/type/%'; \
 CREATE VIEW var AS FROM outline WHERE unit LIKE 'ast/var/%'; CREATE VIEW mod AS FROM outline WHERE unit LIKE 'ast/mod/%';",
             lang.unwrap_or("")

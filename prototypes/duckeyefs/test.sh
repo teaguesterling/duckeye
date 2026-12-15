@@ -173,6 +173,25 @@ if want T1; then
   else
     skip "T1 D14 doc/lines: the doc model did not load here (needs the markdown extension)"
   fi
+  # D14 block numbers: a DOCX has no source lines, so doc/lines numbers its blocks (¶N), with
+  # the same bytes as the CLI's -n -t md (the CLI ends with one more newline).
+  if [ -f "$M/docs/.@/guide.docx/doc/lines" ]; then
+    check "T1 D14 DOCX doc/lines has block 1" $GREP -q '^# ¶1 ' "$M/docs/.@/guide.docx/doc/lines"
+    check "T1 D14 DOCX doc/lines matches the CLI's -n -t md" bash -c "test \"\$(cat '$M/docs/.@/guide.docx/doc/lines')\" = \"\$('${DUCKEYEFS_CLI:-$REPO/duckeye}' -n -t md '$F/docs/guide.docx')\""
+    check "T1 D14 DOCX outline gives block numbers" bash -c "$GREP -q \$'\tMallard\t3\t6\t' '$M/docs/.@/guide.docx/outline.tsv'"
+  else
+    skip "T1 D14 DOCX block numbers: the doc model did not load here (needs panduck)"
+  fi
+  # as/doc/fmt/markdown/ reads a file of any name (the markdown reader wants a .md name).
+  check "T1 as/doc/fmt/markdown on a .txt" test -s "$M/code/.@/notes.txt/as/doc/fmt/markdown/doc.md"
+  # bin/duckdb loads the doc and ast extensions itself: no ~/.duckdbrc needed.
+  if command -v duckdb >/dev/null && [ -d "$HOME/.duckdb" ]; then
+    mkdir -p "$T/rchome"; ln -sfn "$HOME/.duckdb" "$T/rchome/.duckdb"
+    check "T1 bin/duckdb on a DOCX with no ~/.duckdbrc" bash -c "HOME='$T/rchome' '$M/docs/.@/guide.docx/bin/duckdb' -c 'SELECT count(*) FROM blocks' | $GREP -q '[1-9]'"
+    check "T1 bin/duckdb on code with no ~/.duckdbrc" bash -c "HOME='$T/rchome' '$M/code/.@/outline.py/bin/duckdb' -c 'SELECT count(*) FROM outline' | $GREP -q '[1-9]'"
+  else
+    skip "T1 bin/duckdb with no ~/.duckdbrc: no duckdb on PATH"
+  fi
   check "T1 D14 data.tsv numbers its rows" bash -c "head -2 '$M/data/.@/latin1.csv/data.tsv' | cut -f1 | tr '\\n' , | $GREP -qx 'row,1,'"
 fi
 

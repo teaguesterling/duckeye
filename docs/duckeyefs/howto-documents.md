@@ -114,5 +114,8 @@ docs/.@/guide.md/bin/duckdb -c 'FROM limits'
 
 The paths are the same. Two differences:
 
-- A DOCX outline has no line numbers. The `start`, `end` and `lines` columns are empty.
+- A DOCX, ODT or EPUB file has no source lines, so its blocks are numbered instead. Each
+  block that holds text starts with `¶N`, its place in the document from 1, in
+  `doc/lines` and in the bare `doc/sec/KEY` views. `outline.tsv` gives `start` and `end`
+  as block numbers, and `lines` counts blocks. `duckeye -n` prints the same numbers.
 - A DOCX section keeps Word's paragraph styles as `::: {.first-paragraph}` blocks.

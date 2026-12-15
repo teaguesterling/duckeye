@@ -87,6 +87,17 @@ $ duckeye -n -S add service.py
 …
 ```
 
+A DOCX, ODT, EPUB or HTML file has no source lines, so `-n` numbers its blocks. Each
+block that holds text starts with `¶N`, its place in the whole document from 1. `-S`, `-s`
+and `-Q` keep the same numbers, so you can cite `guide.docx ¶12`:
+
+```console
+$ duckeye -n -S mallard field-guide.epub
+¶12 Mallard
+
+¶13 A dabbling duck. …
+```
+
 ---
 
 ## 5. PDF Page Range Slicing (`-P`)

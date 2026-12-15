@@ -202,6 +202,10 @@ EOF
 #   duckeye_numbered(text, s) prefixes each line with its file line number in
 #     cat -n's layout: the number right-aligned in 6, then a tab. A final newline is
 #     not a line of its own, as in cat -n.
+#   duckeye_block_marks(blocks) writes a block's number (attribute `block`, set by -n
+#     on DOCX, ODT, EPUB and HTML) in front of it as ¶N: inside the text of a paragraph,
+#     heading or list item, else as a paragraph of its own before the block (a table, a
+#     code block), so the code and the table stay as they are.
 #   duckeye_number_lines(blocks) numbers every code block that carries start_line
 #     and leaves other blocks alone. The CALLER refuses code blocks without one:
 #     numbering them from 1 would print wrong line numbers, which is worse than none.
@@ -227,6 +231,19 @@ CREATE OR REPLACE MACRO duckeye_number_lines(blocks) AS
          THEN struct_update(b, content := duckeye_numbered(b.content,
                                               b.attributes['start_line']::INTEGER))
          ELSE b END);
+CREATE OR REPLACE MACRO duckeye_block_unmark(b) AS
+  struct_update(b, attributes := map_from_entries(
+    list_filter(map_entries(b.attributes), lambda e: e.key <> 'block')));
+CREATE OR REPLACE MACRO duckeye_block_marks(blocks) AS
+  flatten(list_transform(blocks, lambda b:
+    CASE WHEN b.attributes['block'] IS NULL THEN [b]
+         WHEN b.encoding = 'text' AND b.element_type IN ('paragraph', 'heading', 'list_item')
+         THEN [duckeye_block_unmark(struct_update(b,
+                 content := '¶' || b.attributes['block'] || ' ' || b.content))]
+         ELSE [struct_update(b, kind := 'block', element_type := 'paragraph',
+                             content := '¶' || b.attributes['block'], encoding := 'text',
+                             attributes := map_from_entries([]::STRUCT(key VARCHAR, value VARCHAR)[])),
+               duckeye_block_unmark(b)] END));
 EOF
 #
 # Group "toc": needs duck_block_utils. Created for -T.
@@ -730,7 +747,10 @@ Options:
                          view and statement -Q matches; definitions (-Q .func/.class,
                          -S/-s on code) from sitting_duck v1.19.0. Before it they refuse
                          Markdown and text files too: the plain view and -S NAME
-                         (file lines; -Q and -s on documents come later)
+                         (file lines; -Q and -s on markdown come later). DOCX, ODT,
+                         EPUB and HTML have no file lines, so -n numbers their blocks:
+                         each block that holds text starts with ¶N, its place in the
+                         whole document from 1. -S, -s and -Q keep those numbers
   -l, --limit N          cap the rows any listing prints (-d, -z, -Z, and .zim -T/-s).
                          Was -n before 0.26; `-n 5` now refuses and names -l
       --color WHEN       auto (default), always, never. auto means colour when
@@ -4106,6 +4126,26 @@ if [[ -n $sheet ]]; then
   doc="SELECT dcs_apply(blocks, getvariable('duckeye_sheet')) AS blocks FROM ($doc)"
 fi
 
+# -n on a document with no source lines (DOCX, ODT, EPUB, HTML): block numbers (duckeyefs
+# spec 4.9, D14). Each block that holds text is numbered by its place in the WHOLE
+# document, from 1, BEFORE -S, -s or -Q cut it, so a block keeps its number in every view
+# and duckeyefs' outline.tsv gives the same numbers. Containers (a list, an EPUB section)
+# hold no text and take no number.
+block_nums=
+if [[ -n $number_lines && -z ${code_src:-} && -z $md_lines ]]; then
+  case $(lower "$key") in
+    *.docx|*.odt|*.epub|*.html|*.htm)
+      block_nums=1
+      premacro+=$DUCKEYE_SQL_BLOCKS
+      doc="SELECT list(CASE WHEN n IS NULL THEN b
+          ELSE struct_update(b, attributes := map_concat(b.attributes, map {'block': n::VARCHAR})) END
+          ORDER BY i) AS blocks
+        FROM (SELECT b, i, CASE WHEN b.kind = 'block' AND b.content IS NOT NULL
+                THEN count(*) FILTER (WHERE b.kind = 'block' AND b.content IS NOT NULL) OVER (ORDER BY i) END AS n
+              FROM (SELECT unnest(blocks) AS b, generate_subscripts(blocks, 1) AS i FROM ($doc)))" ;;
+  esac
+fi
+
 span_probe=
 # The matching lives in panduck now, so every -S/-s route has to load it. The format
 # routes name only their own readers -- the md route sets exts="markdown" -- and
@@ -4128,8 +4168,10 @@ esac
 # block without one comes from sitting_duck's ast_to_blocks before v1.19.0 (definitions:
 # -Q .func, -S/-s on code), and numbering it from 1 would print WRONG numbers -- so refuse
 # it, loudly. From v1.19.0 those blocks carry start_line and this never fires.
-if [[ -n $number_lines ]]; then
-  [[ -n ${code_src:-} ]] || die "-n numbers source code and markdown or text files by their lines; '$f' is neither (block numbers for DOCX, EPUB and HTML come later)" 64
+if [[ -n $block_nums ]]; then
+  doc="SELECT duckeye_block_marks(blocks) AS blocks FROM ($doc)"
+elif [[ -n $number_lines ]]; then
+  [[ -n ${code_src:-} ]] || die "-n numbers source code and markdown or text files by their lines, and DOCX, ODT, EPUB and HTML by their blocks; '$f' is none of these" 64
   doc="SELECT CASE
   WHEN len(list_filter(blocks, lambda b: b.element_type = 'code' AND b.attributes['start_line'] IS NULL)) > 0
   THEN error('-n: line numbers for definitions (-Q .func/.class, -S/-s on code) need sitting_duck''s ast_to_blocks to carry start_line (teaguesterling/duckeye#14)')

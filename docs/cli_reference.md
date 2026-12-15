@@ -49,7 +49,7 @@ usage: duckeye [OPTION]... [FILE]
 | `-x` | `--as-data` | Read a selection (`-Q`, `-E`) as data: a lone table block, or a `csv`/`tsv`/`json`/`jsonl` code block, becomes its rows. With no selection, reads the document's only table, or else its only embedded data block |
 | `-E` | `--extract SPEC` | Select and read as data: `KIND:N` is the Nth block of that type from 1 (`table:2`, `code:1`); `KIND#ID` and `KIND` are `-Q` selectors (`table#my-info`). Implies `-x`. On a database file, `-E table:SCHEMA.OBJECT` is `--table` |
 | | `--table SCHEMA.OBJECT` | Read one table or view of a database file (`.duckdb`, `.sqlite`, `.sqlite3`, or a `.db` whose first bytes say it is one), attached read-only with no extension autoloaded. `OBJECT` alone is in schema `main`. Then `-w`, `-c`, `-l`, `-t`, `-z`, `-Z` apply as to a data file. With no `--table`, a database file prints its overview (the same text as the duckeyefs `data/overview.md`), and `-T` lists each schema and its objects as `SCHEMA.OBJECT`. A name the file does not have exits 64 and lists the names it has. `.sqlite` needs the `sqlite` extension (`duckeye --init`) |
-| `-n` | `--number` | Number lines by file line, like `cat -n`: code views, and markdown or text files (plain view and `-S`) |
+| `-n` | `--number` | Number lines by file line, like `cat -n`: code views, and markdown or text files (plain view and `-S`). DOCX, ODT, EPUB and HTML get block numbers (`¶N`) instead, also with `-S`, `-s` and `-Q` |
 | `-l` | `--limit N` | Cap row count in data modes or ZIM search listings (was `-n` before 0.26) |
 | | `--color WHEN` | Color handling: `auto` (default), `always`, `never` |
 | | `--init` | Install DuckDB extensions and exit |

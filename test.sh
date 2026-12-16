@@ -3190,6 +3190,11 @@ no_leak 'flag after FILE is not a file count' 'only one FILE' \
 # ...but two real files must still say that.
 has 'two files still counted' 'only one FILE' \
     bash -c "$DUCKEYE -T '$TMP/doc.md' '$TMP/list.md' 2>&1 >/dev/null"
+# The refusal names the form that does read many files. An agent that passed $(find ...)
+# and saw only "one FILE at a time" looped over the files, one process each (suite-bench
+# run 1, repo-callers: 118 calls where one quoted glob answers).
+has 'two files: the refusal names the quoted glob' "quote a glob" \
+    bash -c "$DUCKEYE -d -Q .func '$TMP/doc.md' '$TMP/list.md' 2>&1 >/dev/null"
 
 # -S/-s narrow the document, THEN -Q selects inside it. Before that ordering, -Q ran
 # first and -S searched the selector's leftovers for a heading, so `-S Beta -Q code`

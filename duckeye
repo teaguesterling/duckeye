@@ -2134,7 +2134,7 @@ if [[ -n $in_file ]]; then
 fi
 f=${1:-}
 # Flags may follow FILE, so anything left here really is a second FILE.
-(( $# > 1 )) && die 'only one FILE at a time' 64
+(( $# > 1 )) && die "only one FILE at a time; for many files, quote a glob: duckeye ... 'src/**/*.py'" 64
 
 # Standard input: an explicit "-", or no FILE at all with something piped in. It is
 # spooled to a file rather than streamed because a reader needs to seek (a .docx is a zip),

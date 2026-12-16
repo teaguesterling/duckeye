@@ -9,7 +9,7 @@ result file:
 cat 'src/.@/server.py/dynamic/kind:fn/text:key/units.tsv'
 cat 'docs/.@/guide.md/dynamic/in:configure/text:port/hits.md'
 cat 'src/.@/server.py/dynamic/.fn#serve/hits'
-cat '.@/docs/dynamic/text:timeout/hits'          # every file under docs
+cat '.@/docs/.@/dynamic/text:timeout/hits'       # every file under docs
 ```
 
 Terms combine with AND, in any order. Quote the path in a shell.

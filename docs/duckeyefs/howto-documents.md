@@ -88,7 +88,7 @@ doc/sec/troubleshoot L34:
 ```
 
 To search every file under a folder, use the folder's companion:
-`cat '.@/docs/dynamic/text:timeout/hits'`. Each header then starts with the file name.
+`cat '.@/docs/.@/dynamic/text:timeout/hits'`. Each header then starts with the file name.
 
 ## Query a document with SQL
 

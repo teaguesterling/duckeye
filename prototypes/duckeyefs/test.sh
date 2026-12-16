@@ -104,20 +104,21 @@ serve() {
 }
 stop_server() { unmount "$SERVER" 2>/dev/null; sleep 0.2; }
 
-# Every listed view of every companion under DIR/.@ (and of each file's companion in each folder),
-# as "PATH<TAB>sha256", sorted. DIR is a mount or a linked folder.
+# Every listed view of every file companion in DIR/.@, and of each folder's own summary
+# (DIR/.@/.@), for every folder, as "PATH<TAB>sha256", sorted. ROOT is a mount or a linked
+# folder. Subfolders inside DIR/.@ are skipped: they are SUB/.@ again.
 views() {
   local root=$1 d rel f
   (cd "$root" && find . -type d -not -path '*/.@*' -not -path './.git*' | sort) | while read -r d; do
     rel=${d#./}; [ "$rel" = . ] && rel=
-    for f in $(cd "$root/$rel" && ls .@/ 2>/dev/null); do
+    for f in $(cd "$root/$rel" && ls .@/ 2>/dev/null) .@; do
+      [ "$f" != .@ ] && [ -d "$root/$rel/$f" ] && continue
+      [ -d "$root/$rel/.@/$f" ] || continue
       (cd "$root/$rel/.@/$f" && find . -type f | sort | while read -r v; do
         printf '%s\t%s\n' "${rel:+$rel/}.@/$f/${v#./}" "$(sha256sum < "$v" | cut -c1-16)"
       done)
     done
   done
-  (cd "$root/.@/.@" && find . -type f | sort | while read -r v; do
-    printf '%s\t%s\n' ".@/.@/${v#./}" "$(sha256sum < "$v" | cut -c1-16)"; done)
 }
 
 echo "duckeyefs tests: $B"
@@ -222,6 +223,14 @@ if want T3; then
   check "T3 D13 links are listed" bash -c "ls '$M/docs/.@/guide.md' | $GREP -qx sec"
   check "T3 D13 grep -r does not follow the links" bash -c "! $GREP -rl 'conn) serve' '$M/code/.@/server.go' | $GREP -q '/server.go/fn/'"
   # D12 format pins (spec 4.7).
+  check "T3 .@/DIR/ lists the folder's files" bash -c "ls '$M/.@/docs' | $GREP -qx guide.md"
+  check "T3 .@/DIR/ lists subfolders" bash -c "ls '$M/.@/docs' | $GREP -qx sub"
+  check "T3 .@/DIR/ is DIR/.@" test "$(stat -c %i "$M/.@/docs")" = "$(stat -c %i "$M/docs/.@/")"
+  check "T3 .@/DIR/SUB/FILE/ is the file's companion" cmp -s "$M/.@/docs/sub/guide.epub/outline.tsv" "$M/docs/sub/.@/guide.epub/outline.tsv"
+  check "T3 the folder summary is .@/DIR/.@/" bash -c "$GREP -q '^sub/guide.epub' '$M/.@/docs/.@/outline.tsv'"
+  check "T3 DIR/.@/.@/ is the same summary" cmp -s "$M/docs/.@/.@/outline.tsv" "$M/.@/docs/.@/outline.tsv"
+  check "T3 ls -a .@/DIR/ lists .@" bash -c "ls -a '$M/.@/docs' | $GREP -qx .@"
+  check "T3 a dot name in .@/DIR/ is ENOENT" bash -c "! test -e '$M/.@/docs/.hidden'"
   check "T3 D12 a pinned .txt reads as a log" test -d "$M/code/.@/notes.txt/log/level"
   check "T3 D12 the pin replaces the .txt doc model" bash -c "! test -e '$M/code/.@/notes.txt/doc'"
   check "T3 D12 set-format is in .@/.duckeye/bin" test -x "$M/code/.@/.duckeye/bin/set-format"
@@ -260,6 +269,7 @@ if want T4; then
   check "T4 --hide: the companion top lists nothing" test -z "$(ls -A "$M2/b/.@/x.md/")"
   check "T4 --hide: views still answer by name" test -s "$M2/b/.@/x.md/outline.tsv"
   check "T4 --no-bin: no bin/" bash -c "! test -e '$M2/b/.@/x.md/bin'"
+  check "T4 a folder with a real .@ has no .@/DIR/" bash -c "! test -e '$M2/.@/a' && test -d '$M2/.@/b'"
   F3=$T/src3; mkdir -p "$F3/.__duckeye" "$F3/c"; cp "$FX/a.md" "$F3/c/x.md"
   M3=$T/mnt3; mount_fs "$F3" "$M3" || true
   check "T4 a real .__duckeye turns companions off" bash -c "! test -e '$M3/c/.@'"

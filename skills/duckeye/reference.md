@@ -370,7 +370,7 @@ The old socket, `DUCKEYE_LLM_API` and `DUCKEYE_TIINY_HOST` settings are gone. Wi
 
 | Variable | Purpose |
 |---|---|
-| `DUCKEYE_MOCK_ASTCSS` | Return this selector from `-F` without calling a model |
+| `DUCKEYE_MOCK_ASTCSS` | Return this selector from `-F` without calling a model; one selector per line, line N answers attempt N (the retry is attempt 2) |
 | `DUCKEYE_MOCK_RERANK` | Return this JSON score array from `-R` without calling a model |
 
 Useful for exercising `-F` / `-R` paths in a test with no model available; not for normal use.

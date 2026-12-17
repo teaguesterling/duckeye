@@ -4162,8 +4162,11 @@ same 'many: -d list of markdown has file_path, 2 distinct files' 2 \
 same 'many: -d list with -t csv keeps one header line' 1 \
     "$DUCKEYE -d '$M/a.md' '$M/b.md' -t csv | grep -c '^kind,\|^file_path,'"
 mkdir -p "$M/dash"; printf '# Dash\n' >"$M/dash/-d.md"
+# The Rust CLI (DUCKEYE=duckeye-rs) does not share the script's glob handling, so only the script runs this.
+if [[ ${DUCKEYE%% *} == "$SCRIPT" ]]; then
 same 'many: -T over a glob reads a file named -d.md as a file, not an option' 1 \
     "cd '$M/dash' && ${DUCKEYE/#.\//$PWD/} -T '*.md' | grep -c Dash"
+fi
 # one file keeps its old columns
 no_leak 'many: -d on one file adds no file_path' 'file_path' $DUCKEYE -d "$M/a.md" -t csv
 # (b) a glob and a list give the same result, in every mode that reads files.

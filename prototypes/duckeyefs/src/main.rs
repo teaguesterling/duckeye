@@ -814,19 +814,20 @@ fn md_name(path: &str) -> Result<String, String> {
 
 /// panduck's ATTACH reads its path as a glob, so a name with `*`, `?` or `[` would also read
 /// the files that it matches. Such a file is attached through a plain-named link to it in the
-/// cache (as `md_name` does for another extension). Any other name is attached as it is.
+/// cache (as `md_name` does for another extension), or not at all if the link cannot be made.
+/// Any other name is attached as it is.
 fn attach_name_in(tmp: &Path, path: &str) -> Option<String> {
     if !path.contains(['*', '?', '[']) {
         return Some(path.to_string());
     }
-    let dir = cache_base_in(tmp).ok()?.join("x");
+    // No link, no ATTACH: never the raw name, which panduck would read as a glob.
+    let dir = cache_dir_in(tmp, path).ok()?;
     let link = dir.join("attach.md");
-    let made = fs::create_dir_all(&dir).and_then(|_| {
-        let target = fs::canonicalize(path)?;
-        let _ = fs::remove_file(&link);
-        std::os::unix::fs::symlink(target, &link)
-    });
-    Some(if made.is_ok() { link.to_string_lossy().into_owned() } else { path.to_string() })
+    fs::create_dir_all(&dir).ok()?;
+    let target = fs::canonicalize(path).ok()?;
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(target, &link).ok()?;
+    Some(link.to_string_lossy().into_owned())
 }
 
 fn attach_name(path: &str) -> Option<String> {
@@ -1455,24 +1456,44 @@ fn log_comp(path: &str, rows: Rows) -> Comp {
 // ---------------------------------------------------------------------------------------
 // data
 
+/// The base of the stand-in cache under `tmp`: a real directory (not followed if it is a link),
+/// ours, with no group or other bits. Made 0700; one of ours that is wider is tightened to 0700;
+/// a link, a non-directory or another user's directory is refused. Every user of the cache
+/// (`md_name`, `stand_in`, `attach_name`) goes through here. The check and the later use are two
+/// steps, so a swap in between is not stopped: the base being ours and 0700 is what closes it.
 fn cache_base_in(tmp: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let b = tmp.join("duckeyefs-cache");
-    fs::create_dir_all(&b).map_err(es)?;
+    match fs::DirBuilder::new().mode(0o700).create(&b) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(es(e)),
+    }
+    let md = fs::symlink_metadata(&b).map_err(es)?;
+    if !md.file_type().is_dir() {
+        return Err(format!("{}: not a directory (or a link): refused", b.display()));
+    }
+    if md.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("{}: owned by another user: refused", b.display()));
+    }
+    if md.mode() & 0o077 != 0 {
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o700)).map_err(es)?;
+    }
     Ok(b)
 }
 
-fn cache_base() -> Result<PathBuf, String> {
-    cache_base_in(&std::env::temp_dir())
-}
-
-fn cache_dir(path: &str) -> Result<PathBuf, String> {
+fn cache_dir_in(tmp: &Path, path: &str) -> Result<PathBuf, String> {
     let md = fs::metadata(path).ok();
     let stamp = md.map(|m| format!("{}-{}", m.mtime_nsec() + m.mtime() * 1_000_000_000, m.len())).unwrap_or_default();
     let mut h: u64 = 1469598103934665603;
     for b in format!("{path}|{stamp}").bytes() {
         h = (h ^ b as u64).wrapping_mul(1099511628211);
     }
-    Ok(cache_base()?.join(format!("{h:016x}")))
+    Ok(cache_base_in(tmp)?.join(format!("{h:016x}")))
+}
+
+fn cache_dir(path: &str) -> Result<PathBuf, String> {
+    cache_dir_in(&std::env::temp_dir(), path)
 }
 
 fn stand_in(kind: &str, path: &str) -> Result<Vec<(String, String)>, String> {

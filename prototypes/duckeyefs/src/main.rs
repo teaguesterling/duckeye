@@ -1497,6 +1497,8 @@ fn private_dir(d: &Path) -> Result<(), String> {
 /// The base of the stand-in cache under `tmp`. Every user of the cache (`md_name`, `stand_in`,
 /// `attach_name`) goes through here, by `cache_dir_in`.
 fn cache_base_in(tmp: &Path) -> Result<PathBuf, String> {
+    // A TMPDIR that does not exist yet is made, with normal permissions, as before.
+    fs::create_dir_all(tmp).map_err(es)?;
     let b = tmp.join("duckeyefs-cache");
     private_dir(&b)?;
     Ok(b)

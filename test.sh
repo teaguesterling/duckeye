@@ -3757,6 +3757,27 @@ families has     'standard input reads with -f log:X'        '## tests/test_pars
 families has     '-d -f log:X is the event table'            'severity'     $DUCKEYE -d -t csv -f log:pytest_text "$TMP/ci.log"
 families has     '-w filters log events'                     'test_kumquat' $DUCKEYE -t csv -f log:pytest_text -w "status = 'FAIL'" "$TMP/ci.log"
 families no_leak '-w drops the other events'                 'test_ok'      $DUCKEYE -t csv -f log:pytest_text -w "status = 'FAIL'" "$TMP/ci.log"
+# 3b. duck_hunt accepts aliases that duck_hunt_formats() does not list: gcc and clang read
+#     as gcc_text, and make and cmake are known names. The pre-check refused all four
+#     ("duck_hunt has no log format 'gcc'"). An unknown name stays exit 64 and names the
+#     listed formats that contain it.
+printf 'foo.c:3:5: error: x undeclared\nfoo.c:4:1: warning: unused variable y\n' >"$TMP/gcc.log"
+alias_same() { local n=$1 a=$2 b=$3 oa ob rc
+  oa=$($DUCKEYE -d -t csv -f "log:$a" "$TMP/gcc.log" 2>&1); rc=$?
+  ob=$($DUCKEYE -d -t csv -f "log:$b" "$TMP/gcc.log" 2>&1)
+  if (( rc == 0 )) && [[ -n $oa && $oa == "$ob" ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (rc %s, out %q)\n' "$n" "$rc" "${oa:0:120}"; fi; }
+no_refusal() { local n=$1; shift; _run "$@"
+  if [[ $_err != *'has no log format'* ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (%q)\n' "$n" "${_err:0:160}"; fi; }
+families alias_same '-f log:gcc equals log:gcc_text'    gcc   gcc_text
+families alias_same '-f log:clang equals log:gcc_text'  clang gcc_text
+families no_refusal '-f log:make is not refused'        $DUCKEYE -d -f log:make "$TMP/gcc.log"
+families no_refusal '-f log:cmake is not refused'       $DUCKEYE -d -f log:cmake "$TMP/gcc.log"
+families refuses64  'unknown log name still exits 64'   "has no log format 'nosuch'" $DUCKEYE -d -f log:nosuch "$TMP/gcc.log"
+families refuses64  'unknown log name lists nearest'    'nearest: gcc_text' $DUCKEYE -d -f log:gcc_t "$TMP/gcc.log"
+families refuses64  'no near match lists the valid names' 'valid: ' $DUCKEYE -d -f log:zzzz "$TMP/gcc.log"
+families no_leak    'unknown name does not send the user to duck_hunt_formats()' 'duck_hunt_formats' bash -c "$DUCKEYE -d -f log:zzzz '$TMP/gcc.log' 2>&1; true"
 # 4. doc:X and data:X: duckeye strips them; data:X sets -d. Red at 1c25885: no prefixes.
 has       'doc:md is the markdown reader'            'alpha body' $DUCKEYE -t md -f doc:md "$TMP/doc.md"
 has       'data:csv reads rows, as -d -f csv'        '1,2'        $DUCKEYE -t csv -f data:csv "$TMP/cols.csv"

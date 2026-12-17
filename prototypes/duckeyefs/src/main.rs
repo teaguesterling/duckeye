@@ -834,6 +834,10 @@ fn attach_name(path: &str) -> Option<String> {
     attach_name_in(&std::env::temp_dir(), path)
 }
 
+/// Every build attaches its file under a name of its own: all connections of the server share
+/// one database, so a fixed name would be another build's attachment.
+static ATTACH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("doc", path);
     let rd = if reader == "read_markdown_blocks" { md_name(path)? } else { path.to_string() };
@@ -1028,13 +1032,15 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
     }
     // Tables, links, images, metadata: panduck's ATTACH views. Only the tables of a Markdown
     // file need the ATTACH: its links, images and metadata are read from the reader itself.
-    let attached = attach_name(rd).is_some_and(|a| db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(&a))).is_ok());
+    let an = format!("dkf_doc{}", ATTACH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let attached = attach_name(rd).is_some_and(|a| db.execute_batch(&format!("ATTACH {} AS {an} (TYPE panduck, READ_ONLY)", lit(&a))).is_ok());
     if !attached && rd.contains(['*', '?', '[']) {
         let why = cache_dir(rd).err().unwrap_or_else(|| "the link to the file could not be made".into());
-        c.files.insert("doc/error.txt".into(), format!("tables are not read: {why}\n").into_bytes());
+        c.files.insert("doc/error.txt".into(), if lined { format!("tables are not read: {why}\n") } else { format!("tables, links, images and metadata are not read: {why}\n") }.into_bytes());
     }
     if attached || lined {
-        let tabs = query(db, "SELECT view, coalesce(title, ''), element_order::VARCHAR FROM dkf_doc.tables ORDER BY n").map(|r| r.1).unwrap_or_default();
+        // Not attached: the name is not ours, so no query on it and no DETACH.
+        let tabs = if attached { query(db, &format!("SELECT view, coalesce(title, ''), element_order::VARCHAR FROM {an}.tables ORDER BY n")).map(|r| r.1).unwrap_or_default() } else { Vec::new() };
         // D14: a table's rows carry their source lines in `.json` when the file has lines and
         // its pipe tables match panduck's tables one for one.
         let theads = if lined { md_tables(&lines, &fences) } else { Vec::new() };
@@ -1042,7 +1048,7 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
         for (tn, t) in tabs.into_iter().enumerate() {
             let view = t[0].clone().unwrap_or_default();
             let eo: i64 = t[2].as_deref().unwrap_or("0").parse().unwrap_or(0);
-            if let Ok((cols, rows)) = query(db, &format!("SELECT COLUMNS(*)::VARCHAR FROM dkf_doc.\"{}\"", view.replace('"', "\"\""))) {
+            if let Ok((cols, rows)) = query(db, &format!("SELECT COLUMNS(*)::VARCHAR FROM {an}.\"{}\"", view.replace('"', "\"\""))) {
                 // D14 (spec 4.9): a `row` column first, from 1.
                 let (ncols, nrows) = numbered_rows(&cols, &rows);
                 let p = format!("doc/table/{view}");
@@ -1085,14 +1091,16 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
             ("images", "SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order", IMAGES_DIRECT),
             ("metadata", "SELECT key, value FROM dkf_doc.metadata", METADATA_DIRECT),
         ] {
-            let sql = side.as_ref().map_or_else(|| view.to_string(), |w| format!("{w}{direct}"));
+            let sql = side.as_ref().map_or_else(|| view.replace("dkf_doc", &an), |w| format!("{w}{direct}"));
             if let Ok((cols, rows)) = query(db, &sql) {
                 if !rows.is_empty() {
                     put_table(&mut c, &format!("doc/{name}"), &cols, &rows, false, false);
                 }
             }
         }
-        let _ = db.execute_batch("DETACH dkf_doc");
+        if attached {
+            let _ = db.execute_batch(&format!("DETACH {an}"));
+        }
     }
     let whole: Option<String> =
         db.prepare_cached(&WHOLE_SQL.replace("READER", reader)).and_then(|mut s| s.query_row([rd], |r| r.get(0))).map_err(es)?;
@@ -4230,7 +4238,7 @@ mod tests {
         assert!(tsv("doc/links.tsv").contains("http://x") && tsv("doc/images.tsv").contains("i.png") && c.files.contains_key("doc/table/t"));
         let n: i64 = db
             .query_row(
-                "SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND regexp_matches(message, 'dkf_doc\\.(links|images|metadata)')",
+                "SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND regexp_matches(message, 'dkf_doc[0-9]*\\.(links|images|metadata)')",
                 [],
                 |r| r.get(0),
             )

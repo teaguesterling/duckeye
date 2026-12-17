@@ -4207,6 +4207,26 @@ for _m in '-d -c file_path' '-T' '-S Sec' '-Q heading'; do
 done
 fi
 chmod 600 "$M/gu/b.md"
+# A glob whose ONLY match cannot be read (mode 000, or a broken link) is named too: exit 66.
+mkdir -p "$M/sole1" "$M/sole2"; printf '# Bad\n' >"$M/sole1/z.md"; chmod 000 "$M/sole1/z.md"
+ln -sf "$M/sole2/nowhere.md" "$M/sole2/y.md"
+for _s in sole1/z.md sole2/y.md; do
+  if [[ $_s == sole1/* && -r $M/$_s ]]; then echo "  skip many: sole unreadable glob match (running as a user that reads mode 000)"; continue; fi
+  for _m in '-d -c file_path' '-T' '-S Sec'; do
+    _run bash -c "cd '$M/${_s%/*}' && ${SCRIPT/#.\//$PWD/} $_m '*.md'"
+    [[ $_rc == 66 && $_err == *${_s#*/}* ]] && { pass=$((pass+1)); echo "  ok   many: sole unreadable glob match ${_s#*/}, $_m, exits 66"; } ||
+      { fail=$((fail+1)); printf '  FAIL many: sole unreadable %s %s (rc %s, out %q, err %q)\n' "$_s" "$_m" "$_rc" "${_out:0:80}" "${_err:0:120}"; }
+  done
+done
+chmod 600 "$M/sole1/z.md"
+# A directory matched by a ** glob is skipped on the fallback, as a readable glob skips it: no duplicate rows.
+mkdir -p "$M/dm/d.md"; printf '# In\n' >"$M/dm/d.md/i.md"; printf '# Bad\n' >"$M/dm/bad.md"; chmod 000 "$M/dm/bad.md"
+if [[ -r $M/dm/bad.md ]]; then echo "  skip many: directory match on the fallback (running as a user that reads mode 000)"; else
+  _run bash -c "cd '$M/dm' && ${SCRIPT/#.\//$PWD/} -d -c file_path '**/*.md'"
+  [[ $_rc == 66 && $_err == *bad.md* && $(grep -c . <<<"$_out") == 1 && $_out == *'d.md/i.md'* ]] && { pass=$((pass+1)); echo '  ok   many: a directory matched on the fallback is skipped, no duplicate rows'; } ||
+    { fail=$((fail+1)); printf '  FAIL many: directory match on fallback (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:120}"; }
+fi
+chmod 600 "$M/dm/bad.md"
 # A glob with no match keeps its behaviour (exit 66, "no file matches"); a readable glob is untouched.
 _run bash -c "cd '$M/gu' && ${SCRIPT/#.\//$PWD/} -d -c file_path '*.nomatch'"; _nm=$_rc
 _run bash -c "cd '$M/gu' && ${SCRIPT/#.\//$PWD/} -d -c file_path 'a*.md'"

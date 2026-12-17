@@ -2153,6 +2153,7 @@ if [[ -n $in_file ]]; then
   (( $# )) && die 'give either -i FILE or a positional FILE, not both' 64
   set -- "$in_file"
 fi
+_lone=
 f=${1:-}
 # Flags may follow FILE, so anything left here really is a second FILE.
 # Several FILEs: one child run per FILE, the same flags, output joined. DUCKEYE_FILE_COLUMN
@@ -2168,6 +2169,8 @@ if [[ $mode == toc && $# == 1 && ! -e $f && $f == *[\*\?\[]* && $f != *://* ]]; 
   if (( ${#_g[@]} )); then
     for _j in "${!orig_args[@]}"; do [[ ${orig_args[_j]} == "$f" ]] && unset 'orig_args[_j]'; done
     orig_args=("${orig_args[@]}"); set -- "${_g[@]}"
+    # a lone match that cannot be read still goes through the FILE-list loop, which names it
+    (( ${#_g[@]} == 1 )) && [[ ! -r ${_g[0]} && ! -d ${_g[0]} ]] && _lone=1
   fi
 elif [[ $# == 1 && ! -e $f && $f == *[\*\?\[]* && $f != *://* ]]; then
   # Any other mode over a quoted glob: a match that cannot be read (a mode 000 file, a broken
@@ -2175,13 +2178,16 @@ elif [[ $# == 1 && ! -e $f && $f == *[\*\?\[]* && $f != *://* ]]; then
   # list, which names it and exits 66. A glob whose matches all read goes to DuckDB as before.
   shopt -s globstar nullglob; _g=($f); shopt -u globstar nullglob
   for _x in "${_g[@]}"; do
-    if [[ ! -r $_x ]]; then
+    if [[ ! -r $_x && ! -d $_x ]]; then
+      # A directory the glob matched is skipped, as a readable glob skips it; a lone
+      # unreadable match still takes the FILE-list route below, so it is named too.
+      _fl=(); for _y in "${_g[@]}"; do [[ -d $_y && ! -L $_y ]] || _fl+=("$_y"); done
       for _j in "${!orig_args[@]}"; do [[ ${orig_args[_j]} == "$f" ]] && unset 'orig_args[_j]'; done
-      orig_args=("${orig_args[@]}"); set -- "${_g[@]}"; break
+      orig_args=("${orig_args[@]}"); set -- "${_fl[@]}"; _lone=1; break
     fi
   done
 fi
-if (( $# > 1 )); then
+if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
   [[ -n $out_file ]] && die "-o with several FILEs would overwrite the file once per FILE; quote a glob, or drop -o" 64
   keep=("${orig_args[@]}"); many_rc=1; many_hit=; many_miss=
   for (( _i=$#; _i>=1; _i-- )); do

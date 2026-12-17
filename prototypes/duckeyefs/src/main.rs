@@ -4186,17 +4186,53 @@ mod tests {
         let p = f.to_string_lossy().to_string();
         db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(&p))).unwrap();
         let w = format!("WITH b AS (SELECT * FROM read_markdown_blocks({})) ", lit(&p));
-        for (view, direct) in [
-            ("SELECT text, address, title FROM dkf_doc.links ORDER BY element_order", LINKS_DIRECT),
-            ("SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order", IMAGES_DIRECT),
-            ("SELECT key, value FROM dkf_doc.metadata", METADATA_DIRECT),
+        // Normalization for the SQL comparison: the first `b AS (...)` body (the file reader) is
+        // replaced by `B`, as it differs on purpose, and what comes before `WITH` (`CREATE VIEW`) is cut; then double quotes, parentheses, spaces
+        // and a trailing `;` are dropped and the text is lower-cased (DuckDB prints a view's
+        // SQL quoted and parenthesised); last, the views' extra `element_order` select item
+        // of links and images is dropped.
+        let norm = |sql: &str| -> String {
+            let sql = &sql[sql.find("WITH b AS (").expect("a `WITH b AS (` CTE")..];
+            let at = sql.find("b AS (").unwrap() + 5;
+            let mut depth = 0;
+            let mut end = at;
+            for (i, ch) in sql[at..].char_indices() {
+                depth += (ch == '(') as i32 - (ch == ')') as i32;
+                if depth == 0 {
+                    end = at + i;
+                    break;
+                }
+            }
+            let t = format!("{}(B){}", &sql[..at], &sql[end + 1..]);
+            let t: String = t.chars().filter(|c| !matches!(c, '"' | '(' | ')' | ';') && !c.is_whitespace()).collect();
+            t.to_lowercase().replace(",element_orderfrom", "from")
+        };
+        for (name, view, direct) in [
+            ("links", "SELECT text, address, title FROM dkf_doc.links ORDER BY element_order", LINKS_DIRECT),
+            ("images", "SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order", IMAGES_DIRECT),
+            ("metadata", "SELECT key, value FROM dkf_doc.metadata", METADATA_DIRECT),
         ] {
             let a = query(&db, view).unwrap();
             let b = query(&db, &format!("{w}{direct}")).unwrap();
             assert_eq!(a, b, "{view}");
+            // Equal rows are not enough (metadata is empty), so the SQL itself must match the
+            // installed panduck view: a new panduck release that changes it fails here.
+            let vsql = query(&db, &format!("SELECT sql FROM duckdb_views() WHERE database_name = 'dkf_doc' AND view_name = '{name}'")).unwrap().1[0][0].clone().unwrap();
+            assert_eq!(
+                norm(&vsql),
+                norm(&format!("{w}{direct}")),
+                "{name}: the direct SQL no longer matches the installed panduck view; copy the new view body into the constant"
+            );
         }
         let n = query(&db, "SELECT count(*)::VARCHAR FROM dkf_doc.links").unwrap().1[0][0].clone();
         assert_eq!(n.as_deref(), Some("3"));
+        let n = query(&db, "SELECT count(*)::VARCHAR FROM dkf_doc.images").unwrap().1[0][0].clone();
+        assert_eq!(n.as_deref(), Some("2"), "images must not be empty, or the comparison proves nothing");
+        // Today markdown returns front matter as one raw block and panduck finds no value rows
+        // in it, so metadata is empty on both sides. Stated here so a release that fills it is
+        // noticed: then extend this file's expected rows and check METADATA_DIRECT against them.
+        let n = query(&db, "SELECT count(*)::VARCHAR FROM dkf_doc.metadata").unwrap().1[0][0].clone();
+        assert_eq!(n.as_deref(), Some("0"), "metadata is no longer empty: the comparison now proves something; add an expected-rows assertion for the front matter and check METADATA_DIRECT against it");
     }
 
     /// D13 (spec 4.8): no kind folder may take a name reserved at a companion's top.

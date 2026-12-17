@@ -812,6 +812,23 @@ fn md_name(path: &str) -> Result<String, String> {
     Ok(link.to_string_lossy().into_owned())
 }
 
+/// panduck's ATTACH reads its path as a glob, so a name with `*`, `?` or `[` would also read
+/// the files that it matches. Such a file is attached through a plain-named link to it in the
+/// cache (as `md_name` does for another extension). Any other name is attached as it is.
+fn attach_name(path: &str) -> String {
+    if !path.contains(['*', '?', '[']) {
+        return path.to_string();
+    }
+    let dir = cache_dir(path);
+    let link = dir.join("attach.md");
+    let made = fs::create_dir_all(&dir).and_then(|_| {
+        let target = fs::canonicalize(path)?;
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(target, &link)
+    });
+    if made.is_ok() { link.to_string_lossy().into_owned() } else { path.to_string() }
+}
+
 fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("doc", path);
     let rd = if reader == "read_markdown_blocks" { md_name(path)? } else { path.to_string() };
@@ -1005,7 +1022,7 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
         });
     }
     // Tables, links, images, metadata: panduck's ATTACH views.
-    if db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(rd))).is_ok() {
+    if db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(&attach_name(rd)))).is_ok() {
         let tabs = query(db, "SELECT view, coalesce(title, ''), element_order::VARCHAR FROM dkf_doc.tables ORDER BY n").map(|r| r.1).unwrap_or_default();
         // D14: a table's rows carry their source lines in `.json` when the file has lines and
         // its pipe tables match panduck's tables one for one.

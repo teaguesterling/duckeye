@@ -797,7 +797,7 @@ fn md_name(path: &str) -> Result<String, String> {
     if l.ends_with(".md") || l.ends_with(".markdown") {
         return Ok(path.to_string());
     }
-    let dir = cache_dir(path);
+    let dir = cache_dir(path)?;
     fs::create_dir_all(&dir).map_err(es)?;
     let link = dir.join("doc.md");
     let target = fs::canonicalize(path).map_err(es)?;
@@ -815,18 +815,22 @@ fn md_name(path: &str) -> Result<String, String> {
 /// panduck's ATTACH reads its path as a glob, so a name with `*`, `?` or `[` would also read
 /// the files that it matches. Such a file is attached through a plain-named link to it in the
 /// cache (as `md_name` does for another extension). Any other name is attached as it is.
-fn attach_name(path: &str) -> String {
+fn attach_name_in(tmp: &Path, path: &str) -> Option<String> {
     if !path.contains(['*', '?', '[']) {
-        return path.to_string();
+        return Some(path.to_string());
     }
-    let dir = cache_dir(path);
+    let dir = cache_base_in(tmp).ok()?.join("x");
     let link = dir.join("attach.md");
     let made = fs::create_dir_all(&dir).and_then(|_| {
         let target = fs::canonicalize(path)?;
         let _ = fs::remove_file(&link);
         std::os::unix::fs::symlink(target, &link)
     });
-    if made.is_ok() { link.to_string_lossy().into_owned() } else { path.to_string() }
+    Some(if made.is_ok() { link.to_string_lossy().into_owned() } else { path.to_string() })
+}
+
+fn attach_name(path: &str) -> Option<String> {
+    attach_name_in(&std::env::temp_dir(), path)
 }
 
 fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> {
@@ -1022,7 +1026,7 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
         });
     }
     // Tables, links, images, metadata: panduck's ATTACH views.
-    if db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(&attach_name(rd)))).is_ok() {
+    if attach_name(rd).is_some_and(|a| db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(&a))).is_ok()) {
         let tabs = query(db, "SELECT view, coalesce(title, ''), element_order::VARCHAR FROM dkf_doc.tables ORDER BY n").map(|r| r.1).unwrap_or_default();
         // D14: a table's rows carry their source lines in `.json` when the file has lines and
         // its pipe tables match panduck's tables one for one.
@@ -1451,18 +1455,28 @@ fn log_comp(path: &str, rows: Rows) -> Comp {
 // ---------------------------------------------------------------------------------------
 // data
 
-fn cache_dir(path: &str) -> PathBuf {
+fn cache_base_in(tmp: &Path) -> Result<PathBuf, String> {
+    let b = tmp.join("duckeyefs-cache");
+    fs::create_dir_all(&b).map_err(es)?;
+    Ok(b)
+}
+
+fn cache_base() -> Result<PathBuf, String> {
+    cache_base_in(&std::env::temp_dir())
+}
+
+fn cache_dir(path: &str) -> Result<PathBuf, String> {
     let md = fs::metadata(path).ok();
     let stamp = md.map(|m| format!("{}-{}", m.mtime_nsec() + m.mtime() * 1_000_000_000, m.len())).unwrap_or_default();
     let mut h: u64 = 1469598103934665603;
     for b in format!("{path}|{stamp}").bytes() {
         h = (h ^ b as u64).wrapping_mul(1099511628211);
     }
-    std::env::temp_dir().join("duckeyefs-cache").join(format!("{h:016x}"))
+    Ok(cache_base()?.join(format!("{h:016x}")))
 }
 
 fn stand_in(kind: &str, path: &str) -> Result<Vec<(String, String)>, String> {
-    let out = cache_dir(path);
+    let out = cache_dir(path)?;
     let o = Command::new("python3").args(["-I", "-c", STAND_IN, kind, path]).arg(&out).output().map_err(es)?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
@@ -4205,6 +4219,59 @@ mod tests {
         let t = String::from_utf8(c.files[tables[0].as_str()].clone()).unwrap();
         assert!(t.contains("star") && !t.contains("other"), "{t}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn private_tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("dkf-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The stand-in cache base is made 0700, and a base that is ours but wider is tightened.
+    #[test]
+    fn the_cache_base_is_private_to_us() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = private_tmp("base-mode");
+        let b = cache_base_in(&t).unwrap();
+        assert_eq!(fs::metadata(&b).unwrap().permissions().mode() & 0o777, 0o700, "a new base is 0700");
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
+        cache_base_in(&t).unwrap();
+        assert_eq!(fs::metadata(&b).unwrap().permissions().mode() & 0o777, 0o700, "a wider base is tightened");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    /// A base that is a symlink, or not a directory, is refused, and so is a glob-name attach
+    /// through it. (Another user's base is refused by the owner check; not tested, it needs a
+    /// second user.)
+    #[test]
+    fn a_symlink_or_file_as_cache_base_is_refused() {
+        let t = private_tmp("base-link");
+        let real = t.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(t.join("a*.md"), "# A\n").unwrap();
+        std::os::unix::fs::symlink(&real, t.join("duckeyefs-cache")).unwrap();
+        assert!(cache_base_in(&t).is_err(), "a symlink base must be refused");
+        assert!(attach_name_in(&t, &t.join("a*.md").to_string_lossy()).is_none());
+        assert!(fs::read_dir(&real).unwrap().next().is_none(), "nothing may be written through the link");
+        fs::remove_file(t.join("duckeyefs-cache")).unwrap();
+        fs::write(t.join("duckeyefs-cache"), "x").unwrap();
+        assert!(cache_base_in(&t).is_err(), "a file base must be refused");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    /// When the link cannot be made, a glob name gets no ATTACH at all: never its own raw name.
+    #[test]
+    fn a_glob_name_whose_link_cannot_be_made_is_not_attached() {
+        let t = private_tmp("attach-fail");
+        let gone = t.join("gone*.md");
+        assert!(attach_name_in(&t, &gone.to_string_lossy()).is_none(), "no file to link to: no ATTACH");
+        fs::write(t.join("ok*.md"), "# A\n").unwrap();
+        let a = attach_name_in(&t, &t.join("ok*.md").to_string_lossy()).expect("a link for a file that exists");
+        assert!(!a.contains('*'), "{a}");
+        assert_eq!(fs::canonicalize(&a).unwrap(), fs::canonicalize(t.join("ok*.md")).unwrap());
+        assert_eq!(attach_name_in(&t, "plain.md").as_deref(), Some("plain.md"));
+        let _ = fs::remove_dir_all(&t);
     }
 
     /// The direct queries return the rows of panduck's views, for a file with links, images,

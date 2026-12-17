@@ -49,6 +49,9 @@ jobs:
       - name: Build duckeyefs
         run: cargo build --release --manifest-path prototypes/duckeyefs/Cargo.toml
 
+      - name: cargo test duckeyefs
+        run: cargo test --release --manifest-path prototypes/duckeyefs/Cargo.toml
+
       - name: FUSE is available
         run: ls -l /dev/fuse && command -v fusermount3
 

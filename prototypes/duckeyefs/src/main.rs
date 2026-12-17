@@ -4384,6 +4384,64 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Builds that overlap on clones of one connection must not touch each other's attachment:
+    /// every result holds its own table, and no table of another file.
+    fn overlapping_builds(tag: &str, ext: &str, reader: &'static str, body: fn(usize) -> String) {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 40;
+        let dir = private_tmp(tag);
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck", "json"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let files: Vec<String> = (0..THREADS)
+            .map(|i| {
+                let f = dir.join(format!("f{i}.{ext}"));
+                fs::write(&f, body(i)).unwrap();
+                f.to_string_lossy().to_string()
+            })
+            .collect();
+        // Alone, a build has its table: a failure below is then the overlap.
+        let alone = build_doc(&db, reader, &files[0]).unwrap();
+        assert!(alone.files.keys().any(|k| k.starts_with("doc/table/")), "no table alone: {:?}", alone.files.keys().collect::<Vec<_>>());
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let hs: Vec<_> = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let db = db.try_clone().unwrap();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut bad = Vec::new();
+                    for r in 0..ROUNDS {
+                        barrier.wait();
+                        let c = build_doc(&db, reader, &f).unwrap();
+                        let tabs: Vec<String> = c.files.iter().filter(|(k, _)| k.starts_with("doc/table/")).map(|(_, v)| String::from_utf8_lossy(v).into_owned()).collect();
+                        let own = format!("tok{i}x");
+                        if tabs.is_empty() || tabs.iter().any(|t| !t.contains(&own) || t.matches("tok").count() != t.matches(&own).count()) {
+                            bad.push(format!("round {r} reader {i}: {tabs:?}"));
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        let bad: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{} of {} builds without their own table: {:?}", bad.len(), THREADS * ROUNDS, &bad[..bad.len().min(3)]);
+    }
+
+    #[test]
+    fn overlapping_markdown_builds_keep_their_own_tables() {
+        overlapping_builds("ovl-md", "md", "read_markdown_blocks", |i| format!("# T{i}\n\n[l](http://l{i})\n\n| a |\n|---|\n| tok{i}x |\n"));
+    }
+
+    #[test]
+    fn overlapping_rst_builds_keep_their_own_tables() {
+        overlapping_builds("ovl-rst", "rst", "read_rst_blocks", |i| format!("T{i}\n===\n\n+--------+\n| a      |\n+========+\n| tok{i}x |\n+--------+\n"));
+    }
+
     /// When the link cannot be made, a glob name gets no ATTACH at all: never its own raw name.
     #[test]
     fn a_glob_name_whose_link_cannot_be_made_is_not_attached() {

@@ -697,6 +697,19 @@ d AS MATERIALIZED (SELECT list({'kind': kind, 'element_type': element_type, 'con
 g(i, a, z) AS (VALUES RANGES) \
 SELECT g.i::BIGINT, duck_blocks_to_md(list_filter(d.blocks, lambda x: x.element_order >= g.a AND (g.z < 0 OR x.element_order < g.z))) \
 FROM g, d ORDER BY g.i";
+/// The bodies of panduck's `links`, `images` and `metadata` views (panduck 0.15), over a CTE
+/// `b` of the reader's rows. The views read `read_panduck_doc`, which for markdown returns the
+/// rows of `read_markdown_blocks`. The test `markdown_direct_views_match_panduck` compares them.
+const LINKS_DIRECT: &str = "SELECT content AS text, attributes['href'] AS address, attributes['title'] AS title \
+FROM b WHERE element_type = 'link' ORDER BY element_order";
+const IMAGES_DIRECT: &str = "SELECT content AS alt, attributes['src'] AS address, attributes['title'] AS title \
+FROM b WHERE element_type = 'image' ORDER BY element_order";
+const METADATA_DIRECT: &str = ", m AS (SELECT attributes['key'] AS key, level, element_order FROM b \
+WHERE kind = 'value' AND attributes['key'] IS NOT NULL) \
+SELECT m.key, (SELECT string_agg(x.content, '' ORDER BY x.element_order) FROM b AS x \
+WHERE x.kind = 'inline' AND x.element_order > m.element_order AND x.element_order < \
+COALESCE((SELECT min(y.element_order) FROM b AS y WHERE y.element_order > m.element_order AND y.level <= m.level), 2147483647)) AS value \
+FROM m ORDER BY m.element_order";
 const CODE_SQL: &str = "SELECT element_order::BIGINT, coalesce(attributes['language'], ''), content FROM READER(?) \
 WHERE kind = 'block' AND element_type = 'code' ORDER BY element_order";
 
@@ -1034,12 +1047,17 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
                 });
             }
         }
-        for (name, sql) in [
-            ("links", "SELECT text, address, title FROM dkf_doc.links ORDER BY element_order"),
-            ("images", "SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order"),
-            ("metadata", "SELECT key, value FROM dkf_doc.metadata"),
+        // Each panduck view costs about 60 ms on its own, whatever the file. For markdown,
+        // panduck reads the file with `read_markdown_blocks`, so these three are the views'
+        // own queries over that reader, at 2 ms. Other formats keep the panduck views.
+        let side = if lined { Some(format!("WITH b AS (SELECT * FROM read_markdown_blocks({})) ", lit(rd))) } else { None };
+        for (name, view, direct) in [
+            ("links", "SELECT text, address, title FROM dkf_doc.links ORDER BY element_order", LINKS_DIRECT),
+            ("images", "SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order", IMAGES_DIRECT),
+            ("metadata", "SELECT key, value FROM dkf_doc.metadata", METADATA_DIRECT),
         ] {
-            if let Ok((cols, rows)) = query(db, sql) {
+            let sql = side.as_ref().map_or_else(|| view.to_string(), |w| format!("{w}{direct}"));
+            if let Ok((cols, rows)) = query(db, &sql) {
                 if !rows.is_empty() {
                     put_table(&mut c, &format!("doc/{name}"), &cols, &rows, false, false);
                 }
@@ -4085,6 +4103,62 @@ mod tests {
     fn numbered_is_cat_n() {
         let lines = vec!["# a", "", "b"];
         assert_eq!(numbered(&lines, 1, lines.len()), "     1\t# a\n     2\t\n     3\tb\n");
+    }
+
+    /// Cause of the 0.45 s first look at a markdown file: each panduck view (`links`, `images`,
+    /// `metadata`) costs about 60 ms on its own, whatever the file, and the same rows are one
+    /// scan of `read_markdown_blocks` (2 ms). A markdown build reads those three from the
+    /// reader, and panduck only for `tables`. Counted by the query log, not by a clock.
+    #[test]
+    fn a_markdown_build_reads_no_panduck_view_but_tables() {
+        let dir = std::env::temp_dir().join(format!("dkf-md-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("rich.md");
+        fs::write(&f, "# T\n\nSee [a](http://x \"t\") and ![im](i.png)\n\n| a | b |\n|---|---|\n| 1 | 2 |\n").unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck", "json"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        db.execute_batch("CALL enable_logging('QueryLog');").unwrap();
+        let c = build_doc(&db, "read_markdown_blocks", &f.to_string_lossy()).unwrap();
+        let tsv = |k: &str| String::from_utf8(c.files[k].clone()).unwrap();
+        assert!(tsv("doc/links.tsv").contains("http://x") && tsv("doc/images.tsv").contains("i.png") && c.files.contains_key("doc/table/t"));
+        let n: i64 = db
+            .query_row(
+                "SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND regexp_matches(message, 'dkf_doc\\.(links|images|metadata)')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "panduck views read: each costs about 60 ms");
+    }
+
+    /// The direct queries return the rows of panduck's views, for a file with links, images,
+    /// front matter and a repeated link.
+    #[test]
+    fn markdown_direct_views_match_panduck() {
+        let dir = std::env::temp_dir().join(format!("dkf-md2-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("m.md");
+        fs::write(&f, "---\ntitle: Hello\nauthor: Me\n---\n\n# T\n\n[a](http://x \"t\") [b](y) ![im](i.png \"cap\") ![](j.png)\n\n## U\n\n[a](http://x)\n").unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let p = f.to_string_lossy().to_string();
+        db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(&p))).unwrap();
+        let w = format!("WITH b AS (SELECT * FROM read_markdown_blocks({})) ", lit(&p));
+        for (view, direct) in [
+            ("SELECT text, address, title FROM dkf_doc.links ORDER BY element_order", LINKS_DIRECT),
+            ("SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order", IMAGES_DIRECT),
+            ("SELECT key, value FROM dkf_doc.metadata", METADATA_DIRECT),
+        ] {
+            let a = query(&db, view).unwrap();
+            let b = query(&db, &format!("{w}{direct}")).unwrap();
+            assert_eq!(a, b, "{view}");
+        }
+        let n = query(&db, "SELECT count(*)::VARCHAR FROM dkf_doc.links").unwrap().1[0][0].clone();
+        assert_eq!(n.as_deref(), Some("3"));
     }
 
     /// D13 (spec 4.8): no kind folder may take a name reserved at a companion's top.

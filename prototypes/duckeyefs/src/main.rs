@@ -798,7 +798,6 @@ fn md_name(path: &str) -> Result<String, String> {
         return Ok(path.to_string());
     }
     let dir = cache_dir(path)?;
-    fs::create_dir_all(&dir).map_err(es)?;
     let link = dir.join("doc.md");
     let target = fs::canonicalize(path).map_err(es)?;
     if fs::read_link(&link).ok().as_deref() != Some(target.as_path()) {
@@ -825,7 +824,6 @@ fn attach_name_in(tmp: &Path, path: &str) -> Option<String> {
     let dir = cache_dir_in(tmp, path).ok()?;
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("md");
     let link = dir.join(format!("attach.{ext}"));
-    fs::create_dir_all(&dir).ok()?;
     let target = fs::canonicalize(path).ok()?;
     let _ = fs::remove_file(&link);
     std::os::unix::fs::symlink(target, &link).ok()?;
@@ -1458,32 +1456,39 @@ fn log_comp(path: &str, rows: Rows) -> Comp {
 // ---------------------------------------------------------------------------------------
 // data
 
-/// The base of the stand-in cache under `tmp`: a real directory (not followed if it is a link),
+/// A private folder of the stand-in cache: a real directory (not followed if it is a link),
 /// ours, with no group or other bits. Made 0700; one of ours that is wider is tightened to 0700;
-/// a link, a non-directory or another user's directory is refused. Every user of the cache
-/// (`md_name`, `stand_in`, `attach_name`) goes through here. The check and the later use are two
-/// steps, so a swap in between is not stopped: the base being ours and 0700 is what closes it.
-fn cache_base_in(tmp: &Path) -> Result<PathBuf, String> {
+/// a link, a non-directory or another user's directory is refused. The check and the later use
+/// are two steps, so a swap in between is not stopped: the folder being ours and 0700 closes it.
+fn private_dir(d: &Path) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let b = tmp.join("duckeyefs-cache");
-    match fs::DirBuilder::new().mode(0o700).create(&b) {
+    match fs::DirBuilder::new().mode(0o700).create(d) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(es(e)),
     }
-    let md = fs::symlink_metadata(&b).map_err(es)?;
+    let md = fs::symlink_metadata(d).map_err(es)?;
     if !md.file_type().is_dir() {
-        return Err(format!("{}: not a directory (or a link): refused", b.display()));
+        return Err(format!("{}: not a directory (or a link): refused", d.display()));
     }
     if md.uid() != unsafe { libc::geteuid() } {
-        return Err(format!("{}: owned by another user: refused", b.display()));
+        return Err(format!("{}: owned by another user: refused", d.display()));
     }
     if md.mode() & 0o077 != 0 {
-        fs::set_permissions(&b, fs::Permissions::from_mode(0o700)).map_err(es)?;
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).map_err(es)?;
     }
+    Ok(())
+}
+
+/// The base of the stand-in cache under `tmp`. Every user of the cache (`md_name`, `stand_in`,
+/// `attach_name`) goes through here, by `cache_dir_in`.
+fn cache_base_in(tmp: &Path) -> Result<PathBuf, String> {
+    let b = tmp.join("duckeyefs-cache");
+    private_dir(&b)?;
     Ok(b)
 }
 
+/// The folder of one file in the cache, made, and checked like the base.
 fn cache_dir_in(tmp: &Path, path: &str) -> Result<PathBuf, String> {
     let md = fs::metadata(path).ok();
     let stamp = md.map(|m| format!("{}-{}", m.mtime_nsec() + m.mtime() * 1_000_000_000, m.len())).unwrap_or_default();
@@ -1491,7 +1496,9 @@ fn cache_dir_in(tmp: &Path, path: &str) -> Result<PathBuf, String> {
     for b in format!("{path}|{stamp}").bytes() {
         h = (h ^ b as u64).wrapping_mul(1099511628211);
     }
-    Ok(cache_base_in(tmp)?.join(format!("{h:016x}")))
+    let d = cache_base_in(tmp)?.join(format!("{h:016x}"));
+    private_dir(&d)?;
+    Ok(d)
 }
 
 fn cache_dir(path: &str) -> Result<PathBuf, String> {

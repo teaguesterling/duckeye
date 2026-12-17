@@ -4319,6 +4319,21 @@ mod tests {
         let _ = fs::remove_dir_all(&t);
     }
 
+    /// A TMPDIR whose parents do not exist is made (as before the base was private), and the
+    /// base under it is a real directory, ours, 0700.
+    #[test]
+    fn a_missing_tmpdir_is_made_and_the_cache_base_is_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let t = private_tmp("missing-tmp");
+        let tmp = t.join("a").join("b").join("tmp");
+        let b = cache_base_in(&tmp).expect("a missing TMPDIR must be made");
+        let md = fs::symlink_metadata(&b).unwrap();
+        assert!(md.file_type().is_dir());
+        assert_eq!(md.uid(), unsafe { libc::geteuid() });
+        assert_eq!(md.permissions().mode() & 0o777, 0o700);
+        let _ = fs::remove_dir_all(&t);
+    }
+
     /// A base that is a symlink, or not a directory, is refused, and so is a glob-name attach
     /// through it. (Another user's base is refused by the owner check; not tested, it needs a
     /// second user.)

@@ -4317,6 +4317,32 @@ mod tests {
         let _ = fs::remove_dir_all(&t);
     }
 
+    /// The folder of one file in the cache passes the check of the base: a link planted at its
+    /// name (the name can be computed from `stat`) is refused, and nothing is written into its
+    /// target; one that is wider than 0700 and ours is tightened.
+    #[test]
+    fn a_planted_link_as_the_child_folder_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = private_tmp("child-link");
+        let f = t.join("a*.md");
+        fs::write(&f, "# A\n").unwrap();
+        let p = f.to_string_lossy().to_string();
+        let child = cache_dir_in(&t, &p).unwrap();
+        let _ = fs::remove_dir_all(&child);
+        let victim = t.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, &child).unwrap();
+        assert!(cache_dir_in(&t, &p).is_err(), "a child link must be refused");
+        assert!(attach_name_in(&t, &p).is_none(), "no ATTACH through a planted link");
+        assert!(fs::read_dir(&victim).unwrap().next().is_none(), "nothing may be written through the link");
+        fs::remove_file(&child).unwrap();
+        fs::create_dir(&child).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o777)).unwrap();
+        cache_dir_in(&t, &p).unwrap();
+        assert_eq!(fs::metadata(&child).unwrap().permissions().mode() & 0o777, 0o700, "a wider child is tightened");
+        let _ = fs::remove_dir_all(&t);
+    }
+
     /// When the link cannot be made, a glob name gets no ATTACH at all: never its own raw name.
     #[test]
     fn a_glob_name_whose_link_cannot_be_made_is_not_attached() {

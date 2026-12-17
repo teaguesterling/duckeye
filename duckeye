@@ -610,6 +610,53 @@ LEFT JOIN c ON c.parent_id = n.node_id
 LEFT JOIN keys ON keys.ord = n.ord;
 EOF
 
+# The code ASTs of a document's code blocks, grafted under their blocks (#112). One macro, so it
+# can move to duck_block_utils if a second user asks. `nodes` is the duckeye_doc_nodes table
+# (node_id 1..N in document order, spans in descendant_count) and `blocks` is __qb. A block
+# with a `language` that sitting_duck reads gets its AST one level below it; a block with no
+# language, or one sitting_duck does not know (parse_ast_list gives NULL), grafts nothing.
+# sitting_duck finds a descendant by the node_id span, so the table is renumbered in document
+# order, each block's nodes right after the block, and every span is widened to match. The
+# result carries old_id (the document node it was, NULL for a grafted one) and owner (the
+# code block's old node_id, for a grafted one). A grafted node's scope is NULL: its ids are
+# local to the block's own parse. It is NOT in emit_sql: it needs sitting_duck, and the
+# nodes group does not.
+IFS= read -r -d '' DUCKEYE_SQL_GRAFT <<'EOF' || :
+CREATE OR REPLACE MACRO duckeye_graft_code(nodes, blocks) AS TABLE
+WITH c AS (SELECT b.ord + 1 AS bid, b.nm AS src, lower(b.atr['language']) AS lang
+           FROM query_table(blocks) b
+           WHERE b.ty = 'code' AND b.knd = 'block' AND coalesce(b.atr['language'], '') <> ''),
+g AS (SELECT c.bid, c.lang, u.* FROM c, LATERAL (SELECT unnest(parse_ast_list(c.src, c.lang)) AS u)),
+gs AS (SELECT bid, count(*) AS sz FROM g GROUP BY bid),
+d AS (SELECT n.*, coalesce(gs.sz, 0) AS sz FROM query_table(nodes) n LEFT JOIN gs ON gs.bid = n.node_id),
+cs AS (SELECT node_id, sum(sz) OVER (ORDER BY node_id) AS cum FROM d),
+allr AS (
+  SELECT node_id AS k1, -1 AS k2, node_id AS old_id, NULL::BIGINT AS owner, NULL::VARCHAR AS lang FROM d
+  UNION ALL SELECT bid, node_id, NULL, bid, lang FROM g),
+ids AS (SELECT *, row_number() OVER (ORDER BY k1, k2) AS new_id FROM allr)
+SELECT i.new_id::BIGINT AS node_id, d.type, d.name, d.file_path, d.language,
+       p.new_id::BIGINT AS parent_id, d.depth, d.sibling_index,
+       CASE WHEN d.sz > 0 THEN (SELECT count(*) FROM g WHERE g.bid = d.node_id AND g.parent_id IS NULL)
+            ELSE d.children_count END::UINTEGER AS children_count,
+       (d.descendant_count + a.cum - coalesce(z.cum, 0))::UINTEGER AS descendant_count,
+       d.peek, d.domain, d.file, d.key, i.old_id, NULL::BIGINT AS owner, NULL::VARCHAR AS lang,
+       NULL::UINTEGER AS start_line, NULL::UINTEGER AS end_line,
+       NULL::UTINYINT AS semantic_type, NULL::UTINYINT AS flags
+FROM ids i JOIN d ON d.node_id = i.old_id
+LEFT JOIN ids p ON p.old_id = d.parent_id
+JOIN cs a ON a.node_id = d.node_id + d.descendant_count
+LEFT JOIN cs z ON z.node_id = d.node_id - 1
+UNION ALL
+SELECT i.new_id, g.type, g.name, d.file_path, g.language, coalesce(p.new_id, o.new_id),
+       d.depth + 1 + g.depth, g.sibling_index, g.children_count, g.descendant_count,
+       g.peek, d.domain, d.file, d.key, NULL, g.bid, g.lang, g.start_line, g.end_line,
+       g.semantic_type, g.flags
+FROM ids i JOIN g ON i.k1 = g.bid AND i.k2 = g.node_id
+JOIN d ON d.node_id = g.bid
+JOIN ids o ON o.old_id = g.bid
+LEFT JOIN ids p ON p.owner = g.bid AND p.k2 = g.parent_id;
+EOF
+
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
 # planned duckdb-wasm app) ships THIS text rather than a copy of it. Each group says what
 # it needs, because DuckDB binds a macro when it is created: a host loads those extensions
@@ -3164,6 +3211,36 @@ doc_select() {
               SELECT 1 FROM __qat a WHERE a.node_id = b.node_id AND a.key = c.key
                 AND (c.value IS NULL OR a.value = c.value)));
     "
+  # A step from a code block into its code (#112): when the selector has a descendant of a
+  # `code` step, the blocks' ASTs are grafted into a second node table, __qg, and the selector
+  # runs on that. Only a grafted node is taken from it (the document's own matches are __qs,
+  # as before). Each match becomes one more `code` block after the document's, holding the
+  # node's text, with its language and node type as attributes; so -d gives one row a node and
+  # the renderers need no new case. Other selectors graft nothing, so they never parse code.
+  # Not for a log: its node table is not the document's. A context attribute is refused above.
+  if [[ $qdom == doc && $aliased =~ (^|[^[:alnum:]_-])code(\[[^]]*\])?[[:space:]]+[^[:space:],] ]]; then
+    premacro+="$DUCKEYE_SQL_GRAFT
+    CREATE OR REPLACE TEMP TABLE __qg AS
+      SELECT *, NULL::BIGINT AS old_id, NULL::BIGINT AS owner, NULL::VARCHAR AS lang
+      FROM __qa WHERE false;
+    INSERT INTO __qg BY NAME SELECT * FROM duckeye_graft_code('__qa', '__qb');
+    CREATE OR REPLACE TEMP TABLE __qgm AS
+      SELECT row_number() OVER (ORDER BY g.node_id) + (SELECT max(ord) FROM __qb) AS ord, g.*
+      FROM (SELECT node_id FROM ast_select_from('__qg',
+              regexp_replace('$qsel', '\\[[^\\]]*\\]', '', 'g'))) m
+      JOIN __qg g ON g.node_id = m.node_id
+      WHERE g.old_id IS NULL AND NOT EXISTS (SELECT 1 FROM __qc);
+    INSERT INTO __qb
+      SELECT ord, 1, 'code', 'block', coalesce(peek, ''),
+             MAP {'language': lang, 'node_type': type},
+             {kind: 'block', element_type: 'code', content: coalesce(peek, ''), level: 1,
+              encoding: 'text', attributes: MAP {'language': lang, 'node_type': type},
+              element_order: 0}
+      FROM __qgm;
+    INSERT INTO __qe SELECT ord + 1, ord, NULL, ord + 1 FROM __qgm;
+    INSERT INTO __qs SELECT ord + 1 FROM __qgm;
+    "
+  fi
   # A match carries its SUBTREE, not just the matched node. Container blocks hold no
   # text of their own -- a list_item's words live in child paragraphs, a paragraph's
   # in inline children -- so returning bare matches renders empty. Measured: `-Q
@@ -3447,6 +3524,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     if [[ -n ${selector:-} ]]; then
       doc="SELECT list(b) AS blocks FROM $from b"
       doc_select
+      data_pre_base=$data_pre
       data_pre+="$premacro"
       matched="SELECT k.blk AS b, k.ord FROM __qb k WHERE k.ord + 1 IN (SELECT node_id FROM __qs)"
     elif [[ -n $extract_kind ]]; then
@@ -3477,13 +3555,20 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     case $f in http://*|https://*|s3://*) ;; *) probe_load="SET autoload_known_extensions=false; " ;; esac
     duckeye_need_exts $exts $DUCKEYE_EXTS
     probe_load+=$(duckeye_load_sql $exts $DUCKEYE_EXTS)
+    # A graft (#112) parses the code blocks, which is the slow step. The probe saves the
+    # matches, and the final run reads them back instead of parsing a second time.
+    graft_keep=
+    if [[ $premacro == *duckeye_graft_code* ]]; then
+      need_tmp; graft_keep="COPY __duckeye_m TO '$tmp/graft_m.parquet' (FORMAT parquet);"
+    fi
     cap duckdb -noheader -list -separator $'\t' -c "$probe_load $data_pre
       SELECT count(*), count(*) FILTER (WHERE b.element_type = 'table'),
              coalesce(any_value(b.element_type), ''),
              coalesce(lower(any_value(b.attributes['language'])), '')
-      FROM __duckeye_m;"
+      FROM __duckeye_m; $graft_keep"
     (( cap_rc == 0 )) || die "$(printf %s "$cap_err")" 1
     IFS=$'\t' read -r m_n m_tables m_type m_lang <<<"$cap_out"
+    [[ -n $graft_keep ]] && data_pre="$data_pre_base CREATE OR REPLACE TEMP TABLE __duckeye_m AS SELECT * FROM read_parquet('$tmp/graft_m.parquet'); "
     where_lbl=$f; [[ -n ${from_stdin:-} ]] && where_lbl='standard input'
     if [[ -n ${whole_doc:-} ]]; then
       (( m_n > 0 )) || die "-x: $where_lbl has no table. -d gives its blocks as rows" 1

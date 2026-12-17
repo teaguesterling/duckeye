@@ -2169,6 +2169,17 @@ if [[ $mode == toc && $# == 1 && ! -e $f && $f == *[\*\?\[]* && $f != *://* ]]; 
     for _j in "${!orig_args[@]}"; do [[ ${orig_args[_j]} == "$f" ]] && unset 'orig_args[_j]'; done
     orig_args=("${orig_args[@]}"); set -- "${_g[@]}"
   fi
+elif [[ $# == 1 && ! -e $f && $f == *[\*\?\[]* && $f != *://* ]]; then
+  # Any other mode over a quoted glob: a match that cannot be read (a mode 000 file, a broken
+  # link) would be dropped without a word. Then the glob is expanded here and run as a FILE
+  # list, which names it and exits 66. A glob whose matches all read goes to DuckDB as before.
+  shopt -s globstar nullglob; _g=($f); shopt -u globstar nullglob
+  for _x in "${_g[@]}"; do
+    if [[ ! -r $_x ]]; then
+      for _j in "${!orig_args[@]}"; do [[ ${orig_args[_j]} == "$f" ]] && unset 'orig_args[_j]'; done
+      orig_args=("${orig_args[@]}"); set -- "${_g[@]}"; break
+    fi
+  done
 fi
 if (( $# > 1 )); then
   [[ -n $out_file ]] && die "-o with several FILEs would overwrite the file once per FILE; quote a glob, or drop -o" 64

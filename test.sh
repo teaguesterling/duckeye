@@ -4196,6 +4196,22 @@ _run $DUCKEYE -d "$M/nonexist.md" "$M/a.md" -c file_path
 _run $DUCKEYE -S One "$M/a.md" "$M/b.md"
 [[ $_rc == 0 ]] && { pass=$((pass+1)); echo '  ok   many: a FILE with no match still exits 0 when another matched'; } ||
   { fail=$((fail+1)); printf '  FAIL many: no-match FILE exit (rc %s, err %q)\n' "$_rc" "${_err:0:120}"; }
+# A quoted glob with a match that cannot be read: stderr names it, the rest print, exit 66.
+mkdir -p "$M/gu"; printf '# Good\n\n## Sec\n\ntext\n' >"$M/gu/a.md"; printf '# Bad\n' >"$M/gu/b.md"; chmod 000 "$M/gu/b.md"
+ln -sf "$M/gu/nowhere.md" "$M/gu/c.md"
+if [[ -r $M/gu/b.md ]]; then echo '  skip many: glob with an unreadable match (running as a user that reads mode 000)'; else
+for _m in '-d -c file_path' '-T' '-S Sec' '-Q heading'; do
+  _run bash -c "cd '$M/gu' && ${DUCKEYE/#.\//$PWD/} $_m '*.md'"
+  [[ $_rc == 66 && ( $_out == *a.md* || $_out == *Good* || $_out == *Sec* ) && $_err == *b.md* && $_err == *c.md* ]] && { pass=$((pass+1)); echo "  ok   many: glob with an unreadable match, $_m, exits 66"; } ||
+    { fail=$((fail+1)); printf '  FAIL many: glob unreadable %s (rc %s, out %q, err %q)\n' "$_m" "$_rc" "${_out:0:80}" "${_err:0:120}"; }
+done
+fi
+chmod 600 "$M/gu/b.md"
+# A glob with no match keeps its behaviour (exit 66, "no file matches"); a readable glob is untouched.
+_run bash -c "cd '$M/gu' && ${DUCKEYE/#.\//$PWD/} -d -c file_path '*.nomatch'"; _nm=$_rc
+_run bash -c "cd '$M/gu' && ${DUCKEYE/#.\//$PWD/} -d -c file_path 'a*.md'"
+[[ $_nm != 0 && $_rc == 0 && $_out == *a.md* ]] && { pass=$((pass+1)); echo '  ok   many: no-match glob still fails; readable glob exits 0'; } ||
+  { fail=$((fail+1)); printf '  FAIL many: no-match/readable glob (nm %s, rc %s, err %q)\n' "$_nm" "$_rc" "${_err:0:120}"; }
 # one file keeps its old columns
 no_leak 'many: -d on one file adds no file_path' 'file_path' $DUCKEYE -d "$M/a.md" -t csv
 # (b) a glob and a list give the same result, in every mode that reads files.

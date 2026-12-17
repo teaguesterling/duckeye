@@ -1241,7 +1241,7 @@ key_preflight() { local +x k=$1 ep=$2 h
   printf 'duckeye: warning: the key goes unencrypted to %s (http://); use https:// to protect it\n' "$h" >&2; }
 
 compile_astcss() {
-  local query=$1 dialect=${2:-auto}
+  local query=$1 dialect=${2:-auto} attempt=${3:-1} bad_sel=${4:-} bad_err=${5:-}
   local endpoint=${DUCKEYE_LLM_ENDPOINT:-}
   local model=${DUCKEYE_LLM_MODEL:-}
   local +x key=${DUCKEYE_LLM_KEY:-${DUCKEYE_API_KEY:-}}
@@ -1255,15 +1255,27 @@ compile_astcss() {
   # DUCKEYE_LLM_ENDPOINT, was unreachable on exactly the machines that needed it.
   local payload='' resp='' compiled=''
 
+  # One selector per line: attempt N gets line N, and the last line serves any later one.
   if [[ -n ${DUCKEYE_MOCK_ASTCSS:-} ]]; then
-    printf '%s' "$DUCKEYE_MOCK_ASTCSS"
+    local -a mock_lines; mapfile -t mock_lines <<<"$DUCKEYE_MOCK_ASTCSS"
+    printf '%s' "${mock_lines[attempt-1]:-${mock_lines[${#mock_lines[@]}-1]}}"
     return 0
+  fi
+  # The retry shows the model its own selector and the error, as two more turns. The error
+  # is one line, cut to JSON-safe text.
+  local fb_chat='' fb_prompt='' fb_msg
+  if [[ -n $bad_sel ]]; then
+    fb_msg=$(printf '%s' "$bad_err" | head -n 1 | tr -d '\\"\r' | cut -c1-400)
+    bad_sel=$(printf '%s' "$bad_sel" | tr -d '\\"\r\n')
+    fb_msg="That selector failed: $fb_msg Reply with one corrected selector only."
+    fb_chat=$(printf ',{"role":"assistant","content":"%s"},{"role":"user","content":"%s"}' "$bad_sel" "$fb_msg")
+    fb_prompt=$(printf '%s\\n<|im_end|>\\n<|im_start|>user\\n%s\\n<|im_end|>\\n<|im_start|>assistant\\n' "$bad_sel" "$fb_msg")
   fi
 
   key_preflight "$key" "$endpoint"
   # A URL with /v1 is OpenAI-shaped; anything else is Ollama-shaped.
   if [[ $endpoint == *"/v1"* ]]; then
-    payload=$(printf '{"model":"%s","messages":[{"role":"system","content":"You are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs or document blocks (e.g. .func#name, .class#name, h2, p, li, blockquote). Emit ONLY the bare CSS selector, with no quotes, markdown, or explanation.\\nLanguage: %s"},{"role":"user","content":"%s"}],"max_tokens":50,"chat_template_kwargs":{"enable_thinking":false}}' "${model:-default}" "$dialect" "$query")
+    payload=$(printf '{"model":"%s","messages":[{"role":"system","content":"You are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs or document blocks (e.g. .func#name, .class#name, h2, p, li, blockquote). Emit ONLY the bare CSS selector, with no quotes, markdown, or explanation.\\nLanguage: %s"},{"role":"user","content":"%s"}%s],"max_tokens":50,"chat_template_kwargs":{"enable_thinking":false}}' "${model:-default}" "$dialect" "$query" "$fb_chat")
     local ep_clean="${endpoint%/}"
     [[ $ep_clean != */v1 ]] && ep_clean+="/v1"
     printf '%s' "$payload" >"$tmp/find_payload.json"
@@ -1272,7 +1284,7 @@ compile_astcss() {
       compiled=$(printf '%s' "$resp" | sed -n 's/.*"content":[[:space:]]*"\([^"]*\)".*/\1/p' | tr -d '\n\r' | sed -E 's/^[[:space:]`]+|[[:space:]`]+$//g; s/\\n//g')
     fi
   else
-    payload=$(printf '{"model":"%s","prompt":"<|im_start|>system\\nYou are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs. Emit only the selector.\\nLanguage: %s\\n<|im_end|>\\n<|im_start|>user\\n%s\\n<|im_end|>\\n<|im_start|>assistant\\n","stream":false}' "${model:-qwen3.5-0.8b-astcss}" "$dialect" "$query")
+    payload=$(printf '{"model":"%s","prompt":"<|im_start|>system\\nYou are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs. Emit only the selector.\\nLanguage: %s\\n<|im_end|>\\n<|im_start|>user\\n%s\\n<|im_end|>\\n<|im_start|>assistant\\n%s","stream":false}' "${model:-qwen3.5-0.8b-astcss}" "$dialect" "$query" "$fb_prompt")
     printf '%s' "$payload" >"$tmp/find_payload.json"
     resp=$(post_json "$key" "$endpoint/api/generate" "$tmp/find_payload.json" 2>/dev/null || true)
     if [[ -n "$resp" ]]; then
@@ -1285,6 +1297,36 @@ compile_astcss() {
     die "could not connect to LLM daemon for --find ($query). Set DUCKEYE_LLM_ENDPOINT." 1
   fi
   printf '%s' "$compiled"
+}
+
+# find_selector KIND DIALECT: compile the -F query into $selector and check it before any
+# render. KIND is code (check against the file) or doc (syntax only). A selector error goes
+# back to the model once. A code selector that matches nothing exits 1 here, so every output
+# mode agrees (-d, -t md and -t blocks used to print an empty result and exit 0). The
+# selector goes to stderr every time. Only an `ast_select:` error counts as a selector
+# error; any other probe failure is left for the real run to report.
+find_selector() {
+  local kind=$1 dialect=$2 n=1 bad='' err='' sel probe_sql chk
+  while :; do
+    sel=$(compile_astcss "$find_query" "$dialect" "$n" "$bad" "$err") || exit $?
+    printf 'duckeye: selector: %s\n' "$sel" >&2
+    if [[ $kind == code ]]; then
+      probe_sql="LOAD sitting_duck; SELECT count(*) FROM ast_select('$src', '$(q "$sel")'${ast_lang:+, language := '$(q "$ast_lang")'});"
+    else
+      printf 'x = 1\n' >"$tmp/find_probe.py"
+      chk=$(printf '%s' "$sel" | sed -E 's/\[[^]]*\]//g')
+      probe_sql="LOAD sitting_duck; CREATE TEMP TABLE __p AS SELECT * FROM read_ast('$tmp/find_probe.py'); SELECT count(*) FROM ast_select_from('__p', '$(q "$chk")');"
+    fi
+    cap duckdb -noheader -list -c "$probe_sql"
+    if (( cap_rc == 0 )); then
+      [[ $kind == code && ${cap_out//[$' \t\n']/} == 0 ]] &&
+        die "-F: selector '$sel' matched nothing in $f" 1
+      selector=$sel; return 0
+    fi
+    [[ $cap_err == *"ast_select:"* ]] || { selector=$sel; return 0; }
+    (( n == 1 )) || die "-F: selector '$sel' failed after one retry: $(printf %s "$cap_err" | head -n 1)" 1
+    bad=$sel err=$cap_err n=2
+  done
 }
 
 rerank_candidates() {
@@ -3197,10 +3239,10 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
   if [[ -n $find_query && -z ${selector:-} ]]; then
     case $from in
       read_ast\(*)
-        selector=$(compile_astcss "$find_query" "$(code_lang_hint)") || exit $?
+        find_selector code "$(code_lang_hint)"
         from="ast_select('$src', '$(q "$selector")'${ast_lang:+, language := '$(q "$ast_lang")'})" ;;
       read_*_blocks\(*|read_panduck_doc\(*|doc_reader\(*|"(SELECT unnest(parse_markdown_to_duck_blocks"*)
-        selector=$(compile_astcss "$find_query" document) || exit $? ;;
+        find_selector doc document ;;
       *) die "-F finds document blocks or code, and $f is read as data; drop -F or use -w" 64 ;;
     esac
   fi
@@ -3796,7 +3838,7 @@ case "$case_key" in                # NB: patterns unquoted, or globbing is disab
     premacro+=$DUCKEYE_SQL_PURE$DUCKEYE_SQL_BLOCKS   # duckeye_code_at & co. (#14)
     if [[ -n $find_query && -z ${selector:-} ]]; then
       lang_hint=$(code_lang_hint)
-      selector=$(compile_astcss "$find_query" "$lang_hint") || exit $?
+      find_selector code "$lang_hint"
     fi
     # ast_to_blocks is a DEFINITIONS outline: its defs CTE keeps only named constructs
     # (is_definition AND is_construct AND name IS NOT NULL), in every style. Imports,
@@ -4202,7 +4244,7 @@ fi
 # silently ignored. Measured: `-Q code -t text doc.rst` rendered the whole document.
 # Silent ignore is the exact failure this block was added to end.
 if [[ -n $find_query && -z ${selector:-} && -z ${code_src:-} ]]; then
-  selector=$(compile_astcss "$find_query" "document") || exit $?
+  find_selector doc document
 fi
 
 if [[ -n ${selector:-} && -n $doc && -z ${code_src:-}

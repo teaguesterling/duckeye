@@ -1947,6 +1947,22 @@ dies_with 'find offline refuses legibly'   'could not connect to LLM daemon' env
 # Measured here: with the env cleared, this box reached a real LLM and rendered a result
 # instead of refusing. The default port is tested below, through a curl wrapper.
 has 'find on document'            'Alpha'          env DUCKEYE_MOCK_ASTCSS='h2' $DUCKEYE --find "find h2 headings" "$TMP/doc.md"
+# -F checks its selector before it renders. A selector error goes back to the model once; a
+# selector that matches nothing exits 1 in every output mode; the selector used is on stderr.
+# A mock with two lines answers the first call with line 1 and the retry with line 2.
+gated sitting_duck has 'find retries once after a selector error'  'execute'  env DUCKEYE_MOCK_ASTCSS=$'.func[\n.func#execute' $DUCKEYE -F "find execute function" "$TMP/test_code.py"
+gated sitting_duck dies_with 'find gives up after the retry fails'  'ast_select'  env DUCKEYE_MOCK_ASTCSS=$'.func[\n.class[' $DUCKEYE -F "find execute function" "$TMP/test_code.py"
+gated sitting_duck refuses1 'find no match exits 1 under -d'        env DUCKEYE_MOCK_ASTCSS='.func#nomatch' $DUCKEYE -F "find nothing" -d "$TMP/test_code.py"
+gated sitting_duck refuses1 'find no match exits 1 under -t md'     env DUCKEYE_MOCK_ASTCSS='.func#nomatch' $DUCKEYE -F "find nothing" -t md "$TMP/test_code.py"
+gated sitting_duck refuses1 'find no match exits 1 under -t blocks' env DUCKEYE_MOCK_ASTCSS='.func#nomatch' $DUCKEYE -F "find nothing" -t blocks "$TMP/test_code.py"
+gated sitting_duck dies_with 'find no match says what matched nothing' "matched nothing" env DUCKEYE_MOCK_ASTCSS='.func#nomatch' $DUCKEYE -F "find nothing" "$TMP/test_code.py"
+gated sitting_duck dies_with 'find prints the selector on a miss'    "selector: .func#nomatch" env DUCKEYE_MOCK_ASTCSS='.func#nomatch' $DUCKEYE -F "find nothing" "$TMP/test_code.py"
+find_says_selector() { local n=$1 want=$2; shift 2
+  _run "$@"
+  if [[ $_err == *"selector: $want"* ]] && (( _rc == 0 )); then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (rc %s, stderr %q)\n' "$n" "$_rc" "${_err:0:160}"; fi; }
+gated sitting_duck find_says_selector 'find prints the selector on a hit (code)' '.func#execute' env DUCKEYE_MOCK_ASTCSS='.func#execute' $DUCKEYE -F "find execute function" "$TMP/test_code.py"
+find_says_selector 'find prints the selector on a hit (document)' 'h2' env DUCKEYE_MOCK_ASTCSS='h2' $DUCKEYE -F "find h2 headings" "$TMP/doc.md"
 # These six go through -Q, so they need sitting_duck -- but when it is absent, -Q yields
 # nothing and duckeye reports "no candidates available to rank" instead of DuckDB's
 # error, which missing_ext cannot see. Hence explicit gating. The no_leak one is why it

@@ -639,6 +639,13 @@ Pretty-print a document in the terminal via DuckDB duck_blocks.
 FILE of "-", or no FILE at all when something is piped in, reads standard
 input. Piped input is sniffed for its format; -f overrides the guess.
 
+Many files, one call (-d, -Q, -S, -T, -f log): quote a glob, or list the files.
+  duckeye -d 'docs/**/*.md'            every block of every file, file_path first
+  duckeye -d a.md b.md -w "file_path LIKE '%b%'"   the same for a list
+  duckeye -Q 'heading#Intro' a.md b.md  #name is an exact heading, or .func#name in code
+  duckeye -T --tsv 'src/*.py'          one outline table over many files
+A piped row is one line, so `| wc -l` counts rows.
+
 Options:
   -p, --page             page the output through $DUCKEYE_PAGER (default: less -R)
   -P, --pages RANGE      page or page range for PDFs (e.g. 3, 1-5, 1..5, -10, 5-)
@@ -1778,6 +1785,18 @@ log_table() {
   (( n > 0 )) || die "no log entries in $* (no duck_hunt format read them as a log; name one with -f log:FORMAT)"
   printf '%s\n' "$rows"
 }
+# expand_files ARG...: fills _files. A name that is a file stays; a quoted glob (* ? [) is
+# expanded here, ** included, so -T --tsv and -f log --tsv take either spelling.
+expand_files() {
+  local a g; _files=()
+  for a in "$@"; do
+    if [[ ! -e $a && $a == *[\*\?\[]* ]]; then
+      shopt -s globstar nullglob; g=($a); shopt -u globstar nullglob
+      (( ${#g[@]} )) || die "no file matches $a" 66
+      _files+=("${g[@]}")
+    else _files+=("$a"); fi
+  done
+}
 _lfmt=; _islog=0; _prev=
 for _a in "$@"; do
   if [[ $_prev == -f || $_prev == --format ]]; then case $_a in log) _islog=1 ;; log:*) _islog=1; _lfmt=${_a#log:} ;; esac; fi
@@ -1790,11 +1809,13 @@ if (( _islog )) && [[ " $* " == *" --tsv "* || " $* " == *" --jsonl "* ]]; then
     if (( _skip )); then _skip=0; continue; fi
     case $_a in -f|--format) _skip=1 ;; --tsv|--jsonl) ;; -*) die "$_a does not apply to -f log --tsv" 64 ;; *) _files+=("$_a") ;; esac
   done
+  expand_files "${_files[@]}"
   log_table "$_out" "$_lfmt" "${_files[@]}"; exit $?
 fi
 if [[ " $* " == *" -T "* || " $* " == *" --toc "* ]] && [[ " $* " == *" --tsv "* || " $* " == *" --jsonl "* ]]; then
   _fmt=tsv; [[ " $* " == *" --jsonl "* ]] && _fmt=jsonl
   _files=(); for _a in "$@"; do case $_a in -T|--toc|--tsv|--jsonl) ;; -*) die "$_a does not apply to -T --tsv" 64 ;; *) _files+=("$_a") ;; esac; done
+  expand_files "${_files[@]}"
   toc_table "$_fmt" "${_files[@]}"; exit $?
 fi
 
@@ -2134,7 +2155,52 @@ if [[ -n $in_file ]]; then
 fi
 f=${1:-}
 # Flags may follow FILE, so anything left here really is a second FILE.
-(( $# > 1 )) && die 'only one FILE at a time' 64
+# Several FILEs: one child run per FILE, the same flags, output joined. DUCKEYE_FILE_COLUMN
+# makes a child put the FILE name on its document rows, as a quoted glob does (file_path).
+# A named FILE that is not there or not readable is named on stderr, skipped, and makes the
+# run exit 66 (a URL, zim:// and - are not checked); the other FILEs still print. Otherwise
+# the status is 0 when any child matched, else the worst one (a match-less -Q is 1).
+# -T over a quoted glob printed each document's headings twice and no file names (the outline
+# macro numbers blocks per file), so the glob is expanded here and each file gets its own run,
+# as a FILE list does: the two spellings give one answer.
+if [[ $mode == toc && $# == 1 && ! -e $f && $f == *[\*\?\[]* && $f != *://* ]]; then
+  shopt -s globstar nullglob; _g=($f); shopt -u globstar nullglob
+  if (( ${#_g[@]} )); then
+    for _j in "${!orig_args[@]}"; do [[ ${orig_args[_j]} == "$f" ]] && unset 'orig_args[_j]'; done
+    orig_args=("${orig_args[@]}"); set -- "${_g[@]}"
+  fi
+fi
+if (( $# > 1 )); then
+  [[ -n $out_file ]] && die "-o with several FILEs would overwrite the file once per FILE; quote a glob, or drop -o" 64
+  keep=("${orig_args[@]}"); many_rc=1; many_hit=; many_miss=
+  for (( _i=$#; _i>=1; _i-- )); do
+    for (( _j=${#keep[@]}-1; _j>=0; _j-- )); do
+      [[ ${keep[_j]} == "${!_i}" ]] && { unset 'keep[_j]'; keep=("${keep[@]}"); break; }
+    done
+  done
+  # csv and tsv write a header line: only the first run keeps it.
+  _hdr=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
+    [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == csv || ${keep[_j+1]} == tsv ]] && _hdr=1
+  done
+  _first=1
+  for _a in "$@"; do
+    [[ $_a == -?* ]] && _a=./$_a   # a name that starts with - is a file, never an option
+    if [[ $_a != *://* && $_a != - && ! -r $_a ]]; then
+      printf 'duckeye: cannot read %s\n' "$_a" >&2; many_miss=1; continue
+    fi
+    if [[ -n $_hdr && -z $_first ]]; then
+      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" | tail -n +2; _r=${PIPESTATUS[0]}
+    else
+      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a"; _r=$?
+    fi
+    _first=
+    if (( _r == 0 )); then many_hit=1
+    elif (( _r != 1 )); then many_rc=$_r; fi
+  done
+  [[ -n $many_hit && $many_rc == 1 ]] && many_rc=0
+  [[ -n $many_miss ]] && many_rc=66
+  exit "$many_rc"
+fi
 
 # Standard input: an explicit "-", or no FILE at all with something piped in. It is
 # spooled to a file rather than streamed because a reader needs to seek (a .docx is a zip),
@@ -3234,6 +3300,22 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
 
   if [[ $f == git://* ]]; then
     exts="$exts duck_tails"
+  fi
+
+  # Many files, one table: the rows say which file they came from, as code rows do
+  # (file_path). A quoted glob asks the reader for it; a FILE list reaches here one run per
+  # FILE with DUCKEYE_FILE_COLUMN set. Plain -d only: a selection or -x keeps its own shape.
+  # panduck's readers (docx, odt, epub, ...) have no filename option, so a glob of those
+  # has no column; a FILE list does, from the literal name.
+  if [[ $mode == raw && -z ${selector:-}${as_data}${extract_kind}${find_query} && -z $fmt ]]; then
+    if [[ -n ${DUCKEYE_FILE_COLUMN:-} && $from == read_*_blocks\(* || -n ${DUCKEYE_FILE_COLUMN:-} && $from == "$md_reader" ]]; then
+      from="(SELECT '$src' AS file_path, * FROM $from)"
+    elif [[ $f == *[\*\?\[]* && ! -e $f ]]; then
+      case $from in
+        "read_markdown_blocks('$gsrc')"|"read_html_blocks('$gsrc')")
+          from="(SELECT filename AS file_path, * EXCLUDE (filename) FROM ${from%)}, filename := true))" ;;
+      esac
+    fi
   fi
 
   # -E and -x read a document's blocks, so the two document formats data mode otherwise

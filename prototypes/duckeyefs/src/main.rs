@@ -815,14 +815,16 @@ fn md_name(path: &str) -> Result<String, String> {
 /// panduck's ATTACH reads its path as a glob, so a name with `*`, `?` or `[` would also read
 /// the files that it matches. Such a file is attached through a plain-named link to it in the
 /// cache (as `md_name` does for another extension), or not at all if the link cannot be made.
-/// Any other name is attached as it is.
+/// The link keeps the file's own extension, as panduck picks its reader by it; an extension
+/// with a glob character in it, or none, gives `.md`. Any other name is attached as it is.
 fn attach_name_in(tmp: &Path, path: &str) -> Option<String> {
     if !path.contains(['*', '?', '[']) {
         return Some(path.to_string());
     }
     // No link, no ATTACH: never the raw name, which panduck would read as a glob.
     let dir = cache_dir_in(tmp, path).ok()?;
-    let link = dir.join("attach.md");
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("md");
+    let link = dir.join(format!("attach.{ext}"));
     fs::create_dir_all(&dir).ok()?;
     let target = fs::canonicalize(path).ok()?;
     let _ = fs::remove_file(&link);

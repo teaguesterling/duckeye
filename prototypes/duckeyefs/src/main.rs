@@ -1026,8 +1026,14 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
             listed: false,
         });
     }
-    // Tables, links, images, metadata: panduck's ATTACH views.
-    if attach_name(rd).is_some_and(|a| db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(&a))).is_ok()) {
+    // Tables, links, images, metadata: panduck's ATTACH views. Only the tables of a Markdown
+    // file need the ATTACH: its links, images and metadata are read from the reader itself.
+    let attached = attach_name(rd).is_some_and(|a| db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(&a))).is_ok());
+    if !attached && rd.contains(['*', '?', '[']) {
+        let why = cache_dir(rd).err().unwrap_or_else(|| "the link to the file could not be made".into());
+        c.files.insert("doc/error.txt".into(), format!("tables are not read: {why}\n").into_bytes());
+    }
+    if attached || lined {
         let tabs = query(db, "SELECT view, coalesce(title, ''), element_order::VARCHAR FROM dkf_doc.tables ORDER BY n").map(|r| r.1).unwrap_or_default();
         // D14: a table's rows carry their source lines in `.json` when the file has lines and
         // its pipe tables match panduck's tables one for one.

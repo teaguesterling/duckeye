@@ -2157,7 +2157,9 @@ f=${1:-}
 # Flags may follow FILE, so anything left here really is a second FILE.
 # Several FILEs: one child run per FILE, the same flags, output joined. DUCKEYE_FILE_COLUMN
 # makes a child put the FILE name on its document rows, as a quoted glob does (file_path).
-# The exit status is 0 when any child matched, else the worst one (a match-less -Q is 1).
+# A named FILE that is not there or not readable is named on stderr, skipped, and makes the
+# run exit 66 (a URL, zim:// and - are not checked); the other FILEs still print. Otherwise
+# the status is 0 when any child matched, else the worst one (a match-less -Q is 1).
 # -T over a quoted glob printed each document's headings twice and no file names (the outline
 # macro numbers blocks per file), so the glob is expanded here and each file gets its own run,
 # as a FILE list does: the two spellings give one answer.
@@ -2170,7 +2172,7 @@ if [[ $mode == toc && $# == 1 && ! -e $f && $f == *[\*\?\[]* && $f != *://* ]]; 
 fi
 if (( $# > 1 )); then
   [[ -n $out_file ]] && die "-o with several FILEs would overwrite the file once per FILE; quote a glob, or drop -o" 64
-  keep=("${orig_args[@]}"); many_rc=1; many_hit=
+  keep=("${orig_args[@]}"); many_rc=1; many_hit=; many_miss=
   for (( _i=$#; _i>=1; _i-- )); do
     for (( _j=${#keep[@]}-1; _j>=0; _j-- )); do
       [[ ${keep[_j]} == "${!_i}" ]] && { unset 'keep[_j]'; keep=("${keep[@]}"); break; }
@@ -2183,6 +2185,9 @@ if (( $# > 1 )); then
   _first=1
   for _a in "$@"; do
     [[ $_a == -?* ]] && _a=./$_a   # a name that starts with - is a file, never an option
+    if [[ $_a != *://* && $_a != - && ! -r $_a ]]; then
+      printf 'duckeye: cannot read %s\n' "$_a" >&2; many_miss=1; continue
+    fi
     if [[ -n $_hdr && -z $_first ]]; then
       DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" | tail -n +2; _r=${PIPESTATUS[0]}
     else
@@ -2193,6 +2198,7 @@ if (( $# > 1 )); then
     elif (( _r != 1 )); then many_rc=$_r; fi
   done
   [[ -n $many_hit && $many_rc == 1 ]] && many_rc=0
+  [[ -n $many_miss ]] && many_rc=66
   exit "$many_rc"
 fi
 

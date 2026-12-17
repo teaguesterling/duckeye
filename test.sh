@@ -4163,8 +4163,18 @@ same 'many: -d list with -t csv keeps one header line' 1 \
     "$DUCKEYE -d '$M/a.md' '$M/b.md' -t csv | grep -c '^kind,\|^file_path,'"
 mkdir -p "$M/dash"; printf '# Dash\n' >"$M/dash/-d.md"
 # Always the bash script, so the Rust CLI run prints the same line (it compares outputs).
+# Two files match the glob, so the several-FILE loop runs and its ./ prefix is what keeps -d.md a file.
+printf '# Other\n' >"$M/dash/b.md"
 same 'many: -T over a glob reads a file named -d.md as a file, not an option' 1 \
     "cd '$M/dash' && ${SCRIPT/#.\//$PWD/} -T '*.md' | grep -c Dash"
+# A named FILE that is not there: the others still print, stderr names it, exit 66.
+_run $DUCKEYE -d "$M/nonexist.md" "$M/a.md" -c file_path
+[[ $_rc == 66 && $_out == *a.md* && $_err == *nonexist.md* ]] && { pass=$((pass+1)); echo '  ok   many: a missing FILE in a list exits 66, names it, and the rest print'; } ||
+  { fail=$((fail+1)); printf '  FAIL many: missing FILE in a list (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:120}"; }
+# A readable FILE with no match keeps the old rule: 0 when any child matched.
+_run $DUCKEYE -S One "$M/a.md" "$M/b.md"
+[[ $_rc == 0 ]] && { pass=$((pass+1)); echo '  ok   many: a FILE with no match still exits 0 when another matched'; } ||
+  { fail=$((fail+1)); printf '  FAIL many: no-match FILE exit (rc %s, err %q)\n' "$_rc" "${_err:0:120}"; }
 # one file keeps its old columns
 no_leak 'many: -d on one file adds no file_path' 'file_path' $DUCKEYE -d "$M/a.md" -t csv
 # (b) a glob and a list give the same result, in every mode that reads files.

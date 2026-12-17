@@ -732,3 +732,8 @@ umount MOUNTPOINT
 
 With a stock libduckdb, duckeyefs runs `LOAD markdown; LOAD duck_block_utils; LOAD
 sitting_duck; LOAD panduck;` at start, so the extensions must be installed for that DuckDB version.
+
+## Latency
+
+`python3 bench/latency.py BINARY SOURCE OUT.tsv --corpus NAME` mounts a private copy of SOURCE and times `ls` and `cat` per operation, cold, warm and after a restart. Add `--contention` to time `ls .@/` and README reads while a folder outline builds.
+`python3 bench/latency.py --summary OUT.tsv ...` prints n, p50, p95 and max per corpus, op and state. Use a quiet node: the script saves the load readings in `OUT.tsv.load`.

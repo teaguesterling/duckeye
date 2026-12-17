@@ -4201,15 +4201,15 @@ mkdir -p "$M/gu"; printf '# Good\n\n## Sec\n\ntext\n' >"$M/gu/a.md"; printf '# B
 ln -sf "$M/gu/nowhere.md" "$M/gu/c.md"
 if [[ -r $M/gu/b.md ]]; then echo '  skip many: glob with an unreadable match (running as a user that reads mode 000)'; else
 for _m in '-d -c file_path' '-T' '-S Sec' '-Q heading'; do
-  _run bash -c "cd '$M/gu' && ${DUCKEYE/#.\//$PWD/} $_m '*.md'"
+  _run bash -c "cd '$M/gu' && ${SCRIPT/#.\//$PWD/} $_m '*.md'"
   [[ $_rc == 66 && ( $_out == *a.md* || $_out == *Good* || $_out == *Sec* ) && $_err == *b.md* && $_err == *c.md* ]] && { pass=$((pass+1)); echo "  ok   many: glob with an unreadable match, $_m, exits 66"; } ||
     { fail=$((fail+1)); printf '  FAIL many: glob unreadable %s (rc %s, out %q, err %q)\n' "$_m" "$_rc" "${_out:0:80}" "${_err:0:120}"; }
 done
 fi
 chmod 600 "$M/gu/b.md"
 # A glob with no match keeps its behaviour (exit 66, "no file matches"); a readable glob is untouched.
-_run bash -c "cd '$M/gu' && ${DUCKEYE/#.\//$PWD/} -d -c file_path '*.nomatch'"; _nm=$_rc
-_run bash -c "cd '$M/gu' && ${DUCKEYE/#.\//$PWD/} -d -c file_path 'a*.md'"
+_run bash -c "cd '$M/gu' && ${SCRIPT/#.\//$PWD/} -d -c file_path '*.nomatch'"; _nm=$_rc
+_run bash -c "cd '$M/gu' && ${SCRIPT/#.\//$PWD/} -d -c file_path 'a*.md'"
 [[ $_nm != 0 && $_rc == 0 && $_out == *a.md* ]] && { pass=$((pass+1)); echo '  ok   many: no-match glob still fails; readable glob exits 0'; } ||
   { fail=$((fail+1)); printf '  FAIL many: no-match/readable glob (nm %s, rc %s, err %q)\n' "$_nm" "$_rc" "${_err:0:120}"; }
 # one file keeps its old columns

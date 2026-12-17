@@ -4350,6 +4350,34 @@ mod tests {
         let _ = fs::remove_dir_all(&t);
     }
 
+    /// Links and images of a Markdown file do not need the ATTACH: when the glob-name link
+    /// cannot be made (here, a link planted at the cache folder's name is refused), they are
+    /// still there, only the tables are not, and `doc/error.txt` says why.
+    #[test]
+    fn a_markdown_file_keeps_its_links_when_the_attach_is_refused() {
+        let dir = std::env::temp_dir().join(format!("dkf-noattach-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a*.md");
+        fs::write(&f, "# T\n\nSee [a](http://x) and ![im](i.png)\n\n| a |\n|---|\n| 1 |\n").unwrap();
+        let p = f.to_string_lossy().to_string();
+        let child = cache_dir(&p).unwrap();
+        let _ = fs::remove_dir_all(&child);
+        std::os::unix::fs::symlink(&dir, &child).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck", "json"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let c = build_doc(&db, "read_markdown_blocks", &p).unwrap();
+        let _ = fs::remove_file(&child);
+        let get = |k: &str| String::from_utf8(c.files.get(k).cloned().unwrap_or_default()).unwrap();
+        assert!(get("doc/links.tsv").contains("http://x"), "links: {:?}", c.files.keys().collect::<Vec<_>>());
+        assert!(get("doc/images.tsv").contains("i.png"));
+        assert!(!c.files.keys().any(|k| k.starts_with("doc/table/")), "no ATTACH, no tables");
+        assert!(get("doc/error.txt").contains("refused"), "{:?}", get("doc/error.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// When the link cannot be made, a glob name gets no ATTACH at all: never its own raw name.
     #[test]
     fn a_glob_name_whose_link_cannot_be_made_is_not_attached() {

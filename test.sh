@@ -3187,14 +3187,15 @@ no_leak 'flag after FILE still narrows' 'beta body' \
     $DUCKEYE "$TMP/doc.md" -S Alpha -t text
 no_leak 'flag after FILE is not a file count' 'only one FILE' \
     bash -c "$DUCKEYE -S Alpha '$TMP/doc.md' -t text 2>&1 >/dev/null"
-# ...but two real files must still say that.
-has 'two files still counted' 'only one FILE' \
-    bash -c "$DUCKEYE -T '$TMP/doc.md' '$TMP/list.md' 2>&1 >/dev/null"
+# Several files now read, one run each. -o is what still refuses: each run would
+# overwrite the file. (Changed with the implementation: it used to refuse any two files.)
+has 'two files with -o still refused' 'would overwrite' \
+    bash -c "$DUCKEYE -T -o '$TMP/o.txt' '$TMP/doc.md' '$TMP/list.md' 2>&1 >/dev/null"
 # The refusal names the form that does read many files. An agent that passed $(find ...)
 # and saw only "one FILE at a time" looped over the files, one process each (suite-bench
 # run 1, repo-callers: 118 calls where one quoted glob answers).
-has 'two files: the refusal names the quoted glob' "quote a glob" \
-    bash -c "$DUCKEYE -d -Q .func '$TMP/doc.md' '$TMP/list.md' 2>&1 >/dev/null"
+has 'two files with -o: the refusal names the quoted glob' "quote a glob" \
+    bash -c "$DUCKEYE -d -Q .func -o '$TMP/o.txt' '$TMP/doc.md' '$TMP/list.md' 2>&1 >/dev/null"
 
 # -S/-s narrow the document, THEN -Q selects inside it. Before that ordering, -Q ran
 # first and -S searched the selector's leftovers for a heading, so `-S Beta -Q code`
@@ -4135,6 +4136,49 @@ _run $DUCKEYE -n "$TMP/n.txt"
   { fail=$((fail+1)); printf '  FAIL -n on .txt (rc %s) %q\n' "$_rc" "$_out"; }
 dies_with '-n -S with no match says so' 'no section matching' $DUCKEYE -n -S nope "$nmd"
 refuses64 '-n -s on a document is not built yet' 'not built yet' $DUCKEYE -n -s 1 "$nmd"
+
+# Many files in one call. Agents looped one process per file (suite-bench run 1: 118
+# calls over 59 files), because -d and -Q took a glob but refused a list, -T --tsv and
+# -f log --tsv took a list but refused a glob, and -d gave rows with no file column.
+M=$TMP/many; mkdir -p "$M"
+printf '# One\n\nalpha\n' >"$M/a.md"
+printf '# Two\n\nbeta\n\n## Sub\n\ngamma\n' >"$M/b.md"
+printf '<h1>H</h1><p>x</p>' >"$M/p.html"; cp "$M/p.html" "$M/q.html"
+printf 'def foo():\n    pass\n' >"$M/m1.py"; cp "$M/m1.py" "$M/m2.py"
+printf '2024-01-01T00:00:00 ERROR app: boom\n' >"$M/l1.log"; cp "$M/l1.log" "$M/l2.log"
+# same NAME WANT CMD: CMD (run by bash) succeeds and prints exactly WANT.
+same() { local n=$1 want=$2; shift 2
+  _run bash -c "$*"
+  if (( _rc == 0 )) && [[ $_out == "$want" ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  elif m=$(missing_ext "$_err$_out"); then skipping "$n" "$m unavailable"
+  else fail=$((fail+1)); printf '  FAIL %s (rc %s, got %q, want %q)\n' "$n" "$_rc" "${_out:0:120}" "$want"; fi; }
+# (a) -d on documents: a file_path column, one distinct value per file.
+same 'many: -d glob of markdown has file_path, 2 distinct files' 2 \
+    "$DUCKEYE -d '$M/*.md' -c file_path | sort -u | wc -l"
+same 'many: -d glob of html has file_path, 2 distinct files' 2 \
+    "$DUCKEYE -d '$M/*.html' -c file_path | sort -u | wc -l"
+same 'many: -d list of markdown has file_path, 2 distinct files' 2 \
+    "$DUCKEYE -d '$M/a.md' '$M/b.md' -c file_path | sort -u | wc -l"
+same 'many: -d list with -t csv keeps one header line' 1 \
+    "$DUCKEYE -d '$M/a.md' '$M/b.md' -t csv | grep -c '^kind,\|^file_path,'"
+# one file keeps its old columns
+no_leak 'many: -d on one file adds no file_path' 'file_path' $DUCKEYE -d "$M/a.md" -t csv
+# (b) a glob and a list give the same result, in every mode that reads files.
+for _m in "-d" "-Q heading" "-T" "-T --tsv" "-f log --tsv"; do
+  case $_m in "-f log"*) _g='l*.log' _l="'$M/l1.log' '$M/l2.log'" ;; *) _g='*.md' _l="'$M/a.md' '$M/b.md'" ;; esac
+  # (blank lines only separate files in a glob's rendered view, so they are dropped)
+  _want=$(bash -c "$DUCKEYE $_m '$M/$_g' 2>/dev/null" </dev/null | grep -v '^$')
+  _got=$(bash -c "$DUCKEYE $_m $_l 2>/dev/null" </dev/null | grep -v '^$')
+  if [[ -n $_want && $_want == "$_got" ]]; then pass=$((pass+1)); printf '  ok   many: %s takes a glob and a list alike\n' "$_m"
+  elif [[ $_want == *"Extension"* || -z $_want && $_m == "-f log"* ]] && missing_ext "$_want" >/dev/null; then skipping "many: $_m" 'extension unavailable'
+  else fail=$((fail+1)); printf '  FAIL many: %s glob and list differ (glob %q, list %q)\n' "$_m" "${_want:0:80}" "${_got:0:80}"; fi
+done
+# (c) --help shows the three forms in its first 40 lines.
+has 'many: --help head shows a glob'      "duckeye -d 'docs/**/*.md'"  bash -c "$DUCKEYE --help | head -40"
+has 'many: --help head shows a file list' "duckeye -d a.md b.md"       bash -c "$DUCKEYE --help | head -40"
+has 'many: --help head shows #name'       "heading#Intro"               bash -c "$DUCKEYE --help | head -40"
+# (d) --help says one piped row is one line.
+has 'many: --help says | wc -l counts rows' 'counts rows' bash -c "$DUCKEYE --help | head -40"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

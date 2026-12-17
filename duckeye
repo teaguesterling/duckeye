@@ -2182,6 +2182,7 @@ if (( $# > 1 )); then
   done
   _first=1
   for _a in "$@"; do
+    [[ $_a == -?* ]] && _a=./$_a   # a name that starts with - is a file, never an option
     if [[ -n $_hdr && -z $_first ]]; then
       DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" | tail -n +2; _r=${PIPESTATUS[0]}
     else

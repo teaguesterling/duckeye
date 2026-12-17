@@ -4242,6 +4242,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A file of another format keeps its own extension in the link that `attach_name_in` makes,
+    /// or panduck would pick the Markdown reader for it: `a*.rst` shows its own link and table,
+    /// and none of those of `ab.rst`. And a link name never holds a glob character, whatever
+    /// the extension is, or if there is none.
+    #[test]
+    fn a_glob_name_of_another_format_is_read_as_its_own_format() {
+        let dir = std::env::temp_dir().join(format!("dkf-globfmt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rst = |w: &str| format!("Title\n=====\n\nSee `{w} <http://{w}.example>`_.\n\n=====  =====\nx      y\n=====  =====\n{w}     1\n=====  =====\n");
+        fs::write(dir.join("a*.rst"), rst("star")).unwrap();
+        fs::write(dir.join("ab.rst"), rst("other")).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck", "json"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let c = build_doc(&db, "read_rst_blocks", &dir.join("a*.rst").to_string_lossy()).unwrap();
+        let links = String::from_utf8(c.files.get("doc/links.tsv").cloned().unwrap_or_default()).unwrap();
+        assert!(links.contains("star.example") && !links.contains("other"), "links: {links:?}");
+        let tables: Vec<&String> = c.files.keys().filter(|k| k.starts_with("doc/table/")).collect();
+        assert_eq!(tables.len(), 1, "tables: {tables:?}");
+        let t = String::from_utf8(c.files[tables[0].as_str()].clone()).unwrap();
+        assert!(t.contains("star") && !t.contains("other"), "{t}");
+        // The link name: own extension kept; a glob character in it, or none, gives a plain name.
+        for (name, ext) in [("g*.docx", "docx"), ("h?.epub", "epub"), ("a*.R[s]t", "md"), ("noext*", "md")] {
+            fs::write(dir.join(name), "x").unwrap();
+            let a = attach_name_in(&dir, &dir.join(name).to_string_lossy()).unwrap();
+            let base = Path::new(&a).file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(base, format!("attach.{ext}"), "{name}");
+            assert!(!a.contains(['*', '?', '[']), "{a}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn private_tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("dkf-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);

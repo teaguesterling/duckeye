@@ -4415,7 +4415,7 @@ mod tests {
         let w = format!("WITH b AS (SELECT * FROM read_markdown_blocks({})) ", lit(&p));
         // Normalization for the SQL comparison: the first `b AS (...)` body (the file reader) is
         // replaced by `B`, as it differs on purpose, and what comes before `WITH` (`CREATE VIEW`) is cut; then double quotes, parentheses, spaces
-        // and a trailing `;` are dropped and the text is lower-cased (DuckDB prints a view's
+        // and a trailing `;` are dropped and the text outside single quotes is lower-cased (DuckDB prints a view's
         // SQL quoted and parenthesised); last, the views' extra `element_order` select item
         // of links and images is dropped.
         let norm = |sql: &str| -> String {
@@ -4431,8 +4431,23 @@ mod tests {
                 }
             }
             let t = format!("{}(B){}", &sql[..at], &sql[end + 1..]);
-            let t: String = t.chars().filter(|c| !matches!(c, '"' | '(' | ')' | ';') && !c.is_whitespace()).collect();
-            t.to_lowercase().replace(",element_orderfrom", "from")
+            // Text inside single quotes is kept as it is, case and spaces included. Dropped
+            // parentheses stay: a change of AND/OR grouping is hidden, and only the rows guard it.
+            let mut q = false;
+            let t: String = t
+                .chars()
+                .filter_map(|c| match c {
+                    '\'' => {
+                        q = !q;
+                        Some(c)
+                    }
+                    _ if q => Some(c),
+                    '"' | '(' | ')' | ';' => None,
+                    _ if c.is_whitespace() => None,
+                    _ => Some(c.to_ascii_lowercase()),
+                })
+                .collect();
+            t.replace(",element_orderfrom", "from")
         };
         for (name, view, direct) in [
             ("links", "SELECT text, address, title FROM dkf_doc.links ORDER BY element_order", LINKS_DIRECT),

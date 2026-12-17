@@ -4171,6 +4171,25 @@ mod tests {
         assert_eq!(n, 0, "panduck views read: each costs about 60 ms");
     }
 
+    /// A file name with `*` is not a glob: the tables of `a*.md` are its own, not those of `ab.md`.
+    #[test]
+    fn a_name_with_a_glob_character_reads_only_its_own_tables() {
+        let dir = std::env::temp_dir().join(format!("dkf-glob-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(dir.join("a*.md"), "# Star\n\n| x |\n|---|\n| star |\n").unwrap();
+        fs::write(dir.join("ab.md"), "# Other\n\n| x |\n|---|\n| other |\n").unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck", "json"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let c = build_doc(&db, "read_markdown_blocks", &dir.join("a*.md").to_string_lossy()).unwrap();
+        let tables: Vec<&String> = c.files.keys().filter(|k| k.starts_with("doc/table/")).collect();
+        assert_eq!(tables.len(), 1, "tables of other files leaked in: {tables:?}");
+        let t = String::from_utf8(c.files[tables[0].as_str()].clone()).unwrap();
+        assert!(t.contains("star") && !t.contains("other"), "{t}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The direct queries return the rows of panduck's views, for a file with links, images,
     /// front matter and a repeated link.
     #[test]

@@ -87,8 +87,9 @@ src/.@/server.py/bin/select '.fn#serve'
 ## Every file in a folder
 
 ```sh
-cat .@/src/outline.tsv                         # every definition under src
-cat '.@/src/dynamic/text:timeout/hits'         # search all files under src
+cat .@/src/.@/outline.tsv                      # every definition under src
+cat '.@/src/.@/dynamic/text:timeout/hits'      # search all files under src
+ls .@/src/                                     # the companions of the files in src
 ```
 
 ## Query with SQL

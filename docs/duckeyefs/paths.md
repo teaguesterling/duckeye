@@ -3,11 +3,16 @@
 ## Where the views are
 
 - `P/.@/F/` holds the views of the file `F` in the folder `P`.
-- `P/.@/D/` holds the views of the subfolder `D`: tables and queries over every file under
-  it, such as `.@/docs/outline.tsv`.
-- `.@/.@/` holds the views of the folder that holds `.@` (at the root, the whole project).
-- `.@/` itself lists only companion folders. There is no `.@/README.md`; read
+- `P/.@/D/` is the subfolder `D` again: it lists the companions of the files in `D`, and
+  its own subfolders, the same as `P/D/.@/`. So `.@/docs/sub/guide.md/outline.tsv` works
+  from the root.
+- `P/.@/.@/` holds the views of the folder `P` itself: tables and queries over every file
+  under it. At the root, `.@/.@/` is the whole project, and `.@/docs/.@/outline.tsv` is
+  every file under `docs`.
+- `.@/` itself lists only companions and subfolders. There is no `.@/README.md`; read
   `.@/.@/README.md`.
+- Listing `.@/` or `.@/D/` builds nothing. The first read of a folder's own views
+  (`.@/D/.@/`) reads every file under it.
 - A real file or folder named `.@` in your project wins. duckeyefs leaves it alone.
 - A file whose name starts with `.` has no companion.
 
@@ -23,6 +28,8 @@
 .@/FILE/dynamic/TERM/.../RESULT         a query (see Queries and verbs)
 .@/FILE/bin/VERB                        search, select, duckeye, duckdb
 .@/FILE/as/MODEL/...                    read the file as another model
+.@/DIR/                                 the subfolder DIR: its files and subfolders
+.@/.@/outline.tsv                       every file under this folder (also bin/, dynamic/)
 .@/FILE/error.txt                       only when the file could not be read
 .@/.duckeye/config                      the format pins that apply here
 .@/.duckeye/bin/set-format              pin a format

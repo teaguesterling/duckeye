@@ -20,7 +20,8 @@
 //! .@/sales.csv/data/col/region         one column, one value a line
 //! .@/server.go/dynamic/text:timeout/hits  a query: one field:value term per path part
 //! .@/server.go/bin/search timeout      the verb over dynamic/
-//! .@/docs/outline.tsv                  a folder table: every file under docs/
+//! .@/docs/                          a folder: the companions of the files in docs/
+//! .@/docs/.@/outline.tsv               a folder table: every file under docs/
 //! ```
 //!
 //! `find`, `grep -r`, `rg` and `tar` do not follow the `.@` links, so they see one link per
@@ -2887,7 +2888,7 @@ impl Core {
         let ex = kids.first().map(|k| k.strip_prefix(rel).unwrap_or(k).to_path_buf()).unwrap_or_default();
         let ex_parent = ex.parent().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
         let ex_name = ex.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        let ex_path = if ex_parent.is_empty() { format!("../{ex_name}/ (a sibling of this folder in `.@/`)") } else { format!("{ex_parent}/.@/{ex_name}/") };
+        let ex_path = if ex_parent.is_empty() { format!("../{ex_name}/") } else { format!("../{ex_parent}/{ex_name}/") };
         s += "\n## Views\n\n- `outline.tsv` (also `.json`, `.md`): every file's outline, one header; the `file` column is relative to this folder, \
 and `unit` is relative to that file's companion.\n";
         if !logs.is_empty() {
@@ -2895,7 +2896,8 @@ and `unit` is relative to that file's companion.\n";
         }
         s += &format!(
             "- `dynamic/TERMS/hits`: a query over every file; each header starts with the file. See `dynamic/README.md`.\n\n\
-Each file's own views are in the `.@/` of its folder: for example `{ex_path}` holds its `README.md`, `outline.tsv` and the rest.\n"
+This companion is the `.@/` inside the folder's own `.@/`. The folder's files and subfolders sit next to it: for example \
+`{ex_path}` holds a file's `README.md`, `outline.tsv` and the rest.\n"
         );
         if self.cfg.bin {
             s += "\n## Verbs\n\n- `bin/search WORDS...`: `dynamic/text:WORDS/hits` over every file.\n- `bin/select SELECTOR`: over every code file and document.\n\
@@ -3260,15 +3262,25 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
                 Node::Dot(p)
             }
             Node::Dot(dir) => {
-                // `.@/.@/` is the folder's own companion: at the root in mount mode, in every folder in the server.
-                if name == DOT && (dir.as_os_str().is_empty() || self.cfg.serve) {
+                // `.@/.@/` is the folder's own companion (its tables over every file under it).
+                // `.@/SUB/` is the folder `SUB` as a folder: the companions of its entries, the
+                // same node as `SUB/.@/`. Real names never start with `.`, so they never clash
+                // with `.@` or `.duckeye`.
+                let c = dir.join(name);
+                if name == DOT {
                     Node::View(dir, String::new())
                 } else if name == ".duckeye" && self.cfg.bin {
                     Node::Meta(dir, String::new())
-                } else if name.starts_with('.') || !self.has_comp(&dir.join(name)) {
+                } else if name.starts_with('.') || !self.has_comp(&c) {
                     return Err(libc::ENOENT);
+                } else if self.abs(&c).is_dir() {
+                    // A folder with a real `.@` has no companions, as at `SUB/.@`.
+                    if !self.real_dir(&c) || !self.dot_here(&c) {
+                        return Err(libc::ENOENT);
+                    }
+                    Node::Dot(c)
                 } else {
-                    Node::View(dir.join(name), String::new())
+                    Node::View(c, String::new())
                 }
             }
             Node::View(rel, p) => Node::View(rel, if p.is_empty() { name.to_string() } else { format!("{p}/{name}") }),
@@ -3373,9 +3385,19 @@ Each file's own views are in the `.@/` of its folder: for example `{ex_path}` ho
                 let rd = fs::read_dir(self.abs(dir)).map_err(|_| libc::ENOTDIR)?;
                 let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
                 names.sort();
+                // The folder's own companion, listed for `ls -a`; nothing is built to list it.
+                entries.push((Node::View(dir.clone(), String::new()), FileType::Directory, DOT.into()));
                 for name in names {
-                    if !name.starts_with('.') && self.has_comp(&dir.join(&name)) {
-                        entries.push((Node::View(dir.join(&name), String::new()), FileType::Directory, name));
+                    let c = dir.join(&name);
+                    if name.starts_with('.') || !self.has_comp(&c) {
+                        continue;
+                    }
+                    if self.abs(&c).is_dir() {
+                        if self.real_dir(&c) && self.dot_here(&c) {
+                            entries.push((Node::Dot(c), FileType::Directory, name));
+                        }
+                    } else {
+                        entries.push((Node::View(c, String::new()), FileType::Directory, name));
                     }
                 }
             }
@@ -3687,7 +3709,11 @@ fn detach(mnt: &Path, log: &Option<PathBuf>, what: &str) {
         });
     }
     let mut child = cmd.spawn().unwrap_or_else(|e| fail(&format!("cannot start: {e}")));
-    for _ in 0..100 {
+    // Loading the DuckDB extensions comes before the mount and can take several seconds on a
+    // cold disk, so wait up to 60 s and say so after 5 s. The child keeps running if this gives up.
+    let t = Instant::now();
+    let mut told = false;
+    loop {
         if mounted(mnt) {
             println!("duckeyefs: {what} {}", mnt.display());
             return;
@@ -3695,9 +3721,20 @@ fn detach(mnt: &Path, log: &Option<PathBuf>, what: &str) {
         if let Ok(Some(s)) = child.try_wait() {
             fail(&format!("the server stopped ({s}); run with --foreground to see why"));
         }
+        let e = t.elapsed();
+        if !told && e > Duration::from_secs(5) {
+            eprintln!("duckeyefs: still starting (loading the DuckDB extensions)...");
+            told = true;
+        }
+        if e > Duration::from_secs(60) {
+            fail(&format!(
+                "{} is not mounted after 60 s, but the process (pid {}) is still starting; check again with `duckeyefs status`",
+                mnt.display(),
+                child.id()
+            ));
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
-    fail("the mount did not come up in 5 s");
 }
 
 fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
@@ -3902,7 +3939,8 @@ fn cmd_link(o: Opts) {
                     }
                     let sep = if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" };
                     match fs::write(&p, format!("{cur}{sep}{DOT}\n")) {
-                        Ok(()) => println!("duckeyefs: added {DOT} to {}", p.display()),
+                        // The exclude file of the repository that holds SRC, so `git status` shows no links.
+                        Ok(()) => println!("duckeyefs: added {DOT} to {}, so git status does not list the links", fs::canonicalize(&p).unwrap_or(p.clone()).display()),
                         Err(e) => eprintln!("duckeyefs: cannot add {DOT} to {}: {e}", p.display()),
                     }
                 }

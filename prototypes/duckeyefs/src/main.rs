@@ -4774,4 +4774,82 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(bad.is_empty(), "{} unreadable links: {:?}", bad.len(), &bad[..bad.len().min(3)]);
     }
+
+    /// Two reads of the same data file at once: the stand-in files of the cache folder are
+    /// whole when read, whichever build wrote them last.
+    #[test]
+    fn overlapping_stand_ins_of_one_file_are_whole() {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 15;
+        let dir = private_tmp("ovl-stand");
+        let rows: String = (0..3000).map(|i| format!("- id: {i}\n  name: row{i}\n")).collect();
+        let files: Vec<String> = (0..ROUNDS)
+            .map(|r| {
+                let f = dir.join(format!("y{r}.yaml"));
+                fs::write(&f, &rows).unwrap();
+                f.to_string_lossy().to_string()
+            })
+            .collect();
+        let files = Arc::new(files);
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let hs: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (files, barrier) = (files.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let mut bad = Vec::new();
+                    for f in files.iter() {
+                        barrier.wait();
+                        match stand_in("yaml", f).and_then(|o| fs::read_to_string(&o[0].1).map_err(es)) {
+                            Ok(t) if t.lines().count() == 3000 && t.ends_with("\n") => {}
+                            other => bad.push(format!("{f}: {:?}", other.map(|t| t.lines().count()))),
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        let bad: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{} partial or failed stand-ins: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    }
+
+    /// The same for the sheets of a workbook.
+    #[test]
+    fn overlapping_workbook_stand_ins_are_whole() {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 15;
+        let dir = private_tmp("ovl-sheet");
+        let files: Vec<String> = (0..ROUNDS)
+            .map(|r| {
+                let f = dir.join(format!("w{r}.xlsx"));
+                let py = "import sys,openpyxl\nwb=openpyxl.Workbook()\nws=wb.active\nfor i in range(3000): ws.append([i,'row%d'%i])\nwb.save(sys.argv[1])";
+                let st = Command::new("python3").args(["-I", "-c", py]).arg(&f).status().unwrap();
+                assert!(st.success());
+                f.to_string_lossy().to_string()
+            })
+            .collect();
+        let files = Arc::new(files);
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let hs: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (files, barrier) = (files.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let mut bad = Vec::new();
+                    for f in files.iter() {
+                        barrier.wait();
+                        match stand_in("xlsx", f).and_then(|o| fs::read_to_string(&o[0].1).map_err(es)) {
+                            Ok(t) if t.lines().count() == 3000 && t.ends_with("\n") => {}
+                            other => bad.push(format!("{f}: {:?}", other.map(|t| t.lines().count()))),
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        let bad: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{} partial or failed stand-ins: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    }
 }

@@ -799,16 +799,22 @@ fn md_name(path: &str) -> Result<String, String> {
     }
     let dir = cache_dir(path)?;
     let link = dir.join("doc.md");
-    let target = fs::canonicalize(path).map_err(es)?;
-    if fs::read_link(&link).ok().as_deref() != Some(target.as_path()) {
-        let _ = fs::remove_file(&link);
-        match std::os::unix::fs::symlink(&target, &link) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(es(e)),
-        }
-    }
+    link_to(&link, &fs::canonicalize(path).map_err(es)?).map_err(es)?;
     Ok(link.to_string_lossy().into_owned())
+}
+
+/// Make `link` a link to `target`, with no moment when it is missing or wrong: a new link
+/// under a name of its own is renamed over it, so builds of one file at once all read it.
+fn link_to(link: &Path, target: &Path) -> std::io::Result<()> {
+    if fs::read_link(link).ok().as_deref() == Some(target) {
+        return Ok(());
+    }
+    let n = ATTACH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = link.with_extension(format!("tmp{}-{n}", std::process::id()));
+    std::os::unix::fs::symlink(target, &tmp)?;
+    fs::rename(&tmp, link).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 /// panduck's ATTACH reads its path as a glob, so a name with `*`, `?` or `[` would also read
@@ -824,9 +830,7 @@ fn attach_name_in(tmp: &Path, path: &str) -> Option<String> {
     let dir = cache_dir_in(tmp, path).ok()?;
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("md");
     let link = dir.join(format!("attach.{ext}"));
-    let target = fs::canonicalize(path).ok()?;
-    let _ = fs::remove_file(&link);
-    std::os::unix::fs::symlink(target, &link).ok()?;
+    link_to(&link, &fs::canonicalize(path).ok()?).ok()?;
     Some(link.to_string_lossy().into_owned())
 }
 
@@ -1497,8 +1501,18 @@ fn private_dir(d: &Path) -> Result<(), String> {
 /// The base of the stand-in cache under `tmp`. Every user of the cache (`md_name`, `stand_in`,
 /// `attach_name`) goes through here, by `cache_dir_in`.
 fn cache_base_in(tmp: &Path) -> Result<PathBuf, String> {
-    // A TMPDIR that does not exist yet is made, with normal permissions, as before.
-    fs::create_dir_all(tmp).map_err(es)?;
+    cache_base_at(tmp, Path::new("/tmp"))
+}
+
+fn cache_base_at(tmp: &Path, fallback: &Path) -> Result<PathBuf, String> {
+    // A TMPDIR that does not exist yet is made, with normal permissions, as before. One that is
+    // a dangling link or a plain file is not followed or replaced: the cache goes to the
+    // fallback folder, under the same checks.
+    let tmp = match fs::create_dir_all(tmp) {
+        Ok(()) => tmp,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || e.raw_os_error() == Some(libc::ENOTDIR) => fallback,
+        Err(e) => return Err(es(e)),
+    };
     let b = tmp.join("duckeyefs-cache");
     private_dir(&b)?;
     Ok(b)
@@ -1564,17 +1578,28 @@ fn ident(s: &str) -> String {
 /// extension autoloaded, so listing it runs nothing and reaches no network. Each table and
 /// view is a folder `data/SCHEMA/OBJECT/` with the views of a data file; `data/overview.md`
 /// lists the catalog. Table macros are listed only (executables come with catalog files).
+/// `autoload_known_extensions` is one setting of the whole database, shared by every clone of
+/// the connection, so builds that read a database file take turns: each one saves the setting,
+/// turns it off, and puts it back before the next one starts. Other builds do not wait.
+static AUTOLOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn build_db(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("data", path);
     let opts = if d == Data::Sqlite { "TYPE sqlite, READ_ONLY" } else { "READ_ONLY" };
+    // A name of this build's own: a build detaches only what it attached.
+    let an = format!("dkf_db{}", ATTACH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let turn = AUTOLOAD.lock().unwrap_or_else(|e| e.into_inner());
     let (_, auto) = query(db, "SELECT current_setting('autoload_known_extensions')::VARCHAR").unwrap_or_default();
     let auto = auto.first().and_then(|r| r[0].clone()).unwrap_or_else(|| "true".into());
-    let _ = db.execute_batch("SET autoload_known_extensions = false; DETACH DATABASE IF EXISTS dkf_src;");
-    if d == Data::Sqlite {
-        db.execute_batch("LOAD sqlite").map_err(|e| format!("reading a SQLite file needs the sqlite extension (INSTALL sqlite): {}", es(e)))?;
-    }
-    let res = db.execute_batch(&format!("ATTACH {} AS dkf_src ({opts})", lit(path))).map_err(es).and_then(|_| db_views(db, &mut c, d));
-    let _ = db.execute_batch(&format!("DETACH DATABASE IF EXISTS dkf_src; SET autoload_known_extensions = {auto};"));
+    let _ = db.execute_batch("SET autoload_known_extensions = false");
+    let load = if d == Data::Sqlite {
+        db.execute_batch("LOAD sqlite").map_err(|e| format!("reading a SQLite file needs the sqlite extension (INSTALL sqlite): {}", es(e)))
+    } else {
+        Ok(())
+    };
+    let res = load.and_then(|_| db.execute_batch(&format!("ATTACH {} AS {an} ({opts})", lit(path))).map_err(es)).and_then(|_| db_views(db, &mut c, d, &an));
+    let _ = db.execute_batch(&format!("DETACH DATABASE IF EXISTS {an}; SET autoload_known_extensions = {auto};"));
+    drop(turn);
     res?;
     c.attach = Some(opts.into());
     let rows = outline_rows(&c, &file_name(path));
@@ -1582,17 +1607,17 @@ fn build_db(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     Ok(c)
 }
 
-fn db_views(db: &Connection, c: &mut Comp, d: Data) -> Result<(), String> {
+fn db_views(db: &Connection, c: &mut Comp, d: Data, an: &str) -> Result<(), String> {
     let (_, objs) = query(
         db,
-        "SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END, coalesce(TABLE_COMMENT, '') \
-FROM information_schema.tables WHERE table_catalog = 'dkf_src' ORDER BY 1, 2",
+        &format!("SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END, coalesce(TABLE_COMMENT, '') \
+FROM information_schema.tables WHERE table_catalog = '{an}' ORDER BY 1, 2"),
     )?;
     let (_, macros) = if d == Data::Duckdb {
         query(
             db,
-            "SELECT schema_name, function_name, function_type, coalesce(array_to_string(parameters, ', '), ''), coalesce(comment, '') \
-FROM duckdb_functions() WHERE database_name = 'dkf_src' AND function_type IN ('macro', 'table_macro') ORDER BY 1, 2",
+            &format!("SELECT schema_name, function_name, function_type, coalesce(array_to_string(parameters, ', '), ''), coalesce(comment, '') \
+FROM duckdb_functions() WHERE database_name = '{an}' AND function_type IN ('macro', 'table_macro') ORDER BY 1, 2"),
         )?
     } else {
         (vec![], vec![])
@@ -1630,7 +1655,7 @@ FROM duckdb_functions() WHERE database_name = 'dkf_src' AND function_type IN ('m
             let okind = o[2].clone().unwrap_or_default();
             let comment = o[3].clone().unwrap_or_default();
             let pre = format!("data/{}/{}", pct(sch), pct(&name));
-            let from = format!("dkf_src.{}.{}", ident(sch), ident(&name));
+            let from = format!("{an}.{}.{}", ident(sch), ident(&name));
             let (ncols, nrows) = match db_object(db, c, &pre, &from) {
                 Ok(n) => (n.0.to_string(), n.1.to_string()),
                 Err(e) => {
@@ -4607,10 +4632,245 @@ mod tests {
         assert_eq!(c.links.get("sales").map(String::as_str), Some("data/sales"));
         assert!(get("outline.tsv").contains("data/sales/totals"));
         // Nothing stays attached, and the file is unchanged.
-        let (_, att) = query(&db, "SELECT count(*)::VARCHAR FROM duckdb_databases() WHERE database_name = 'dkf_src'").unwrap();
+        let (_, att) = query(&db, "SELECT count(*)::VARCHAR FROM duckdb_databases() WHERE database_name LIKE 'dkf_db%'").unwrap();
         assert_eq!(att[0][0].as_deref(), Some("0"));
         assert_eq!(fs::read(&f).unwrap(), before);
         assert_eq!(db_kind(&f), Some(Data::Duckdb));
         let _ = fs::remove_dir_all(&dir);
+    }
+    /// Parallel builds of different database files, on clones of one connection as the server
+    /// makes them, each list their own tables: no build attaches or detaches another's file.
+    #[test]
+    fn overlapping_database_builds_list_their_own_tables() {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 25;
+        let dir = private_tmp("ovl-db");
+        let db = Connection::open_in_memory().unwrap();
+        let _ = db.execute_batch("LOAD json;");
+        let files: Vec<String> = (0..THREADS)
+            .map(|i| {
+                let f = dir.join(format!("d{i}.duckdb"));
+                let w = Connection::open(&f).unwrap();
+                w.execute_batch(&format!("CREATE TABLE t{i}(v VARCHAR); INSERT INTO t{i} VALUES ('tok{i}x');")).unwrap();
+                f.to_string_lossy().to_string()
+            })
+            .collect();
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let hs: Vec<_> = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let db = db.try_clone().unwrap();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut bad = Vec::new();
+                    for r in 0..ROUNDS {
+                        barrier.wait();
+                        match build_db(&db, Data::Duckdb, &f) {
+                            Err(e) => bad.push(format!("round {r} reader {i}: {e}")),
+                            Ok(c) => {
+                                let want = format!("data/main/t{i}/data.tsv");
+                                let got = c.files.get(&want).map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
+                                let others = c.files.keys().filter(|k| k.starts_with("data/main/t") && !k.starts_with(&format!("data/main/t{i}/"))).count();
+                                if !got.contains(&format!("tok{i}x")) || others != 0 {
+                                    bad.push(format!("round {r} reader {i}: {:?}", c.files.keys().collect::<Vec<_>>()));
+                                }
+                            }
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        let bad: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{} of {} builds without their own tables: {:?}", bad.len(), THREADS * ROUNDS, &bad[..bad.len().min(3)]);
+    }
+
+    /// A build that reads a database file switches the autoload setting off for the listing.
+    /// Whatever the overlap, the setting is back as it was at the end, and a build never
+    /// leaves it off for the next one.
+    #[test]
+    fn database_builds_leave_the_autoload_setting_as_they_found_it() {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 25;
+        let dir = private_tmp("ovl-auto");
+        let db = Connection::open_in_memory().unwrap();
+        let _ = db.execute_batch("LOAD json;");
+        let setting = |c: &Connection| query(c, "SELECT current_setting('autoload_known_extensions')::VARCHAR").unwrap().1[0][0].clone().unwrap();
+        let f = dir.join("a.duckdb");
+        Connection::open(&f).unwrap().execute_batch("CREATE TABLE t(v INTEGER);").unwrap();
+        let f = f.to_string_lossy().to_string();
+        let before = setting(&db);
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let hs: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let db = db.try_clone().unwrap();
+                let barrier = barrier.clone();
+                let f = f.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..ROUNDS {
+                        barrier.wait();
+                        build_db(&db, Data::Duckdb, &f).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let after = setting(&db.try_clone().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(after, before, "autoload_known_extensions was left changed by overlapping builds");
+    }
+
+    /// A TMPDIR that is a dangling link or a plain file still gives a cache: the same checks
+    /// run on a base in the fallback folder, and the link is never followed to make a folder.
+    #[test]
+    fn a_tmpdir_that_cannot_be_a_folder_falls_back() {
+        let t = private_tmp("badtmp");
+        let fb = t.join("fallback");
+        fs::create_dir_all(&fb).unwrap();
+        let gone = t.join("gone");
+        let link = t.join("link");
+        std::os::unix::fs::symlink(&gone, &link).unwrap();
+        let file = t.join("file");
+        fs::write(&file, "x").unwrap();
+        for bad in [&link, &file] {
+            let b = cache_base_at(bad, &fb).unwrap_or_else(|e| panic!("{}: {e}", bad.display()));
+            assert_eq!(b, fb.join("duckeyefs-cache"));
+            assert!(b.is_dir());
+        }
+        assert!(!gone.exists(), "the dangling link was followed to make a folder");
+        assert!(fs::read_to_string(&file).unwrap() == "x");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    /// The same file read by many threads at once, through the fixed-name links of the cache
+    /// folder: each gets a name that reads as the file.
+    #[test]
+    fn overlapping_reads_of_one_file_keep_their_links() {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 200;
+        let dir = private_tmp("ovl-link");
+        let tmp = dir.join("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let files: Vec<(String, String)> = (0..ROUNDS)
+            .map(|r| {
+                let a = dir.join(format!("n{r}.txt"));
+                fs::write(&a, format!("body{r}\n")).unwrap();
+                let g = dir.join(format!("g{r}*.txt"));
+                fs::write(&g, format!("glob{r}\n")).unwrap();
+                (a.to_string_lossy().to_string(), g.to_string_lossy().to_string())
+            })
+            .collect();
+        let files = Arc::new(files);
+        let hs: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let files = files.clone();
+                let tmp = tmp.clone();
+                std::thread::spawn(move || {
+                    let mut bad = Vec::new();
+                    for (r, (a, g)) in files.iter().enumerate() {
+                        barrier.wait();
+                        match md_name(a).and_then(|l| fs::read_to_string(&l).map_err(es)) {
+                            Ok(t) if t == format!("body{r}\n") => {}
+                            other => bad.push(format!("md_name round {r}: {other:?}")),
+                        }
+                        match attach_name_in(&tmp, g).map(|l| fs::read_to_string(&l)) {
+                            Some(Ok(t)) if t == format!("glob{r}\n") => {}
+                            other => bad.push(format!("attach round {r}: {other:?}")),
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        let bad: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{} unreadable links: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    }
+
+    /// Two reads of the same data file at once: the stand-in files of the cache folder are
+    /// whole when read, whichever build wrote them last.
+    #[test]
+    fn overlapping_stand_ins_of_one_file_are_whole() {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 15;
+        let dir = private_tmp("ovl-stand");
+        let rows: String = (0..3000).map(|i| format!("- id: {i}\n  name: row{i}\n")).collect();
+        let files: Vec<String> = (0..ROUNDS)
+            .map(|r| {
+                let f = dir.join(format!("y{r}.yaml"));
+                fs::write(&f, &rows).unwrap();
+                f.to_string_lossy().to_string()
+            })
+            .collect();
+        let files = Arc::new(files);
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let hs: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (files, barrier) = (files.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let mut bad = Vec::new();
+                    for f in files.iter() {
+                        barrier.wait();
+                        match stand_in("yaml", f).and_then(|o| fs::read_to_string(&o[0].1).map_err(es)) {
+                            Ok(t) if t.lines().count() == 3000 && t.ends_with("\n") => {}
+                            other => bad.push(format!("{f}: {:?}", other.map(|t| t.lines().count()))),
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        let bad: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{} partial or failed stand-ins: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    }
+
+    /// The same for the sheets of a workbook.
+    #[test]
+    fn overlapping_workbook_stand_ins_are_whole() {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 15;
+        let dir = private_tmp("ovl-sheet");
+        let files: Vec<String> = (0..ROUNDS)
+            .map(|r| {
+                let f = dir.join(format!("w{r}.xlsx"));
+                let py = "import sys,openpyxl\nwb=openpyxl.Workbook()\nws=wb.active\nfor i in range(3000): ws.append([i,'row%d'%i])\nwb.save(sys.argv[1])";
+                let st = Command::new("python3").args(["-I", "-c", py]).arg(&f).status().unwrap();
+                assert!(st.success());
+                f.to_string_lossy().to_string()
+            })
+            .collect();
+        let files = Arc::new(files);
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let hs: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (files, barrier) = (files.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let mut bad = Vec::new();
+                    for f in files.iter() {
+                        barrier.wait();
+                        match stand_in("xlsx", f).and_then(|o| fs::read_to_string(&o[0].1).map_err(es)) {
+                            Ok(t) if t.lines().count() == 3000 && t.ends_with("\n") => {}
+                            other => bad.push(format!("{f}: {:?}", other.map(|t| t.lines().count()))),
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        let bad: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{} partial or failed stand-ins: {:?}", bad.len(), &bad[..bad.len().min(3)]);
     }
 }

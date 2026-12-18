@@ -799,16 +799,22 @@ fn md_name(path: &str) -> Result<String, String> {
     }
     let dir = cache_dir(path)?;
     let link = dir.join("doc.md");
-    let target = fs::canonicalize(path).map_err(es)?;
-    if fs::read_link(&link).ok().as_deref() != Some(target.as_path()) {
-        let _ = fs::remove_file(&link);
-        match std::os::unix::fs::symlink(&target, &link) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(es(e)),
-        }
-    }
+    link_to(&link, &fs::canonicalize(path).map_err(es)?).map_err(es)?;
     Ok(link.to_string_lossy().into_owned())
+}
+
+/// Make `link` a link to `target`, with no moment when it is missing or wrong: a new link
+/// under a name of its own is renamed over it, so builds of one file at once all read it.
+fn link_to(link: &Path, target: &Path) -> std::io::Result<()> {
+    if fs::read_link(link).ok().as_deref() == Some(target) {
+        return Ok(());
+    }
+    let n = ATTACH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = link.with_extension(format!("tmp{}-{n}", std::process::id()));
+    std::os::unix::fs::symlink(target, &tmp)?;
+    fs::rename(&tmp, link).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 /// panduck's ATTACH reads its path as a glob, so a name with `*`, `?` or `[` would also read
@@ -824,9 +830,7 @@ fn attach_name_in(tmp: &Path, path: &str) -> Option<String> {
     let dir = cache_dir_in(tmp, path).ok()?;
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("md");
     let link = dir.join(format!("attach.{ext}"));
-    let target = fs::canonicalize(path).ok()?;
-    let _ = fs::remove_file(&link);
-    std::os::unix::fs::symlink(target, &link).ok()?;
+    link_to(&link, &fs::canonicalize(path).ok()?).ok()?;
     Some(link.to_string_lossy().into_owned())
 }
 
@@ -1500,9 +1504,15 @@ fn cache_base_in(tmp: &Path) -> Result<PathBuf, String> {
     cache_base_at(tmp, Path::new("/tmp"))
 }
 
-fn cache_base_at(tmp: &Path, _fallback: &Path) -> Result<PathBuf, String> {
-    // A TMPDIR that does not exist yet is made, with normal permissions, as before.
-    fs::create_dir_all(tmp).map_err(es)?;
+fn cache_base_at(tmp: &Path, fallback: &Path) -> Result<PathBuf, String> {
+    // A TMPDIR that does not exist yet is made, with normal permissions, as before. One that is
+    // a dangling link or a plain file is not followed or replaced: the cache goes to the
+    // fallback folder, under the same checks.
+    let tmp = match fs::create_dir_all(tmp) {
+        Ok(()) => tmp,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || e.raw_os_error() == Some(libc::ENOTDIR) => fallback,
+        Err(e) => return Err(es(e)),
+    };
     let b = tmp.join("duckeyefs-cache");
     private_dir(&b)?;
     Ok(b)
@@ -1568,17 +1578,28 @@ fn ident(s: &str) -> String {
 /// extension autoloaded, so listing it runs nothing and reaches no network. Each table and
 /// view is a folder `data/SCHEMA/OBJECT/` with the views of a data file; `data/overview.md`
 /// lists the catalog. Table macros are listed only (executables come with catalog files).
+/// `autoload_known_extensions` is one setting of the whole database, shared by every clone of
+/// the connection, so builds that read a database file take turns: each one saves the setting,
+/// turns it off, and puts it back before the next one starts. Other builds do not wait.
+static AUTOLOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn build_db(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("data", path);
     let opts = if d == Data::Sqlite { "TYPE sqlite, READ_ONLY" } else { "READ_ONLY" };
+    // A name of this build's own: a build detaches only what it attached.
+    let an = format!("dkf_db{}", ATTACH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let turn = AUTOLOAD.lock().unwrap_or_else(|e| e.into_inner());
     let (_, auto) = query(db, "SELECT current_setting('autoload_known_extensions')::VARCHAR").unwrap_or_default();
     let auto = auto.first().and_then(|r| r[0].clone()).unwrap_or_else(|| "true".into());
-    let _ = db.execute_batch("SET autoload_known_extensions = false; DETACH DATABASE IF EXISTS dkf_src;");
-    if d == Data::Sqlite {
-        db.execute_batch("LOAD sqlite").map_err(|e| format!("reading a SQLite file needs the sqlite extension (INSTALL sqlite): {}", es(e)))?;
-    }
-    let res = db.execute_batch(&format!("ATTACH {} AS dkf_src ({opts})", lit(path))).map_err(es).and_then(|_| db_views(db, &mut c, d));
-    let _ = db.execute_batch(&format!("DETACH DATABASE IF EXISTS dkf_src; SET autoload_known_extensions = {auto};"));
+    let _ = db.execute_batch("SET autoload_known_extensions = false");
+    let load = if d == Data::Sqlite {
+        db.execute_batch("LOAD sqlite").map_err(|e| format!("reading a SQLite file needs the sqlite extension (INSTALL sqlite): {}", es(e)))
+    } else {
+        Ok(())
+    };
+    let res = load.and_then(|_| db.execute_batch(&format!("ATTACH {} AS {an} ({opts})", lit(path))).map_err(es)).and_then(|_| db_views(db, &mut c, d, &an));
+    let _ = db.execute_batch(&format!("DETACH DATABASE IF EXISTS {an}; SET autoload_known_extensions = {auto};"));
+    drop(turn);
     res?;
     c.attach = Some(opts.into());
     let rows = outline_rows(&c, &file_name(path));
@@ -1586,17 +1607,17 @@ fn build_db(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     Ok(c)
 }
 
-fn db_views(db: &Connection, c: &mut Comp, d: Data) -> Result<(), String> {
+fn db_views(db: &Connection, c: &mut Comp, d: Data, an: &str) -> Result<(), String> {
     let (_, objs) = query(
         db,
-        "SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END, coalesce(TABLE_COMMENT, '') \
-FROM information_schema.tables WHERE table_catalog = 'dkf_src' ORDER BY 1, 2",
+        &format!("SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END, coalesce(TABLE_COMMENT, '') \
+FROM information_schema.tables WHERE table_catalog = '{an}' ORDER BY 1, 2"),
     )?;
     let (_, macros) = if d == Data::Duckdb {
         query(
             db,
-            "SELECT schema_name, function_name, function_type, coalesce(array_to_string(parameters, ', '), ''), coalesce(comment, '') \
-FROM duckdb_functions() WHERE database_name = 'dkf_src' AND function_type IN ('macro', 'table_macro') ORDER BY 1, 2",
+            &format!("SELECT schema_name, function_name, function_type, coalesce(array_to_string(parameters, ', '), ''), coalesce(comment, '') \
+FROM duckdb_functions() WHERE database_name = '{an}' AND function_type IN ('macro', 'table_macro') ORDER BY 1, 2"),
         )?
     } else {
         (vec![], vec![])
@@ -1634,7 +1655,7 @@ FROM duckdb_functions() WHERE database_name = 'dkf_src' AND function_type IN ('m
             let okind = o[2].clone().unwrap_or_default();
             let comment = o[3].clone().unwrap_or_default();
             let pre = format!("data/{}/{}", pct(sch), pct(&name));
-            let from = format!("dkf_src.{}.{}", ident(sch), ident(&name));
+            let from = format!("{an}.{}.{}", ident(sch), ident(&name));
             let (ncols, nrows) = match db_object(db, c, &pre, &from) {
                 Ok(n) => (n.0.to_string(), n.1.to_string()),
                 Err(e) => {
@@ -4611,7 +4632,7 @@ mod tests {
         assert_eq!(c.links.get("sales").map(String::as_str), Some("data/sales"));
         assert!(get("outline.tsv").contains("data/sales/totals"));
         // Nothing stays attached, and the file is unchanged.
-        let (_, att) = query(&db, "SELECT count(*)::VARCHAR FROM duckdb_databases() WHERE database_name = 'dkf_src'").unwrap();
+        let (_, att) = query(&db, "SELECT count(*)::VARCHAR FROM duckdb_databases() WHERE database_name LIKE 'dkf_db%'").unwrap();
         assert_eq!(att[0][0].as_deref(), Some("0"));
         assert_eq!(fs::read(&f).unwrap(), before);
         assert_eq!(db_kind(&f), Some(Data::Duckdb));

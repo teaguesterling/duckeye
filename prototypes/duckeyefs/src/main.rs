@@ -698,6 +698,19 @@ d AS MATERIALIZED (SELECT list({'kind': kind, 'element_type': element_type, 'con
 g(i, a, z) AS (VALUES RANGES) \
 SELECT g.i::BIGINT, duck_blocks_to_md(list_filter(d.blocks, lambda x: x.element_order >= g.a AND (g.z < 0 OR x.element_order < g.z))) \
 FROM g, d ORDER BY g.i";
+/// The bodies of panduck's `links`, `images` and `metadata` views (panduck 0.15), over a CTE
+/// `b` of the reader's rows. The views read `read_panduck_doc`, which for markdown returns the
+/// rows of `read_markdown_blocks`. The test `markdown_direct_views_match_panduck` compares them.
+const LINKS_DIRECT: &str = "SELECT content AS text, attributes['href'] AS address, attributes['title'] AS title \
+FROM b WHERE element_type = 'link' ORDER BY element_order";
+const IMAGES_DIRECT: &str = "SELECT content AS alt, attributes['src'] AS address, attributes['title'] AS title \
+FROM b WHERE element_type = 'image' ORDER BY element_order";
+const METADATA_DIRECT: &str = ", m AS (SELECT attributes['key'] AS key, level, element_order FROM b \
+WHERE kind = 'value' AND attributes['key'] IS NOT NULL) \
+SELECT m.key, (SELECT string_agg(x.content, '' ORDER BY x.element_order) FROM b AS x \
+WHERE x.kind = 'inline' AND x.element_order > m.element_order AND x.element_order < \
+COALESCE((SELECT min(y.element_order) FROM b AS y WHERE y.element_order > m.element_order AND y.level <= m.level), 2147483647)) AS value \
+FROM m ORDER BY m.element_order";
 const CODE_SQL: &str = "SELECT element_order::BIGINT, coalesce(attributes['language'], ''), content FROM READER(?) \
 WHERE kind = 'block' AND element_type = 'code' ORDER BY element_order";
 
@@ -784,8 +797,7 @@ fn md_name(path: &str) -> Result<String, String> {
     if l.ends_with(".md") || l.ends_with(".markdown") {
         return Ok(path.to_string());
     }
-    let dir = cache_dir(path);
-    fs::create_dir_all(&dir).map_err(es)?;
+    let dir = cache_dir(path)?;
     let link = dir.join("doc.md");
     let target = fs::canonicalize(path).map_err(es)?;
     if fs::read_link(&link).ok().as_deref() != Some(target.as_path()) {
@@ -798,6 +810,33 @@ fn md_name(path: &str) -> Result<String, String> {
     }
     Ok(link.to_string_lossy().into_owned())
 }
+
+/// panduck's ATTACH reads its path as a glob, so a name with `*`, `?` or `[` would also read
+/// the files that it matches. Such a file is attached through a plain-named link to it in the
+/// cache (as `md_name` does for another extension), or not at all if the link cannot be made.
+/// The link keeps the file's own extension, as panduck picks its reader by it; an extension
+/// with a glob character in it, or none, gives `.md`. Any other name is attached as it is.
+fn attach_name_in(tmp: &Path, path: &str) -> Option<String> {
+    if !path.contains(['*', '?', '[']) {
+        return Some(path.to_string());
+    }
+    // No link, no ATTACH: never the raw name, which panduck would read as a glob.
+    let dir = cache_dir_in(tmp, path).ok()?;
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("md");
+    let link = dir.join(format!("attach.{ext}"));
+    let target = fs::canonicalize(path).ok()?;
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(target, &link).ok()?;
+    Some(link.to_string_lossy().into_owned())
+}
+
+fn attach_name(path: &str) -> Option<String> {
+    attach_name_in(&std::env::temp_dir(), path)
+}
+
+/// Every build attaches its file under a name of its own: all connections of the server share
+/// one database, so a fixed name would be another build's attachment.
+static ATTACH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("doc", path);
@@ -991,9 +1030,17 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
             listed: false,
         });
     }
-    // Tables, links, images, metadata: panduck's ATTACH views.
-    if db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(rd))).is_ok() {
-        let tabs = query(db, "SELECT view, coalesce(title, ''), element_order::VARCHAR FROM dkf_doc.tables ORDER BY n").map(|r| r.1).unwrap_or_default();
+    // Tables, links, images, metadata: panduck's ATTACH views. Only the tables of a Markdown
+    // file need the ATTACH: its links, images and metadata are read from the reader itself.
+    let an = format!("dkf_doc{}", ATTACH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let attached = attach_name(rd).is_some_and(|a| db.execute_batch(&format!("ATTACH {} AS {an} (TYPE panduck, READ_ONLY)", lit(&a))).is_ok());
+    if !attached && rd.contains(['*', '?', '[']) {
+        let why = cache_dir(rd).err().unwrap_or_else(|| "the link to the file could not be made".into());
+        c.files.insert("doc/error.txt".into(), if lined { format!("tables are not read: {why}\n") } else { format!("tables, links, images and metadata are not read: {why}\n") }.into_bytes());
+    }
+    if attached || lined {
+        // Not attached: the name is not ours, so no query on it and no DETACH.
+        let tabs = if attached { query(db, &format!("SELECT view, coalesce(title, ''), element_order::VARCHAR FROM {an}.tables ORDER BY n")).map(|r| r.1).unwrap_or_default() } else { Vec::new() };
         // D14: a table's rows carry their source lines in `.json` when the file has lines and
         // its pipe tables match panduck's tables one for one.
         let theads = if lined { md_tables(&lines, &fences) } else { Vec::new() };
@@ -1001,7 +1048,7 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
         for (tn, t) in tabs.into_iter().enumerate() {
             let view = t[0].clone().unwrap_or_default();
             let eo: i64 = t[2].as_deref().unwrap_or("0").parse().unwrap_or(0);
-            if let Ok((cols, rows)) = query(db, &format!("SELECT COLUMNS(*)::VARCHAR FROM dkf_doc.\"{}\"", view.replace('"', "\"\""))) {
+            if let Ok((cols, rows)) = query(db, &format!("SELECT COLUMNS(*)::VARCHAR FROM {an}.\"{}\"", view.replace('"', "\"\""))) {
                 // D14 (spec 4.9): a `row` column first, from 1.
                 let (ncols, nrows) = numbered_rows(&cols, &rows);
                 let p = format!("doc/table/{view}");
@@ -1035,18 +1082,25 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
                 });
             }
         }
-        for (name, sql) in [
-            ("links", "SELECT text, address, title FROM dkf_doc.links ORDER BY element_order"),
-            ("images", "SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order"),
-            ("metadata", "SELECT key, value FROM dkf_doc.metadata"),
+        // Each panduck view costs about 60 ms on its own, whatever the file. For markdown,
+        // panduck reads the file with `read_markdown_blocks`, so these three are the views'
+        // own queries over that reader, at 2 ms. Other formats keep the panduck views.
+        let side = if lined { Some(format!("WITH b AS (SELECT * FROM read_markdown_blocks({})) ", lit(rd))) } else { None };
+        for (name, view, direct) in [
+            ("links", "SELECT text, address, title FROM dkf_doc.links ORDER BY element_order", LINKS_DIRECT),
+            ("images", "SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order", IMAGES_DIRECT),
+            ("metadata", "SELECT key, value FROM dkf_doc.metadata", METADATA_DIRECT),
         ] {
-            if let Ok((cols, rows)) = query(db, sql) {
+            let sql = side.as_ref().map_or_else(|| view.replace("dkf_doc", &an), |w| format!("{w}{direct}"));
+            if let Ok((cols, rows)) = query(db, &sql) {
                 if !rows.is_empty() {
                     put_table(&mut c, &format!("doc/{name}"), &cols, &rows, false, false);
                 }
             }
         }
-        let _ = db.execute_batch("DETACH dkf_doc");
+        if attached {
+            let _ = db.execute_batch(&format!("DETACH {an}"));
+        }
     }
     let whole: Option<String> =
         db.prepare_cached(&WHOLE_SQL.replace("READER", reader)).and_then(|mut s| s.query_row([rd], |r| r.get(0))).map_err(es)?;
@@ -1416,18 +1470,59 @@ fn log_comp(path: &str, rows: Rows) -> Comp {
 // ---------------------------------------------------------------------------------------
 // data
 
-fn cache_dir(path: &str) -> PathBuf {
+/// A private folder of the stand-in cache: a real directory (not followed if it is a link),
+/// ours, with no group or other bits. Made 0700; one of ours that is wider is tightened to 0700;
+/// a link, a non-directory or another user's directory is refused. The check and the later use
+/// are two steps, so a swap in between is not stopped: the folder being ours and 0700 closes it.
+fn private_dir(d: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    match fs::DirBuilder::new().mode(0o700).create(d) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(es(e)),
+    }
+    let md = fs::symlink_metadata(d).map_err(es)?;
+    if !md.file_type().is_dir() {
+        return Err(format!("{}: not a directory (or a link): refused", d.display()));
+    }
+    if md.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("{}: owned by another user: refused", d.display()));
+    }
+    if md.mode() & 0o077 != 0 {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).map_err(es)?;
+    }
+    Ok(())
+}
+
+/// The base of the stand-in cache under `tmp`. Every user of the cache (`md_name`, `stand_in`,
+/// `attach_name`) goes through here, by `cache_dir_in`.
+fn cache_base_in(tmp: &Path) -> Result<PathBuf, String> {
+    // A TMPDIR that does not exist yet is made, with normal permissions, as before.
+    fs::create_dir_all(tmp).map_err(es)?;
+    let b = tmp.join("duckeyefs-cache");
+    private_dir(&b)?;
+    Ok(b)
+}
+
+/// The folder of one file in the cache, made, and checked like the base.
+fn cache_dir_in(tmp: &Path, path: &str) -> Result<PathBuf, String> {
     let md = fs::metadata(path).ok();
     let stamp = md.map(|m| format!("{}-{}", m.mtime_nsec() + m.mtime() * 1_000_000_000, m.len())).unwrap_or_default();
     let mut h: u64 = 1469598103934665603;
     for b in format!("{path}|{stamp}").bytes() {
         h = (h ^ b as u64).wrapping_mul(1099511628211);
     }
-    std::env::temp_dir().join("duckeyefs-cache").join(format!("{h:016x}"))
+    let d = cache_base_in(tmp)?.join(format!("{h:016x}"));
+    private_dir(&d)?;
+    Ok(d)
+}
+
+fn cache_dir(path: &str) -> Result<PathBuf, String> {
+    cache_dir_in(&std::env::temp_dir(), path)
 }
 
 fn stand_in(kind: &str, path: &str) -> Result<Vec<(String, String)>, String> {
-    let out = cache_dir(path);
+    let out = cache_dir(path)?;
     let o = Command::new("python3").args(["-I", "-c", STAND_IN, kind, path]).arg(&out).output().map_err(es)?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
@@ -4123,6 +4218,346 @@ mod tests {
     fn numbered_is_cat_n() {
         let lines = vec!["# a", "", "b"];
         assert_eq!(numbered(&lines, 1, lines.len()), "     1\t# a\n     2\t\n     3\tb\n");
+    }
+
+    /// Cause of the 0.45 s first look at a markdown file: each panduck view (`links`, `images`,
+    /// `metadata`) costs about 60 ms on its own, whatever the file, and the same rows are one
+    /// scan of `read_markdown_blocks` (2 ms). A markdown build reads those three from the
+    /// reader, and panduck only for `tables`. Counted by the query log, not by a clock.
+    #[test]
+    fn a_markdown_build_reads_no_panduck_view_but_tables() {
+        let dir = std::env::temp_dir().join(format!("dkf-md-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("rich.md");
+        fs::write(&f, "# T\n\nSee [a](http://x \"t\") and ![im](i.png)\n\n| a | b |\n|---|---|\n| 1 | 2 |\n").unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck", "json"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        db.execute_batch("CALL enable_logging('QueryLog');").unwrap();
+        let c = build_doc(&db, "read_markdown_blocks", &f.to_string_lossy()).unwrap();
+        let tsv = |k: &str| String::from_utf8(c.files[k].clone()).unwrap();
+        assert!(tsv("doc/links.tsv").contains("http://x") && tsv("doc/images.tsv").contains("i.png") && c.files.contains_key("doc/table/t"));
+        let n: i64 = db
+            .query_row(
+                "SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND regexp_matches(message, 'dkf_doc[0-9]*\\.(links|images|metadata)')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "panduck views read: each costs about 60 ms");
+    }
+
+    /// A file name with `*` is not a glob: the tables of `a*.md` are its own, not those of `ab.md`.
+    #[test]
+    fn a_name_with_a_glob_character_reads_only_its_own_tables() {
+        let dir = std::env::temp_dir().join(format!("dkf-glob-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(dir.join("a*.md"), "# Star\n\n| x |\n|---|\n| star |\n").unwrap();
+        fs::write(dir.join("ab.md"), "# Other\n\n| x |\n|---|\n| other |\n").unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck", "json"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let c = build_doc(&db, "read_markdown_blocks", &dir.join("a*.md").to_string_lossy()).unwrap();
+        let tables: Vec<&String> = c.files.keys().filter(|k| k.starts_with("doc/table/")).collect();
+        assert_eq!(tables.len(), 1, "tables of other files leaked in: {tables:?}");
+        let t = String::from_utf8(c.files[tables[0].as_str()].clone()).unwrap();
+        assert!(t.contains("star") && !t.contains("other"), "{t}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file of another format keeps its own extension in the link that `attach_name_in` makes,
+    /// or panduck would pick the Markdown reader for it: `a*.rst` shows its own link and table,
+    /// and none of those of `ab.rst`. And a link name never holds a glob character, whatever
+    /// the extension is, or if there is none.
+    #[test]
+    fn a_glob_name_of_another_format_is_read_as_its_own_format() {
+        let dir = std::env::temp_dir().join(format!("dkf-globfmt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rst = |w: &str| format!("Title\n=====\n\nSee `{w} <http://{w}.example>`_.\n\n=====  =====\nx      y\n=====  =====\n{w}     1\n=====  =====\n");
+        fs::write(dir.join("a*.rst"), rst("star")).unwrap();
+        fs::write(dir.join("ab.rst"), rst("other")).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck", "json"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let c = build_doc(&db, "read_rst_blocks", &dir.join("a*.rst").to_string_lossy()).unwrap();
+        let links = String::from_utf8(c.files.get("doc/links.tsv").cloned().unwrap_or_default()).unwrap();
+        assert!(links.contains("star.example") && !links.contains("other"), "links: {links:?}");
+        let tables: Vec<&String> = c.files.keys().filter(|k| k.starts_with("doc/table/")).collect();
+        assert_eq!(tables.len(), 1, "tables: {tables:?}");
+        let t = String::from_utf8(c.files[tables[0].as_str()].clone()).unwrap();
+        assert!(t.contains("star") && !t.contains("other"), "{t}");
+        // The link name: own extension kept; a glob character in it, or none, gives a plain name.
+        for (name, ext) in [("g*.docx", "docx"), ("h?.epub", "epub"), ("a*.R[s]t", "md"), ("noext*", "md")] {
+            fs::write(dir.join(name), "x").unwrap();
+            let a = attach_name_in(&dir, &dir.join(name).to_string_lossy()).unwrap();
+            let base = Path::new(&a).file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(base, format!("attach.{ext}"), "{name}");
+            assert!(!a.contains(['*', '?', '[']), "{a}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn private_tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("dkf-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The stand-in cache base is made 0700, and a base that is ours but wider is tightened.
+    #[test]
+    fn the_cache_base_is_private_to_us() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = private_tmp("base-mode");
+        let b = cache_base_in(&t).unwrap();
+        assert_eq!(fs::metadata(&b).unwrap().permissions().mode() & 0o777, 0o700, "a new base is 0700");
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
+        cache_base_in(&t).unwrap();
+        assert_eq!(fs::metadata(&b).unwrap().permissions().mode() & 0o777, 0o700, "a wider base is tightened");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    /// A TMPDIR whose parents do not exist is made (as before the base was private), and the
+    /// base under it is a real directory, ours, 0700.
+    #[test]
+    fn a_missing_tmpdir_is_made_and_the_cache_base_is_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let t = private_tmp("missing-tmp");
+        let tmp = t.join("a").join("b").join("tmp");
+        let b = cache_base_in(&tmp).expect("a missing TMPDIR must be made");
+        let md = fs::symlink_metadata(&b).unwrap();
+        assert!(md.file_type().is_dir());
+        assert_eq!(md.uid(), unsafe { libc::geteuid() });
+        assert_eq!(md.permissions().mode() & 0o777, 0o700);
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    /// A base that is a symlink, or not a directory, is refused, and so is a glob-name attach
+    /// through it. (Another user's base is refused by the owner check; not tested, it needs a
+    /// second user.)
+    #[test]
+    fn a_symlink_or_file_as_cache_base_is_refused() {
+        let t = private_tmp("base-link");
+        let real = t.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(t.join("a*.md"), "# A\n").unwrap();
+        std::os::unix::fs::symlink(&real, t.join("duckeyefs-cache")).unwrap();
+        assert!(cache_base_in(&t).is_err(), "a symlink base must be refused");
+        assert!(attach_name_in(&t, &t.join("a*.md").to_string_lossy()).is_none());
+        assert!(fs::read_dir(&real).unwrap().next().is_none(), "nothing may be written through the link");
+        fs::remove_file(t.join("duckeyefs-cache")).unwrap();
+        fs::write(t.join("duckeyefs-cache"), "x").unwrap();
+        assert!(cache_base_in(&t).is_err(), "a file base must be refused");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    /// The folder of one file in the cache passes the check of the base: a link planted at its
+    /// name (the name can be computed from `stat`) is refused, and nothing is written into its
+    /// target; one that is wider than 0700 and ours is tightened.
+    #[test]
+    fn a_planted_link_as_the_child_folder_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = private_tmp("child-link");
+        let f = t.join("a*.md");
+        fs::write(&f, "# A\n").unwrap();
+        let p = f.to_string_lossy().to_string();
+        let child = cache_dir_in(&t, &p).unwrap();
+        let _ = fs::remove_dir_all(&child);
+        let victim = t.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, &child).unwrap();
+        assert!(cache_dir_in(&t, &p).is_err(), "a child link must be refused");
+        assert!(attach_name_in(&t, &p).is_none(), "no ATTACH through a planted link");
+        assert!(fs::read_dir(&victim).unwrap().next().is_none(), "nothing may be written through the link");
+        fs::remove_file(&child).unwrap();
+        fs::create_dir(&child).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o777)).unwrap();
+        cache_dir_in(&t, &p).unwrap();
+        assert_eq!(fs::metadata(&child).unwrap().permissions().mode() & 0o777, 0o700, "a wider child is tightened");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    /// Links and images of a Markdown file do not need the ATTACH: when the glob-name link
+    /// cannot be made (here, a link planted at the cache folder's name is refused), they are
+    /// still there, only the tables are not, and `doc/error.txt` says why.
+    #[test]
+    fn a_markdown_file_keeps_its_links_when_the_attach_is_refused() {
+        let dir = std::env::temp_dir().join(format!("dkf-noattach-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a*.md");
+        fs::write(&f, "# T\n\nSee [a](http://x) and ![im](i.png)\n\n| a |\n|---|\n| 1 |\n").unwrap();
+        let p = f.to_string_lossy().to_string();
+        let child = cache_dir(&p).unwrap();
+        let _ = fs::remove_dir_all(&child);
+        std::os::unix::fs::symlink(&dir, &child).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck", "json"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let c = build_doc(&db, "read_markdown_blocks", &p).unwrap();
+        let _ = fs::remove_file(&child);
+        let get = |k: &str| String::from_utf8(c.files.get(k).cloned().unwrap_or_default()).unwrap();
+        assert!(get("doc/links.tsv").contains("http://x"), "links: {:?}", c.files.keys().collect::<Vec<_>>());
+        assert!(get("doc/images.tsv").contains("i.png"));
+        assert!(!c.files.keys().any(|k| k.starts_with("doc/table/")), "no ATTACH, no tables");
+        assert!(get("doc/error.txt").contains("refused"), "{:?}", get("doc/error.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Builds that overlap on clones of one connection must not touch each other's attachment:
+    /// every result holds its own table, and no table of another file.
+    fn overlapping_builds(tag: &str, ext: &str, reader: &'static str, body: fn(usize) -> String) {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 40;
+        let dir = private_tmp(tag);
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck", "json"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let files: Vec<String> = (0..THREADS)
+            .map(|i| {
+                let f = dir.join(format!("f{i}.{ext}"));
+                fs::write(&f, body(i)).unwrap();
+                f.to_string_lossy().to_string()
+            })
+            .collect();
+        // Alone, a build has its table: a failure below is then the overlap.
+        let alone = build_doc(&db, reader, &files[0]).unwrap();
+        assert!(alone.files.keys().any(|k| k.starts_with("doc/table/")), "no table alone: {:?}", alone.files.keys().collect::<Vec<_>>());
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let hs: Vec<_> = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let db = db.try_clone().unwrap();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut bad = Vec::new();
+                    for r in 0..ROUNDS {
+                        barrier.wait();
+                        let c = build_doc(&db, reader, &f).unwrap();
+                        let tabs: Vec<String> = c.files.iter().filter(|(k, _)| k.starts_with("doc/table/")).map(|(_, v)| String::from_utf8_lossy(v).into_owned()).collect();
+                        let own = format!("tok{i}x");
+                        if tabs.is_empty() || tabs.iter().any(|t| !t.contains(&own) || t.matches("tok").count() != t.matches(&own).count()) {
+                            bad.push(format!("round {r} reader {i}: {tabs:?}"));
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        let bad: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{} of {} builds without their own table: {:?}", bad.len(), THREADS * ROUNDS, &bad[..bad.len().min(3)]);
+    }
+
+    #[test]
+    fn overlapping_markdown_builds_keep_their_own_tables() {
+        overlapping_builds("ovl-md", "md", "read_markdown_blocks", |i| format!("# T{i}\n\n[l](http://l{i})\n\n| a |\n|---|\n| tok{i}x |\n"));
+    }
+
+    #[test]
+    fn overlapping_rst_builds_keep_their_own_tables() {
+        overlapping_builds("ovl-rst", "rst", "read_rst_blocks", |i| format!("T{i}\n===\n\n+--------+\n| a      |\n+========+\n| tok{i}x |\n+--------+\n"));
+    }
+
+    /// When the link cannot be made, a glob name gets no ATTACH at all: never its own raw name.
+    #[test]
+    fn a_glob_name_whose_link_cannot_be_made_is_not_attached() {
+        let t = private_tmp("attach-fail");
+        let gone = t.join("gone*.md");
+        assert!(attach_name_in(&t, &gone.to_string_lossy()).is_none(), "no file to link to: no ATTACH");
+        fs::write(t.join("ok*.md"), "# A\n").unwrap();
+        let a = attach_name_in(&t, &t.join("ok*.md").to_string_lossy()).expect("a link for a file that exists");
+        assert!(!a.contains('*'), "{a}");
+        assert_eq!(fs::canonicalize(&a).unwrap(), fs::canonicalize(t.join("ok*.md")).unwrap());
+        assert_eq!(attach_name_in(&t, "plain.md").as_deref(), Some("plain.md"));
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    /// The direct queries return the rows of panduck's views, for a file with links, images,
+    /// front matter and a repeated link.
+    #[test]
+    fn markdown_direct_views_match_panduck() {
+        let dir = std::env::temp_dir().join(format!("dkf-md2-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("m.md");
+        fs::write(&f, "---\ntitle: Hello\nauthor: Me\n---\n\n# T\n\n[a](http://x \"t\") [b](y) ![im](i.png \"cap\") ![](j.png)\n\n## U\n\n[a](http://x)\n").unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let p = f.to_string_lossy().to_string();
+        db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(&p))).unwrap();
+        let w = format!("WITH b AS (SELECT * FROM read_markdown_blocks({})) ", lit(&p));
+        // Normalization for the SQL comparison: the first `b AS (...)` body (the file reader) is
+        // replaced by `B`, as it differs on purpose, and what comes before `WITH` (`CREATE VIEW`) is cut; then double quotes, parentheses, spaces
+        // and a trailing `;` are dropped and the text outside single quotes is lower-cased (DuckDB prints a view's
+        // SQL quoted and parenthesised); last, the views' extra `element_order` select item
+        // of links and images is dropped.
+        let norm = |sql: &str| -> String {
+            let sql = &sql[sql.find("WITH b AS (").expect("a `WITH b AS (` CTE")..];
+            let at = sql.find("b AS (").unwrap() + 5;
+            let mut depth = 0;
+            let mut end = at;
+            for (i, ch) in sql[at..].char_indices() {
+                depth += (ch == '(') as i32 - (ch == ')') as i32;
+                if depth == 0 {
+                    end = at + i;
+                    break;
+                }
+            }
+            let t = format!("{}(B){}", &sql[..at], &sql[end + 1..]);
+            // Text inside single quotes is kept as it is, case and spaces included. Dropped
+            // parentheses stay: a change of AND/OR grouping is hidden, and only the rows guard it.
+            let mut q = false;
+            let t: String = t
+                .chars()
+                .filter_map(|c| match c {
+                    '\'' => {
+                        q = !q;
+                        Some(c)
+                    }
+                    _ if q => Some(c),
+                    '"' | '(' | ')' | ';' => None,
+                    _ if c.is_whitespace() => None,
+                    _ => Some(c.to_ascii_lowercase()),
+                })
+                .collect();
+            t.replace(",element_orderfrom", "from")
+        };
+        for (name, view, direct) in [
+            ("links", "SELECT text, address, title FROM dkf_doc.links ORDER BY element_order", LINKS_DIRECT),
+            ("images", "SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order", IMAGES_DIRECT),
+            ("metadata", "SELECT key, value FROM dkf_doc.metadata", METADATA_DIRECT),
+        ] {
+            let a = query(&db, view).unwrap();
+            let b = query(&db, &format!("{w}{direct}")).unwrap();
+            assert_eq!(a, b, "{view}");
+            // Equal rows are not enough (metadata is empty), so the SQL itself must match the
+            // installed panduck view: a new panduck release that changes it fails here.
+            let vsql = query(&db, &format!("SELECT sql FROM duckdb_views() WHERE database_name = 'dkf_doc' AND view_name = '{name}'")).unwrap().1[0][0].clone().unwrap();
+            assert_eq!(
+                norm(&vsql),
+                norm(&format!("{w}{direct}")),
+                "{name}: the direct SQL no longer matches the installed panduck view; copy the new view body into the constant"
+            );
+        }
+        let n = query(&db, "SELECT count(*)::VARCHAR FROM dkf_doc.links").unwrap().1[0][0].clone();
+        assert_eq!(n.as_deref(), Some("3"));
+        let n = query(&db, "SELECT count(*)::VARCHAR FROM dkf_doc.images").unwrap().1[0][0].clone();
+        assert_eq!(n.as_deref(), Some("2"), "images must not be empty, or the comparison proves nothing");
+        // Today markdown returns front matter as one raw block and panduck finds no value rows
+        // in it, so metadata is empty on both sides. Stated here so a release that fills it is
+        // noticed: then extend this file's expected rows and check METADATA_DIRECT against them.
+        let n = query(&db, "SELECT count(*)::VARCHAR FROM dkf_doc.metadata").unwrap().1[0][0].clone();
+        assert_eq!(n.as_deref(), Some("0"), "metadata is no longer empty: the comparison now proves something; add an expected-rows assertion for the front matter and check METADATA_DIRECT against it");
     }
 
     /// D13 (spec 4.8): no kind folder may take a name reserved at a companion's top.

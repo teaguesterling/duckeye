@@ -6,9 +6,10 @@ on:
   pull_request:
     branches: [main]
 
-# prototypes/duckeyefs/test.sh T1 (golden hashes of the views) and T3. Only these two: T9 takes
-# about an hour. The golden hashes in tests/golden.tsv go stale when a change to the core, the
-# reader or duckeyefs moves a view, and no other job runs them. DuckDB is 2.0.1, as rust.yml.
+# The unit tests (`cargo test`), and prototypes/duckeyefs/test.sh T1 (golden hashes of the
+# views) and T3. Of test.sh only these two: T9 takes about an hour. The golden hashes in
+# tests/golden.tsv go stale when a change to the core, the reader or duckeyefs moves a view,
+# and no other job runs them. DuckDB is 2.0.1, as rust.yml.
 jobs:
   duckeyefs:
     runs-on: ubuntu-latest
@@ -48,6 +49,9 @@ jobs:
 
       - name: Build duckeyefs
         run: cargo build --release --manifest-path prototypes/duckeyefs/Cargo.toml
+
+      - name: cargo test duckeyefs
+        run: cargo test --release --manifest-path prototypes/duckeyefs/Cargo.toml
 
       - name: FUSE is available
         run: ls -l /dev/fuse && command -v fusermount3

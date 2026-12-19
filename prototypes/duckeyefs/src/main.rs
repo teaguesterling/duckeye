@@ -2728,8 +2728,46 @@ fn as_path(p: &str) -> Option<AsPath> {
     Some(AsPath::In(m.into(), rest.into()))
 }
 
+/// Test support: a build of `probe-*` counts the builds that run at once (by source root) and
+/// takes 100 ms; a build of `boom-*` panics.
+#[cfg(test)]
+static PROBE: std::sync::Mutex<BTreeMap<String, (usize, usize)>> = std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+struct ProbeGuard(Option<String>);
+
+#[cfg(test)]
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if let Some(k) = &self.0 {
+            PROBE.lock().unwrap().get_mut(k).unwrap().0 -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_probe(root: &Path, name: &str) -> ProbeGuard {
+    if name.starts_with("boom-") {
+        panic!("a build that panics, for a test");
+    }
+    if !name.starts_with("probe-") {
+        return ProbeGuard(None);
+    }
+    let k = root.to_string_lossy().to_string();
+    {
+        let mut m = PROBE.lock().unwrap();
+        let e = m.entry(k.clone()).or_default();
+        e.0 += 1;
+        e.1 = e.1.max(e.0);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    ProbeGuard(Some(k))
+}
+
 fn build_file(db: &Connection, cfg: &Cfg, root: &Path, rel: &Path, abs: &Path, md: &fs::Metadata) -> Option<Comp> {
     let name = rel.file_name()?.to_string_lossy().to_string();
+    #[cfg(test)]
+    let _probe = test_probe(root, &name);
     let pin = pin_of(root, rel);
     let p = abs.to_string_lossy().to_string();
     let Some(found) = model_for(root, rel) else {
@@ -4727,6 +4765,130 @@ mod tests {
         let after = loaded(&db);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(after, "false", "listing a database loaded the excel extension");
+    }
+
+    // ---- Folder builds (items 2 to 4 of the folder-parallel task) ----
+
+    fn test_core(src: &Path) -> std::sync::Arc<std::sync::Mutex<Core>> {
+        std::sync::Arc::new(std::sync::Mutex::new(make_core(src.to_path_buf(), &parse(&[]), false, PathBuf::new())))
+    }
+
+    fn probe_folder(root: &Path, dir: &str, n: usize) {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        for i in 0..n {
+            fs::write(root.join(dir).join(format!("probe-{i:02}.md")), format!("# T{i}\n\ntext {i}\n")).unwrap();
+        }
+    }
+
+    fn probe_max(root: &Path) -> usize {
+        PROBE.lock().unwrap().get(&root.to_string_lossy().to_string()).map_or(0, |e| e.1)
+    }
+
+    fn limit() -> usize {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+    }
+
+    /// The files of a folder build at the same time, not one after another.
+    #[test]
+    fn a_folder_builds_its_files_in_parallel() {
+        assert!(limit() >= 2, "this test needs two cores");
+        let root = private_tmp("par-folder");
+        probe_folder(&root, "d", 8);
+        let core = test_core(&root);
+        prebuild(&core, Path::new("d"));
+        assert_eq!(core.lock().unwrap().comps.len(), 8);
+        assert!(probe_max(&root) >= 2, "builds ran one at a time: at most {} at once", probe_max(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The limit holds for the whole server: many requests at once do not multiply it.
+    #[test]
+    fn many_requests_share_one_build_limit() {
+        let root = private_tmp("par-limit");
+        let n = limit() + 3;
+        for i in 0..n {
+            probe_folder(&root, &format!("d{i}"), 3);
+        }
+        let core = test_core(&root);
+        let hs: Vec<_> = (0..n)
+            .map(|i| {
+                let core = core.clone();
+                std::thread::spawn(move || prebuild(&core, Path::new(&format!("d{i}"))))
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert!(probe_max(&root) <= limit(), "{} builds at once, the limit is {}", probe_max(&root), limit());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A read of one file in a folder that is being built does not wait for the whole folder.
+    #[test]
+    fn a_one_file_read_does_not_wait_for_the_folder() {
+        let root = private_tmp("par-one");
+        probe_folder(&root, "big", 80);
+        let core = test_core(&root);
+        let t0 = Instant::now();
+        let c2 = core.clone();
+        let folder = std::thread::spawn(move || {
+            prebuild(&c2, Path::new("big"));
+            t0.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        prebuild(&core, Path::new("big/probe-79.md"));
+        let single = t0.elapsed();
+        let whole = folder.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(single < whole.mul_f64(0.75), "one file took {single:?}, the folder {whole:?}");
+    }
+
+    /// A build that panics leaves no `building` mark and gives an `error.txt`; other files build.
+    #[test]
+    fn a_build_that_panics_clears_its_mark() {
+        let root = private_tmp("par-panic");
+        fs::create_dir_all(root.join("d")).unwrap();
+        for n in ["probe-1.md", "boom-1.md", "probe-2.md"] {
+            fs::write(root.join("d").join(n), "# T\n").unwrap();
+        }
+        let core = test_core(&root);
+        let run = |core: &std::sync::Arc<std::sync::Mutex<Core>>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let c = core.clone();
+            std::thread::spawn(move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prebuild(&c, Path::new("d"))));
+                let _ = tx.send(r.is_ok());
+            });
+            rx.recv_timeout(Duration::from_secs(20))
+        };
+        assert_eq!(run(&core), Ok(true), "the request did not finish cleanly");
+        assert_eq!(run(&core), Ok(true), "a second request waited on a stuck mark");
+        let c = core.lock().unwrap();
+        assert!(c.building.is_empty(), "marks left: {:?}", c.building);
+        let err = c.comps.get(Path::new("d/boom-1.md")).and_then(|c| c.files.get("error.txt")).map(|b| String::from_utf8_lossy(b).to_string());
+        assert!(err.is_some_and(|e| !e.is_empty()), "no error.txt for the build that panicked");
+        assert!(c.comps.contains_key(Path::new("d/probe-1.md")) && c.comps.contains_key(Path::new("d/probe-2.md")));
+        drop(c);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A plain listing of a folder companion builds no file, and its names are those after a build.
+    #[test]
+    fn a_plain_listing_of_a_folder_companion_builds_nothing() {
+        let root = private_tmp("list-folder");
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/a.md"), "# A\n").unwrap();
+        fs::write(root.join("d/app.log"), "2026-12-01T10:00:00Z INFO server: started\n2026-12-01T10:00:05Z ERROR server: lost the database\n").unwrap();
+        let mut core = make_core(root.clone(), &parse(&[]), false, PathBuf::new());
+        let ino = core.ino(Node::View(PathBuf::from("d"), String::new()));
+        assert!(build_target(&core, ino, Op::List).is_none(), "a listing asks for a build");
+        let names = |c: &mut Core| c.do_readdir(ino).unwrap().into_iter().map(|e| e.2).collect::<Vec<_>>();
+        let plain = names(&mut core);
+        assert!(core.comps.is_empty(), "a listing built {:?}", core.comps.keys().collect::<Vec<_>>());
+        assert!(plain.contains(&"outline.tsv".to_string()) && plain.contains(&"log.tsv".to_string()), "{plain:?}");
+        assert!(core.ensure(Path::new("d")));
+        assert_eq!(names(&mut core), plain, "the names differ after a build");
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A TMPDIR that is a dangling link or a plain file still gives a cache: the same checks

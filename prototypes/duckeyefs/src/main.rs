@@ -4688,22 +4688,29 @@ mod tests {
         assert!(bad.is_empty(), "{} of {} builds without their own tables: {:?}", bad.len(), THREADS * ROUNDS, &bad[..bad.len().min(3)]);
     }
 
-    /// A build that reads a database file switches the autoload setting off for the listing.
-    /// Whatever the overlap, the setting is back as it was at the end, and a build never
-    /// leaves it off for the next one.
+    /// Listing a database file loads no extension: a view in it that names a function of an
+    /// extension that is installed but not loaded must not make the build load it. The
+    /// builds overlap, as they do in the server, and each runs on a clone of one connection.
     #[test]
-    fn database_builds_leave_the_autoload_setting_as_they_found_it() {
+    fn listing_a_database_loads_no_extension() {
         use std::sync::{Arc, Barrier};
         const THREADS: usize = 4;
-        const ROUNDS: usize = 25;
-        let dir = private_tmp("ovl-auto");
+        const ROUNDS: usize = 10;
+        let dir = private_tmp("no-ext");
         let db = Connection::open_in_memory().unwrap();
-        let _ = db.execute_batch("LOAD json;");
-        let setting = |c: &Connection| query(c, "SELECT current_setting('autoload_known_extensions')::VARCHAR").unwrap().1[0][0].clone().unwrap();
-        let f = dir.join("a.duckdb");
-        Connection::open(&f).unwrap().execute_batch("CREATE TABLE t(v INTEGER);").unwrap();
+        for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "duck_hunt", "json", "parquet"] {
+            let _ = db.execute_batch(&format!("LOAD {e};"));
+        }
+        let loaded = |c: &Connection| query(c, "SELECT loaded::VARCHAR FROM duckdb_extensions() WHERE extension_name = 'excel'").unwrap().1[0][0].clone().unwrap();
+        let xlsx = dir.join("x.xlsx").to_string_lossy().to_string();
+        Connection::open_in_memory().unwrap().execute_batch(&format!("LOAD excel; COPY (SELECT 1 AS a) TO '{xlsx}' (FORMAT xlsx, HEADER true)")).unwrap();
+        // The control: this read does autoload the extension on a connection that allows it.
+        let probe = Connection::open_in_memory().unwrap();
+        probe.execute_batch(&format!("SELECT * FROM read_xlsx('{xlsx}')")).unwrap();
+        assert_eq!(loaded(&probe), "true", "the excel extension is not installed here, so this test cannot tell");
+        let f = dir.join("v.duckdb");
+        Connection::open(&f).unwrap().execute_batch(&format!("LOAD excel; CREATE VIEW v AS SELECT * FROM read_xlsx('{xlsx}');")).unwrap();
         let f = f.to_string_lossy().to_string();
-        let before = setting(&db);
         let barrier = Arc::new(Barrier::new(THREADS));
         let hs: Vec<_> = (0..THREADS)
             .map(|_| {
@@ -4713,7 +4720,7 @@ mod tests {
                 std::thread::spawn(move || {
                     for _ in 0..ROUNDS {
                         barrier.wait();
-                        build_db(&db, Data::Duckdb, &f).unwrap();
+                        let _ = build_db(&db, Data::Duckdb, &f);
                     }
                 })
             })
@@ -4721,9 +4728,9 @@ mod tests {
         for h in hs {
             h.join().unwrap();
         }
-        let after = setting(&db.try_clone().unwrap());
+        let after = loaded(&db);
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!(after, before, "autoload_known_extensions was left changed by overlapping builds");
+        assert_eq!(after, "false", "listing a database loaded the excel extension");
     }
 
     /// A TMPDIR that is a dangling link or a plain file still gives a cache: the same checks

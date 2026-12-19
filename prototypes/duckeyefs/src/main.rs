@@ -1578,28 +1578,19 @@ fn ident(s: &str) -> String {
 /// extension autoloaded, so listing it runs nothing and reaches no network. Each table and
 /// view is a folder `data/SCHEMA/OBJECT/` with the views of a data file; `data/overview.md`
 /// lists the catalog. Table macros are listed only (executables come with catalog files).
-/// `autoload_known_extensions` is one setting of the whole database, shared by every clone of
-/// the connection, so builds that read a database file take turns: each one saves the setting,
-/// turns it off, and puts it back before the next one starts. Other builds do not wait.
-static AUTOLOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+/// The server turns `autoload_known_extensions` off once, in `open_db`, so no build changes it.
 fn build_db(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("data", path);
     let opts = if d == Data::Sqlite { "TYPE sqlite, READ_ONLY" } else { "READ_ONLY" };
     // A name of this build's own: a build detaches only what it attached.
     let an = format!("dkf_db{}", ATTACH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let turn = AUTOLOAD.lock().unwrap_or_else(|e| e.into_inner());
-    let (_, auto) = query(db, "SELECT current_setting('autoload_known_extensions')::VARCHAR").unwrap_or_default();
-    let auto = auto.first().and_then(|r| r[0].clone()).unwrap_or_else(|| "true".into());
-    let _ = db.execute_batch("SET autoload_known_extensions = false");
     let load = if d == Data::Sqlite {
         db.execute_batch("LOAD sqlite").map_err(|e| format!("reading a SQLite file needs the sqlite extension (INSTALL sqlite): {}", es(e)))
     } else {
         Ok(())
     };
     let res = load.and_then(|_| db.execute_batch(&format!("ATTACH {} AS {an} ({opts})", lit(path))).map_err(es)).and_then(|_| db_views(db, &mut c, d, &an));
-    let _ = db.execute_batch(&format!("DETACH DATABASE IF EXISTS {an}; SET autoload_known_extensions = {auto};"));
-    drop(turn);
+    let _ = db.execute_batch(&format!("DETACH DATABASE IF EXISTS {an}"));
     res?;
     c.attach = Some(opts.into());
     let rows = outline_rows(&c, &file_name(path));
@@ -3839,11 +3830,19 @@ fn detach(mnt: &Path, log: &Option<PathBuf>, what: &str) {
     }
 }
 
-fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
+/// The server's connection: the extensions loaded by name, then autoload off, so no read of a
+/// file or a database loads another extension or reaches the network.
+fn open_db() -> Connection {
     let db = Connection::open_in_memory().unwrap_or_else(|e| fail(&format!("duckdb: {e}")));
     for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "duck_hunt", "json", "parquet"] {
         let _ = db.execute_batch(&format!("LOAD {e};"));
     }
+    let _ = db.execute_batch("SET autoload_known_extensions = false");
+    db
+}
+
+fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
+    let db = open_db();
     let cli = std::env::var("DUCKEYEFS_CLI").unwrap_or_else(|_| "duckeye".into());
     let duckdb = std::env::var("DUCKEYEFS_DUCKDB").unwrap_or_else(|_| "duckdb".into());
     for (what, p) in [("duckeye", &cli), ("duckdb", &duckdb)] {
@@ -4697,10 +4696,7 @@ mod tests {
         const THREADS: usize = 4;
         const ROUNDS: usize = 10;
         let dir = private_tmp("no-ext");
-        let db = Connection::open_in_memory().unwrap();
-        for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "duck_hunt", "json", "parquet"] {
-            let _ = db.execute_batch(&format!("LOAD {e};"));
-        }
+        let db = open_db();
         let loaded = |c: &Connection| query(c, "SELECT loaded::VARCHAR FROM duckdb_extensions() WHERE extension_name = 'excel'").unwrap().1[0][0].clone().unwrap();
         let xlsx = dir.join("x.xlsx").to_string_lossy().to_string();
         Connection::open_in_memory().unwrap().execute_batch(&format!("LOAD excel; COPY (SELECT 1 AS a) TO '{xlsx}' (FORMAT xlsx, HEADER true)")).unwrap();

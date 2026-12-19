@@ -3469,6 +3469,29 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         }
     }
 
+    /// The names at the top of a folder's companion, with no file built. From the companion
+    /// when every file is already built; else from the files' models: `log.tsv` is there when
+    /// a file is a log (a log that builds with no entries would make it differ: not checked).
+    fn folder_list(&mut self, rel: &Path) -> Vec<(String, bool)> {
+        if self.stale(rel).is_empty() && self.ensure(rel) {
+            if let Some(c) = self.comps.get(rel) {
+                return c.children("");
+            }
+        }
+        let mut kids = Vec::new();
+        self.walk(rel, &mut kids);
+        let mut v = vec![("README.md".to_string(), false)];
+        if self.cfg.bin {
+            v.push(("bin".into(), true));
+        }
+        v.push(("dynamic".into(), true));
+        if kids.iter().any(|k| matches!(model_for(&self.src, k), Some(Ok(Model::Log)))) {
+            v.push(("log.tsv".into(), false));
+        }
+        v.push(("outline.tsv".into(), false));
+        v
+    }
+
     fn do_readdir(&mut self, ino: u64) -> Result<Vec<(u64, FileType, String)>, i32> {
         let n = self.node(ino).ok_or(libc::ENOENT)?;
         let mut entries: Vec<(Node, FileType, String)> = Vec::new();
@@ -3535,6 +3558,8 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
             Node::View(rel, p) => {
                 let list: Vec<(String, bool)> = if p.is_empty() && !self.cfg.show {
                     Vec::new()
+                } else if p.is_empty() && fs::metadata(self.abs(rel)).is_ok_and(|m| m.is_dir()) {
+                    self.folder_list(rel)
                 } else if let Some(q) = p.strip_prefix("dynamic/") {
                     let parts: Vec<&str> = q.split('/').collect();
                     match parse_terms(&parts) {
@@ -3645,16 +3670,82 @@ fn build_target(core: &Core, ino: u64, op: Op) -> Option<PathBuf> {
     match (core.node(ino)?, op) {
         (Node::View(rel, _), Op::Child) => Some(rel),
         (Node::View(rel, p), Op::Attr) if !p.is_empty() => Some(rel),
+        // A plain listing of a folder companion builds no file: see `folder_list`.
+        (Node::View(rel, p), Op::List) if p.is_empty() && fs::metadata(core.abs(&rel)).is_ok_and(|m| m.is_dir()) => None,
         (Node::View(rel, p), Op::List) if !p.is_empty() || core.cfg.show => Some(rel),
         _ => None,
     }
 }
 
-/// Build what `rel` needs without the lock. Two threads never build the same file at once.
+/// How many builds run at once in the whole server. A request that wants a build takes a
+/// place in line, so a read of one file waits for the builds ahead of it, not for a folder.
+struct Slots {
+    /// Places in use, the next ticket, the ticket that goes next.
+    m: std::sync::Mutex<(usize, u64, u64)>,
+    cv: std::sync::Condvar,
+}
+
+static SLOTS: Slots = Slots { m: std::sync::Mutex::new((0, 0, 0)), cv: std::sync::Condvar::new() };
+
+fn build_limit() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(8))
+}
+
+struct Place;
+
+impl Place {
+    fn take() -> Place {
+        let mut m = SLOTS.m.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = m.1;
+        m.1 += 1;
+        while ticket != m.2 || m.0 >= build_limit() {
+            m = SLOTS.cv.wait(m).unwrap_or_else(|e| e.into_inner());
+        }
+        m.0 += 1;
+        m.2 += 1;
+        SLOTS.cv.notify_all();
+        Place
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        SLOTS.m.lock().unwrap_or_else(|e| e.into_inner()).0 -= 1;
+        SLOTS.cv.notify_all();
+    }
+}
+
+/// The `building` mark of one file: it goes away on every path, a panic too.
+struct Mark<'a> {
+    core: &'a std::sync::Mutex<Core>,
+    f: &'a Path,
+}
+
+impl Drop for Mark<'_> {
+    fn drop(&mut self) {
+        self.core.lock().unwrap_or_else(|e| e.into_inner()).building.remove(self.f);
+    }
+}
+
+/// A companion that only says the build failed, for a build that could not run or panicked.
+fn failed_comp(root: &Path, rel: &Path, abs: &Path, md: &fs::Metadata, why: &str) -> Comp {
+    let name = rel.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut c = Comp::new("none", &abs.to_string_lossy());
+    c.files.insert("error.txt".into(), format!("{why}\n").into_bytes());
+    c.files.insert("README.md".into(), format!("# .@/{name}/\n\nduckeye could not read this file: see error.txt.\n").into_bytes());
+    c.stamp = stamp_of(md);
+    c.pin = pin_of(root, rel);
+    c
+}
+
+/// Build what `rel` needs without the lock: the stale files, on a few threads, each with a
+/// connection of its own. A thread takes a file only when it starts it, and a file that
+/// another thread builds is waited for, so no file is built twice.
 fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
     loop {
-        let (todo, db, cfg, src) = {
-            let mut c = core.lock().unwrap();
+        let (todo, dbs, cfg, src) = {
+            let c = core.lock().unwrap();
             let stale = c.stale(rel);
             if stale.is_empty() {
                 return;
@@ -3664,22 +3755,39 @@ fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let todo: Vec<PathBuf> = stale.into_iter().filter(|f| !c.building.contains(f)).collect();
-            for f in &todo {
-                c.building.insert(f.clone());
-            }
-            let Ok(db) = c.db.try_clone() else { return };
-            (todo, db, c.cfg.clone(), c.src.clone())
+            let dbs: Vec<Option<Connection>> = (0..stale.len().min(build_limit())).map(|_| c.db.try_clone().ok()).collect();
+            (stale, dbs, c.cfg.clone(), c.src.clone())
         };
-        for f in todo {
-            let abs = src.join(&f);
-            let built = fs::metadata(&abs).ok().and_then(|md| build_file(&db, &cfg, &src, &f, &abs, &md));
-            let mut c = core.lock().unwrap();
-            c.building.remove(&f);
-            if let Some(comp) = built {
-                c.insert(f, comp);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (todo, cfg, src, next) = (&todo, &cfg, &src, &next);
+        std::thread::scope(|s| {
+            for db in dbs {
+                s.spawn(move || loop {
+                    let Some(f) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                    let _place = Place::take();
+                    let abs = src.join(f);
+                    let Ok(md) = fs::metadata(&abs) else { continue };
+                    {
+                        let mut c = core.lock().unwrap();
+                        if c.building.contains(f) || c.fresh(f, &md) {
+                            continue;
+                        }
+                        c.building.insert(f.clone());
+                    }
+                    let _mark = Mark { core, f };
+                    let built = match &db {
+                        Some(db) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_file(db, cfg, src, f, &abs, &md))).unwrap_or_else(|_| {
+                            log_line(cfg, &format!("error in {}: the build panicked", f.display()));
+                            Some(failed_comp(src, f, &abs, &md, "the build failed with an internal error"))
+                        }),
+                        None => Some(failed_comp(src, f, &abs, &md, "no database connection was free for this build")),
+                    };
+                    if let Some(comp) = built {
+                        core.lock().unwrap().insert(f.clone(), comp);
+                    }
+                });
             }
-        }
+        });
     }
 }
 

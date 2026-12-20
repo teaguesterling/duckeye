@@ -3677,24 +3677,35 @@ fn build_target(core: &Core, ino: u64, op: Op) -> Option<PathBuf> {
     }
 }
 
-/// How many builds run at once in the whole server. A request that wants a build takes a
-/// place in line, so a read of one file waits for the builds ahead of it, not for a folder.
+/// How many builds run at once in the whole server. A folder build takes a place in line.
+/// A read of one file uses the one spare place that no folder build takes, so it waits for
+/// no folder: the server runs at most one build above the limit.
 struct Slots {
-    /// Places in use, the next ticket, the ticket that goes next.
-    m: std::sync::Mutex<(usize, u64, u64)>,
+    /// Places in use, the next ticket, the ticket that goes next, the spare place in use.
+    m: std::sync::Mutex<(usize, u64, u64, bool)>,
     cv: std::sync::Condvar,
 }
 
-static SLOTS: Slots = Slots { m: std::sync::Mutex::new((0, 0, 0)), cv: std::sync::Condvar::new() };
+static SLOTS: Slots = Slots { m: std::sync::Mutex::new((0, 0, 0, false)), cv: std::sync::Condvar::new() };
 
 fn build_limit() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(8))
 }
 
-struct Place;
+struct Place(bool);
 
 impl Place {
+    /// The spare place, for a read of one file.
+    fn take_spare() -> Place {
+        let mut m = SLOTS.m.lock().unwrap_or_else(|e| e.into_inner());
+        while m.3 {
+            m = SLOTS.cv.wait(m).unwrap_or_else(|e| e.into_inner());
+        }
+        m.3 = true;
+        Place(true)
+    }
+
     fn take() -> Place {
         let mut m = SLOTS.m.lock().unwrap_or_else(|e| e.into_inner());
         let ticket = m.1;
@@ -3705,13 +3716,18 @@ impl Place {
         m.0 += 1;
         m.2 += 1;
         SLOTS.cv.notify_all();
-        Place
+        Place(false)
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        SLOTS.m.lock().unwrap_or_else(|e| e.into_inner()).0 -= 1;
+        let mut m = SLOTS.m.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0 {
+            m.3 = false;
+        } else {
+            m.0 -= 1;
+        }
         SLOTS.cv.notify_all();
     }
 }
@@ -3744,7 +3760,7 @@ fn failed_comp(root: &Path, rel: &Path, abs: &Path, md: &fs::Metadata, why: &str
 /// another thread builds is waited for, so no file is built twice.
 fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
     loop {
-        let (todo, dbs, cfg, src) = {
+        let (todo, dbs, cfg, src, one) = {
             let c = core.lock().unwrap();
             let stale = c.stale(rel);
             if stale.is_empty() {
@@ -3756,7 +3772,8 @@ fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
                 continue;
             }
             let dbs: Vec<Option<Connection>> = (0..stale.len().min(build_limit())).map(|_| c.db.try_clone().ok()).collect();
-            (stale, dbs, c.cfg.clone(), c.src.clone())
+            let one = !c.abs(rel).is_dir();
+            (stale, dbs, c.cfg.clone(), c.src.clone(), one)
         };
         let next = std::sync::atomic::AtomicUsize::new(0);
         let (todo, cfg, src, next) = (&todo, &cfg, &src, &next);
@@ -3764,7 +3781,7 @@ fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
             for db in dbs {
                 s.spawn(move || loop {
                     let Some(f) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
-                    let _place = Place::take();
+                    let _place = if one { Place::take_spare() } else { Place::take() };
                     let abs = src.join(f);
                     let Ok(md) = fs::metadata(&abs) else { continue };
                     {
@@ -3983,7 +4000,7 @@ fn open_db() -> Connection {
     for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "duck_hunt", "json", "parquet"] {
         let _ = db.execute_batch(&format!("LOAD {e};"));
     }
-    let _ = db.execute_batch("SET autoload_known_extensions = false");
+    db.execute_batch("SET autoload_known_extensions = false").unwrap_or_else(|e| fail(&format!("duckdb: autoload could not be turned off: {e}")));
     db
 }
 

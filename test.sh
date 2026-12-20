@@ -4267,6 +4267,23 @@ _run $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/n.ipynb"
 _run $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/bad.docx"
 [[ $_rc != 0 && $_err == *bad.docx* && $_out == *a.md* ]] && { pass=$((pass+1)); echo '  ok   #118: a FILE that fails in a list exits non-zero and is named'; } ||
   { fail=$((fail+1)); printf '  FAIL #118: failing FILE in a list (rc %s, err %q)\n' "$_rc" "${_err:0:160}"; }
+# #119, #120: a quoted glob gives the same rows as the list the shell would make of it.
+mkdir -p "$MF/dx" "$MF/mix"
+if command -v pandoc >/dev/null; then
+  pandoc "$MF/a.md" -o "$MF/dx/x.docx" 2>/dev/null; pandoc "$MF/b.md" -o "$MF/dx/y.docx" 2>/dev/null
+  cp "$MF/dx/x.docx" "$MF/mix/x.docx"
+fi
+cp "$MF/a.md" "$MF/mix/a.md"; cp "$MF/n.ipynb" "$MF/mix/n.ipynb"
+# globeq NAME DIR GLOB: -d on the quoted GLOB and on the unquoted one print the same, non-empty rows.
+globeq() { local n=$1 d=$2 g=$3
+  _run bash -c "cd '$d' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path '$g'"; local q=$_out qe=$_err qr=$_rc
+  _run bash -c "cd '$d' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path $g"
+  if [[ $qr == 0 && -n $q && $q == "$_out" && $(wc -l <<<"$q") -gt 2 ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (quoted rc %s, err %q; list rc %s)\n' "$n" "$qr" "${qe:0:120}" "$_rc"; fi; }
+if [[ -f $MF/dx/x.docx ]]; then
+  globeq '#119: a quoted DOCX glob gives the rows of the list' "$MF/dx" '*.docx'
+  globeq '#120: a quoted glob with no extension gives the rows of the list' "$MF/mix" '*'
+else skipping '#119/#120: DOCX globs' 'needs pandoc'; fi
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

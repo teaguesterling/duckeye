@@ -2177,8 +2177,24 @@ elif [[ $# == 1 && ! -e $f && $f == *[\*\?\[]* && $f != *://* ]]; then
   # link) would be dropped without a word. Then the glob is expanded here and run as a FILE
   # list, which names it and exits 66. A glob whose matches all read goes to DuckDB as before.
   shopt -s globstar nullglob; _g=($f); shopt -u globstar nullglob
+  # The readers take a glob for markdown and html only. A glob with no extension of its own
+  # ('d/*'), or one that matches a panduck format (docx, ipynb, ...), would reach DuckDB as a
+  # table name or a file called '*.docx' (#119, #120): it is expanded here and run as a FILE
+  # list, so each match is read by its own format.
+  _ex=; _gb=${f##*/}
+  [[ $_gb != *.[A-Za-z0-9]* || ${_gb##*.} == *[\*\?\[]* ]] && _ex=1
   for _x in "${_g[@]}"; do
-    if [[ ! -r $_x && ! -d $_x ]]; then
+    case ${_x,,} in *.docx|*.odt|*.epub|*.org|*.tex|*.rtf|*.textile|*.mediawiki|*.ipynb|*.rst) _ex=1 ;; esac
+  done
+  if [[ -n $_ex ]] && (( ${#_g[@]} )); then
+    _fl=(); for _y in "${_g[@]}"; do [[ -d $_y && ! -L $_y ]] || _fl+=("$_y"); done
+    if (( ${#_fl[@]} )); then
+      for _j in "${!orig_args[@]}"; do [[ ${orig_args[_j]} == "$f" ]] && unset 'orig_args[_j]'; done
+      orig_args=("${orig_args[@]}"); set -- "${_fl[@]}"; _lone=1
+    fi
+  fi
+  for _x in "${_g[@]}"; do
+    if [[ -z $_ex && ! -r $_x && ! -d $_x ]]; then
       # A directory the glob matched is skipped, as a readable glob skips it; a lone
       # unreadable match still takes the FILE-list route below, so it is named too.
       _fl=(); for _y in "${_g[@]}"; do [[ -d $_y && ! -L $_y ]] || _fl+=("$_y"); done

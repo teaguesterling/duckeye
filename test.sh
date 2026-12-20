@@ -4158,35 +4158,6 @@ _run $DUCKEYE -n "$TMP/n.txt"
 dies_with '-n -S with no match says so' 'no section matching' $DUCKEYE -n -S nope "$nmd"
 refuses64 '-n -s on a document is not built yet' 'not built yet' $DUCKEYE -n -s 1 "$nmd"
 
-# --help names the call selectors (#123): a function that calls NAME, with a file glob.
-has '--help names :calls'  ':calls(' bash -c "$DUCKEYE --help"
-has '--help names :has'    ':has(.call#' bash -c "$DUCKEYE --help"
-CG=$TMP/callglob; mkdir -p "$CG"
-printf 'package a\n\nfunc Run() {\n\tEmitEvent("a")\n}\n\nfunc EmitEvent(s string) {}\n' >"$CG/a.go"
-cp "$CG/a.go" "$CG/b.go"
-# The :calls example line in --help runs as printed, with its 'app/*.go' pointed at the fixtures.
-_ex=$(bash -c "$DUCKEYE --help" 2>/dev/null | grep -m1 -o "duckeye -d [^#]*:calls([A-Za-z]*)[^#]*app/[*]\.go'")
-_ex=${_ex/duckeye/${DUCKEYE/#.\//$PWD/}}; _ex=${_ex/app\//$CG/}
-same '--help :calls example runs on a glob and returns rows' 2 "bash -c \"$_ex\" | grep -c Run"
-
-# -d on documents has a section column (#124): the nearest heading above the row, at any
-# level; NULL above the first heading. A heading row carries its own title.
-SC=$TMP/sec; mkdir -p "$SC"
-printf '# A\n\n```sh\nrebuild(x)\n```\n\n## B\n\npara b\n' >"$SC/a.md"
-printf 'pre\n\n# Z\n\nzed\n\n## Y\n\n### X\n\ndeep\n\n## W\n\nback\n' >"$SC/b.md"
-same 'section: code and paragraph rows carry the heading above them' $'code,A\nparagraph,B' \
-    "$DUCKEYE -d -t csv -c element_type,section -w \"element_type IN ('code','paragraph')\" '$SC/a.md'  | tail -n +2"
-same 'section: a row above the first heading is NULL' 1 \
-    "$DUCKEYE -d -t csv -c element_type -w 'section IS NULL' '$SC/b.md' | tail -n +2 | wc -l"
-same 'section: a row under an h3 inside an h2 gets the h3 text' 'deep,X' \
-    "$DUCKEYE -d -t csv -c content,section -w \"content = 'deep'\" '$SC/b.md' | tail -n +2"
-same 'section: the next h2 after an h3 resets it' 'back,W' \
-    "$DUCKEYE -d -t csv -c content,section -w \"content = 'back'\" '$SC/b.md' | tail -n +2"
-same 'section: a glob has section per file, beside file_path' $'a.md,B\nb.md,W' \
-    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/*.md' | tail -n +2 | sed 's#.*/##'"
-same 'section: a FILE list gives the same per-file sections' $'a.md,B\nb.md,W' \
-    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/a.md' '$SC/b.md' | tail -n +2 | sed 's#.*/##'"
-
 # Many files in one call. Agents looped one process per file (suite-bench run 1: 118
 # calls over 59 files), because -d and -Q took a glob but refused a list, -T --tsv and
 # -f log --tsv took a list but refused a glob, and -d gave rows with no file column.
@@ -4279,6 +4250,35 @@ has 'many: --help head shows a file list' "duckeye -d a.md b.md"       bash -c "
 has 'many: --help head shows #name'       "heading#Intro"               bash -c "$DUCKEYE --help | head -40"
 # (d) --help says one piped row is one line.
 has 'many: --help says | wc -l counts rows' 'counts rows' bash -c "$DUCKEYE --help | head -40"
+
+# --help names the call selectors (#123): a function that calls NAME, with a file glob.
+has '--help names :calls'  ':calls(' bash -c "$DUCKEYE --help"
+has '--help names :has'    ':has(.call#' bash -c "$DUCKEYE --help"
+CG=$TMP/callglob; mkdir -p "$CG"
+printf 'package a\n\nfunc Run() {\n\tEmitEvent("a")\n}\n\nfunc EmitEvent(s string) {}\n' >"$CG/a.go"
+cp "$CG/a.go" "$CG/b.go"
+# The :calls example line in --help runs as printed, with its 'app/*.go' pointed at the fixtures.
+_ex=$(bash -c "$DUCKEYE --help" 2>/dev/null | grep -m1 -o "duckeye -d [^#]*:calls([A-Za-z]*)[^#]*app/[*]\.go'")
+_ex=${_ex/duckeye/${DUCKEYE/#.\//$PWD/}}; _ex=${_ex/app\//$CG/}
+same '--help :calls example runs on a glob and returns rows' 2 "bash -c \"$_ex\" | grep -c Run"
+
+# -d on documents has a section column (#124): the nearest heading above the row, at any
+# level; NULL above the first heading. A heading row carries its own title.
+SC=$TMP/sec; mkdir -p "$SC"
+printf '# A\n\n```sh\nrebuild(x)\n```\n\n## B\n\npara b\n' >"$SC/a.md"
+printf 'pre\n\n# Z\n\nzed\n\n## Y\n\n### X\n\ndeep\n\n## W\n\nback\n' >"$SC/b.md"
+same 'section: code and paragraph rows carry the heading above them' $'code,A\nparagraph,B' \
+    "$DUCKEYE -d -t csv -c element_type,section -w \"element_type IN ('code','paragraph')\" '$SC/a.md'  | tail -n +2"
+same 'section: a row above the first heading is NULL' 1 \
+    "$DUCKEYE -d -t csv -c element_type -w 'section IS NULL' '$SC/b.md' | tail -n +2 | wc -l"
+same 'section: a row under an h3 inside an h2 gets the h3 text' 'deep,X' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'deep'\" '$SC/b.md' | tail -n +2"
+same 'section: the next h2 after an h3 resets it' 'back,W' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'back'\" '$SC/b.md' | tail -n +2"
+same 'section: a glob has section per file, beside file_path' $'a.md,B\nb.md,W' \
+    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/*.md' | tail -n +2 | sed 's#.*/##'"
+same 'section: a FILE list gives the same per-file sections' $'a.md,B\nb.md,W' \
+    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/a.md' '$SC/b.md' | tail -n +2 | sed 's#.*/##'"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

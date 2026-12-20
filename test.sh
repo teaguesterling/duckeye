@@ -4251,6 +4251,23 @@ has 'many: --help head shows #name'       "heading#Intro"               bash -c 
 # (d) --help says one piped row is one line.
 has 'many: --help says | wc -l counts rows' 'counts rows' bash -c "$DUCKEYE --help | head -40"
 
+# Many FILEs, read bugs #118-#122 (suite-usefulness findings on 91a99ca).
+MF=$TMP/mf; mkdir -p "$MF"
+printf '# One\n\nalpha\n\n```py\nx = 1\n```\n' >"$MF/a.md"
+printf '# Two\n\nbeta\n' >"$MF/b.md"
+printf '{"cells":[{"cell_type":"markdown","metadata":{},"source":["# Note\\n","gamma"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}' >"$MF/n.ipynb"
+printf "not a zip" >"$MF/bad.docx"
+# #118: a notebook in a FILE list keeps its rows, with file_path like the other formats.
+same '#118: a notebook in a FILE list has file_path, 2 distinct files' 2 \
+    "$DUCKEYE -d -t csv -c file_path '$MF/a.md' '$MF/n.ipynb' 2>/dev/null | tail -n +2 | sort -u | wc -l"
+_run $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/n.ipynb"
+[[ $_rc == 0 && -z $_err ]] && { pass=$((pass+1)); echo '  ok   #118: a notebook in a FILE list prints nothing on stderr'; } ||
+  { fail=$((fail+1)); printf '  FAIL #118: notebook in a list (rc %s, err %q)\n' "$_rc" "${_err:0:120}"; }
+# #118: a FILE that fails inside a read of many makes the run exit non-zero and is named.
+_run $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/bad.docx"
+[[ $_rc != 0 && $_err == *bad.docx* && $_out == *a.md* ]] && { pass=$((pass+1)); echo '  ok   #118: a FILE that fails in a list exits non-zero and is named'; } ||
+  { fail=$((fail+1)); printf '  FAIL #118: failing FILE in a list (rc %s, err %q)\n' "$_rc" "${_err:0:160}"; }
+
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then
   printf ', %d known-broken upstream' "$known"

@@ -2199,23 +2199,31 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
   _hdr=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
     [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == csv || ${keep[_j+1]} == tsv ]] && _hdr=1
   done
-  _first=1
+  _first=1; many_fail=; _ef=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX")
   for _a in "$@"; do
     [[ $_a == -?* ]] && _a=./$_a   # a name that starts with - is a file, never an option
     if [[ $_a != *://* && $_a != - && ! -r $_a ]]; then
       printf 'duckeye: cannot read %s\n' "$_a" >&2; many_miss=1; continue
     fi
     if [[ -n $_hdr && -z $_first ]]; then
-      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" | tail -n +2; _r=${PIPESTATUS[0]}
+      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef" | tail -n +2; _r=${PIPESTATUS[0]}
     else
-      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a"; _r=$?
+      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"; _r=$?
     fi
+    cat "$_ef" >&2
     _first=
-    if (( _r == 0 )); then many_hit=1
+    # A child exits 1 for "no match", and also when DuckDB itself fails on its FILE. A DuckDB
+    # error line (Binder Error:, IO Error:, ...) on stderr tells the two apart: that FILE is
+    # named and the run exits non-zero, so a lost FILE is never a quiet success (#118).
+    if (( _r == 1 )) && grep -qE '^[A-Z][A-Za-z]+ Error: ' "$_ef"; then
+      printf 'duckeye: %s failed\n' "$_a" >&2; many_fail=1
+    elif (( _r == 0 )); then many_hit=1
     elif (( _r != 1 )); then many_rc=$_r; fi
   done
   [[ -n $many_hit && $many_rc == 1 ]] && many_rc=0
   [[ -n $many_miss ]] && many_rc=66
+  rm -f "$_ef"
+  [[ -n $many_fail ]] && many_rc=70
   exit "$many_rc"
 fi
 
@@ -3325,7 +3333,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
   # panduck's readers (docx, odt, epub, ...) have no filename option, so a glob of those
   # has no column; a FILE list does, from the literal name.
   if [[ $mode == raw && -z ${selector:-}${as_data}${extract_kind}${find_query} && -z $fmt ]]; then
-    if [[ -n ${DUCKEYE_FILE_COLUMN:-} && $from == read_*_blocks\(* || -n ${DUCKEYE_FILE_COLUMN:-} && $from == "$md_reader" ]]; then
+    if [[ -n ${DUCKEYE_FILE_COLUMN:-} && ( $from == read_*_blocks\(* || $from == read_panduck_doc\(* || $from == doc_reader\(* || $from == "$md_reader" ) ]]; then
       from="(SELECT '$src' AS file_path, * FROM $from)"
     elif [[ $f == *[\*\?\[]* && ! -e $f ]]; then
       case $from in

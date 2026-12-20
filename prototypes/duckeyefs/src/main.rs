@@ -4987,6 +4987,27 @@ mod tests {
         assert!(done.is_ok(), "a one-file read waited behind folder builds");
     }
 
+    /// Reads of different files build at the same time when the server is idle.
+    #[test]
+    fn one_file_reads_of_different_files_build_together() {
+        assert!(limit() >= 2, "this test needs two cores");
+        let root = private_tmp("par-readers");
+        probe_folder(&root, "d", 6);
+        let core = test_core(&root);
+        let hs: Vec<_> = (0..4)
+            .map(|i| {
+                let core = core.clone();
+                std::thread::spawn(move || prebuild(&core, Path::new(&format!("d/probe-{i:02}.md"))))
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let max = probe_max(&root);
+        let _ = fs::remove_dir_all(&root);
+        assert!(max >= 2, "one-file reads built one at a time: at most {max} at once");
+    }
+
     /// A folder build ends while one-file reads keep coming.
     #[test]
     fn a_folder_build_ends_under_one_file_reads() {

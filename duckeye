@@ -667,7 +667,11 @@ Options:
   -s, --search TEXT      print only the innermost sections whose text contains
                          TEXT, headings and code blocks included
   -Q, --select SEL       query by CSS selector. Code: .func, .class#Name,
-                         .func:async. Documents: heading, li, h2, code[language=sh],
+                         .func:async, .func:calls(NAME) (functions that call NAME) and
+                         .func:has(.call#NAME), on a file glob too:
+                         duckeye -d -c file_path,name -Q '.func:calls(EmitEvent)' 'app/*.go'
+                         NAME is a bare name, not a glob.
+                         Documents: heading, li, h2, code[language=sh],
                          list > list_item -- HTML type names are accepted as aliases
                          YAML and JSON: #key picks a key, e.g. #strength (a bare word matches nothing) --
                          each match prints its own key and value.

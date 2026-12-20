@@ -4158,6 +4158,17 @@ _run $DUCKEYE -n "$TMP/n.txt"
 dies_with '-n -S with no match says so' 'no section matching' $DUCKEYE -n -S nope "$nmd"
 refuses64 '-n -s on a document is not built yet' 'not built yet' $DUCKEYE -n -s 1 "$nmd"
 
+# --help names the call selectors (#123): a function that calls NAME, with a file glob.
+has '--help names :calls'  ':calls(' bash -c "$DUCKEYE --help"
+has '--help names :has'    ':has(.call#' bash -c "$DUCKEYE --help"
+CG=$TMP/callglob; mkdir -p "$CG"
+printf 'package a\n\nfunc Run() {\n\tEmitEvent("a")\n}\n\nfunc EmitEvent(s string) {}\n' >"$CG/a.go"
+cp "$CG/a.go" "$CG/b.go"
+# The :calls example line in --help runs as printed, with its 'app/*.go' pointed at the fixtures.
+_ex=$(bash -c "$DUCKEYE --help" 2>/dev/null | grep -m1 -o "duckeye -d [^#]*:calls([A-Za-z]*)[^#]*app/[*]\.go'")
+_ex=${_ex/duckeye/${DUCKEYE/#.\//$PWD/}}; _ex=${_ex/app\//$CG/}
+same '--help :calls example runs on a glob and returns rows' 2 "bash -c \"$_ex\" | grep -c Run"
+
 # Many files in one call. Agents looped one process per file (suite-bench run 1: 118
 # calls over 59 files), because -d and -Q took a glob but refused a list, -T --tsv and
 # -f log --tsv took a list but refused a glob, and -d gave rows with no file column.

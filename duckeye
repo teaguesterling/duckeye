@@ -2183,6 +2183,9 @@ elif [[ $# == 1 && ! -e $f && $f == *[\*\?\[]* && $f != *://* ]]; then
   # list, so each match is read by its own format.
   _ex=; _gb=${f##*/}
   [[ $_gb != *.[A-Za-z0-9]* || ${_gb##*.} == *[\*\?\[]* ]] && _ex=1
+  # -d -Q / -E / -x over a glob of documents: the one-glob read has no file_path column (#121).
+  [[ $mode == raw && -n ${selector:-}${as_data:-}${extract_kind:-}${find_query:-} ]] &&
+    case ${_gb,,} in *.md|*.markdown|*.html|*.htm) _ex=1 ;; esac
   for _x in "${_g[@]}"; do
     case ${_x,,} in *.docx|*.odt|*.epub|*.org|*.tex|*.rtf|*.textile|*.mediawiki|*.ipynb|*.rst) _ex=1 ;; esac
   done
@@ -3486,6 +3489,8 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
        Pick one, e.g. -E table:1" 1
     else
       from="(SELECT unnest(b) FROM __duckeye_m ORDER BY ord)"
+      # Over many FILEs the matched blocks say which FILE they came from, as -d does (#121).
+      [[ -n ${DUCKEYE_FILE_COLUMN:-} && $mode == raw ]] && from="(SELECT '$src' AS file_path, * FROM $from)"
     fi
   elif [[ -n $as_data ]]; then
     die "-x and -E select blocks of a document, and $f is read as data, not as a document" 64

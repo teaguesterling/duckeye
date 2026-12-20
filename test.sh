@@ -4284,6 +4284,13 @@ if [[ -f $MF/dx/x.docx ]]; then
   globeq '#119: a quoted DOCX glob gives the rows of the list' "$MF/dx" '*.docx'
   globeq '#120: a quoted glob with no extension gives the rows of the list' "$MF/mix" '*'
 else skipping '#119/#120: DOCX globs' 'needs pandoc'; fi
+# #121: -d -Q over many document FILEs keeps file_path (only a.md holds a code block).
+_run $DUCKEYE -d -t csv -c file_path -Q code "$MF/a.md" "$MF/b.md"
+[[ $_rc == 0 && $_out == *a.md* && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #121: -d -Q over a FILE list has file_path'; } ||
+  { fail=$((fail+1)); printf '  FAIL #121: -d -Q over a list (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:120}"; }
+_run bash -c "cd '$MF' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path -Q code '*.md'"
+[[ $_rc == 0 && $_out == *a.md* && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #121: -d -Q over a quoted glob has file_path'; } ||
+  { fail=$((fail+1)); printf '  FAIL #121: -d -Q over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:120}"; }
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

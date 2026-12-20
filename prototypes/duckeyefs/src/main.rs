@@ -4951,6 +4951,60 @@ mod tests {
         assert!(single < whole.mul_f64(0.75), "one file took {single:?}, the folder {whole:?}");
     }
 
+    /// A read of one file does not wait for a place: it finishes while folder builds hold every one.
+    #[test]
+    fn a_one_file_read_needs_no_folder_place() {
+        let root = private_tmp("par-reserve");
+        probe_folder(&root, "d", 1);
+        let core = test_core(&root);
+        let held: Vec<Place> = (0..limit()).map(|_| Place::take()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = core.clone();
+        std::thread::spawn(move || {
+            prebuild(&c, Path::new("d/probe-00.md"));
+            let _ = tx.send(());
+        });
+        let done = rx.recv_timeout(Duration::from_secs(20));
+        drop(held);
+        let _ = fs::remove_dir_all(&root);
+        assert!(done.is_ok(), "a one-file read waited behind folder builds");
+    }
+
+    /// A folder build ends while one-file reads keep coming.
+    #[test]
+    fn a_folder_build_ends_under_one_file_reads() {
+        let root = private_tmp("par-flow");
+        probe_folder(&root, "big", 40);
+        probe_folder(&root, "solo", 400);
+        let core = test_core(&root);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|k| {
+                let (core, stop) = (core.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut i = k;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) && i < 400 {
+                        prebuild(&core, Path::new(&format!("solo/probe-{i:02}.md")));
+                        i += 4;
+                    }
+                })
+            })
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = core.clone();
+        std::thread::spawn(move || {
+            prebuild(&c, Path::new("big"));
+            let _ = tx.send(());
+        });
+        let done = rx.recv_timeout(Duration::from_secs(60));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
+        assert!(done.is_ok(), "a folder build did not end under one-file reads");
+    }
+
     /// A build that panics leaves no `building` mark and gives an `error.txt`; other files build.
     #[test]
     fn a_build_that_panics_clears_its_mark() {

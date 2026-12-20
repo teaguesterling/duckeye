@@ -3678,8 +3678,8 @@ fn build_target(core: &Core, ino: u64, op: Op) -> Option<PathBuf> {
 }
 
 /// How many builds run at once in the whole server. A folder build takes a place in line.
-/// A read of one file uses the one spare place that no folder build takes, so it waits for
-/// no folder: the server runs at most one build above the limit.
+/// A read of one file takes a free place when no folder build waits, else the one spare place
+/// that no folder build takes, so it waits for no folder: the server runs at most one build above the limit.
 struct Slots {
     /// Places in use, the next ticket, the ticket that goes next, the spare place in use.
     m: std::sync::Mutex<(usize, u64, u64, bool)>,
@@ -3696,14 +3696,21 @@ fn build_limit() -> usize {
 struct Place(bool);
 
 impl Place {
-    /// The spare place, for a read of one file.
-    fn take_spare() -> Place {
+    /// A read of one file: an ordinary place when one is free and no folder build waits for
+    /// one, else the spare place, else the first of the two to be free.
+    fn take_one() -> Place {
         let mut m = SLOTS.m.lock().unwrap_or_else(|e| e.into_inner());
-        while m.3 {
+        loop {
+            if m.0 < build_limit() && m.1 == m.2 {
+                m.0 += 1;
+                return Place(false);
+            }
+            if !m.3 {
+                m.3 = true;
+                return Place(true);
+            }
             m = SLOTS.cv.wait(m).unwrap_or_else(|e| e.into_inner());
         }
-        m.3 = true;
-        Place(true)
     }
 
     fn take() -> Place {
@@ -3781,7 +3788,7 @@ fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
             for db in dbs {
                 s.spawn(move || loop {
                     let Some(f) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
-                    let _place = if one { Place::take_spare() } else { Place::take() };
+                    let _place = if one { Place::take_one() } else { Place::take() };
                     let abs = src.join(f);
                     let Ok(md) = fs::metadata(&abs) else { continue };
                     {

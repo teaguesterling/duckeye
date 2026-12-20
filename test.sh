@@ -4291,6 +4291,16 @@ _run $DUCKEYE -d -t csv -c file_path -Q code "$MF/a.md" "$MF/b.md"
 _run bash -c "cd '$MF' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path -Q code '*.md'"
 [[ $_rc == 0 && $_out == *a.md* && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #121: -d -Q over a quoted glob has file_path'; } ||
   { fail=$((fail+1)); printf '  FAIL #121: -d -Q over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:120}"; }
+# #122: -E over many FILEs puts file_path first; tables with other columns are refused.
+printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
+printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"
+_run $DUCKEYE -E table:1 -t csv "$MF/t1.md" "$MF/t2.md"
+[[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path,a,b* && $(tail -n +2 <<<"$_out" | cut -d, -f1 | sort -u | wc -l) == 2 && $(grep -c . <<<"$_out") == 3 ]] && { pass=$((pass+1)); echo '  ok   #122: -E over a FILE list has file_path first, one header, one row per file'; } ||
+  { fail=$((fail+1)); printf '  FAIL #122: -E over a list (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:120}"; }
+_run $DUCKEYE -E table:1 -t csv "$MF/t1.md" "$MF/t3.md"
+[[ $_rc == 65 && -z $_out && $_err == *'same columns'* && $_err == *t3.md* ]] && { pass=$((pass+1)); echo '  ok   #122: -E over tables with other columns is refused and prints no rows'; } ||
+  { fail=$((fail+1)); printf '  FAIL #122: -E over unlike tables (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:160}"; }
+no_leak '#122: -E on one FILE adds no file_path' 'file_path' $DUCKEYE -E table:1 -t csv "$MF/t1.md"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

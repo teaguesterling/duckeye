@@ -2219,12 +2219,25 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
     [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == csv || ${keep[_j+1]} == tsv ]] && _hdr=1
   done
   _first=1; many_fail=; _ef=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX")
+  # -E and -x over several FILEs: the tables become one csv/tsv table, so they must share
+  # their columns. The output is held until every FILE is read, and refused if they differ (#122).
+  _tab=; _of=; _h1=; [[ -n $_hdr && -n ${as_data:-}${extract_kind:-} ]] && { _tab=1; _of=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX"); _acc=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX"); }
   for _a in "$@"; do
     [[ $_a == -?* ]] && _a=./$_a   # a name that starts with - is a file, never an option
     if [[ $_a != *://* && $_a != - && ! -r $_a ]]; then
       printf 'duckeye: cannot read %s\n' "$_a" >&2; many_miss=1; continue
     fi
-    if [[ -n $_hdr && -z $_first ]]; then
+    if [[ -n $_tab ]]; then
+      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef" >"$_of"; _r=$?
+      if [[ -s $_of ]]; then
+        _h=$(head -n1 "$_of")
+        if [[ -z $_h1 ]]; then _h1=$_h; cat "$_of" >>"$_acc"
+        elif [[ $_h != "$_h1" ]]; then
+          rm -f "$_ef" "$_of" "$_acc"
+          die "-E and -x over several FILEs need tables with the same columns: $_a has ${_h//$'\r'/}, the first has ${_h1//$'\r'/}" 65
+        else tail -n +2 "$_of" >>"$_acc"; fi
+      fi
+    elif [[ -n $_hdr && -z $_first ]]; then
       DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef" | tail -n +2; _r=${PIPESTATUS[0]}
     else
       DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"; _r=$?
@@ -2241,7 +2254,8 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
   done
   [[ -n $many_hit && $many_rc == 1 ]] && many_rc=0
   [[ -n $many_miss ]] && many_rc=66
-  rm -f "$_ef"
+  [[ -n $_tab ]] && cat "$_acc"
+  rm -f "$_ef" "$_of" "${_acc:-}"
   [[ -n $many_fail ]] && many_rc=70
   exit "$many_rc"
 fi
@@ -3490,13 +3504,18 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     else
       from="(SELECT unnest(b) FROM __duckeye_m ORDER BY ord)"
       # Over many FILEs the matched blocks say which FILE they came from, as -d does (#121).
-      [[ -n ${DUCKEYE_FILE_COLUMN:-} && $mode == raw ]] && from="(SELECT '$src' AS file_path, * FROM $from)"
+      [[ -n ${DUCKEYE_FILE_COLUMN:-} && $mode == raw && -z ${as_data:-}${extract_kind:-} ]] &&
+        from="(SELECT '$src' AS file_path, * FROM $from)"
     fi
   elif [[ -n $as_data ]]; then
     die "-x and -E select blocks of a document, and $f is read as data, not as a document" 64
   elif [[ -n ${selector:-} && $from != ast_select\(* ]]; then
     die "-Q selects document blocks or code, and $f is read as data; drop -Q or use -w" 64
   fi
+
+  # -E and -x over many FILEs: the rows say which FILE they came from, as -d does (#122).
+  [[ -n ${DUCKEYE_FILE_COLUMN:-} && $mode == raw && -n ${as_data:-}${extract_kind:-} ]] &&
+    from="(SELECT '$src' AS file_path, * FROM $from)"
 
   # DuckDB's .mode jsonlines prints an EXTENSION-DEFINED type's label UNQUOTED at the
   # top level -- {"semantic_type":DEFINITION_MODULE} -- which is not valid JSON. The same

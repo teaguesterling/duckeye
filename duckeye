@@ -3348,7 +3348,8 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
         _part=; [[ $from == "(SELECT "*" AS file_path, "* ]] && _part='PARTITION BY file_path '
         # The inner ORDER BY is needed: without it the reader under this window returns no rows
         # at all for one file (measured on duckdb 2.0.1, markdown extension).
-        from="(SELECT *, last_value(CASE WHEN element_type = 'heading' THEN content END IGNORE NULLS) OVER (${_part}ORDER BY element_order) AS section FROM (SELECT * FROM $from ORDER BY ${_part:+file_path, }element_order))" ;;
+        # The outer ORDER BY keeps the rows in file and block order: the window alone does not.
+        from="(SELECT * FROM (SELECT *, last_value(CASE WHEN element_type = 'heading' THEN content END IGNORE NULLS) OVER (${_part}ORDER BY element_order) AS section FROM (SELECT * FROM $from ORDER BY ${_part:+file_path, }element_order)) ORDER BY ${_part:+file_path, }element_order)" ;;
     esac
   fi
 

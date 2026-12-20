@@ -4268,17 +4268,17 @@ SC=$TMP/sec; mkdir -p "$SC"
 printf '# A\n\n```sh\nrebuild(x)\n```\n\n## B\n\npara b\n' >"$SC/a.md"
 printf 'pre\n\n# Z\n\nzed\n\n## Y\n\n### X\n\ndeep\n\n## W\n\nback\n' >"$SC/b.md"
 same 'section: code and paragraph rows carry the heading above them' $'code,A\nparagraph,B' \
-    "$DUCKEYE -d -t csv -c element_type,section -w \"element_type IN ('code','paragraph')\" '$SC/a.md'  | tail -n +2"
+    "$DUCKEYE -d -t csv -c element_type,section -w \"element_type IN ('code','paragraph')\" '$SC/a.md'  | tail -n +2 | tr -d '\\r'"
 same 'section: a row above the first heading is NULL' 1 \
-    "$DUCKEYE -d -t csv -c element_type -w 'section IS NULL' '$SC/b.md' | tail -n +2 | wc -l"
+    "$DUCKEYE -d -t csv -c element_type -w 'section IS NULL' '$SC/b.md' | tail -n +2 | tr -d '\\r' | wc -l"
 same 'section: a row under an h3 inside an h2 gets the h3 text' 'deep,X' \
-    "$DUCKEYE -d -t csv -c content,section -w \"content = 'deep'\" '$SC/b.md' | tail -n +2"
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'deep'\" '$SC/b.md' | tail -n +2 | tr -d '\\r'"
 same 'section: the next h2 after an h3 resets it' 'back,W' \
-    "$DUCKEYE -d -t csv -c content,section -w \"content = 'back'\" '$SC/b.md' | tail -n +2"
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'back'\" '$SC/b.md' | tail -n +2 | tr -d '\\r'"
 same 'section: a glob has section per file, beside file_path' $'a.md,B\nb.md,W' \
-    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/*.md' | tail -n +2 | sed 's#.*/##'"
+    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/*.md' | tail -n +2 | tr -d '\\r' | sed 's#.*/##'"
 same 'section: a FILE list gives the same per-file sections' $'a.md,B\nb.md,W' \
-    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/a.md' '$SC/b.md' | tail -n +2 | sed 's#.*/##'"
+    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/a.md' '$SC/b.md' | tail -n +2 | tr -d '\\r' | sed 's#.*/##'"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

@@ -4901,7 +4901,13 @@ mod tests {
 
     // ---- Folder builds (items 2 to 4 of the folder-parallel task) ----
 
+    /// The build places are global, so a test that builds takes this lock for its whole run:
+    /// another test that holds places would change what it sees.
+    static PLACES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    thread_local!(static HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> = const { std::cell::RefCell::new(None) });
+
     fn test_core(src: &Path) -> std::sync::Arc<std::sync::Mutex<Core>> {
+        HELD.with(|h| *h.borrow_mut() = Some(PLACES.lock().unwrap_or_else(|e| e.into_inner())));
         std::sync::Arc::new(std::sync::Mutex::new(make_core(src.to_path_buf(), &parse(&[]), false, PathBuf::new())))
     }
 

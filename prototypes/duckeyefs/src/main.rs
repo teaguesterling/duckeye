@@ -32,6 +32,7 @@
 //! subset of the formats in section 5. Tests: `./test.sh` (T1 to T9).
 
 mod edit;
+mod layout;
 
 use duckdb::Connection;
 use fuser::{
@@ -4036,6 +4037,7 @@ struct Opts {
     all: bool,
     git_exclude: bool,
     write: Write,
+    layout: layout::Layout,
     pos: Vec<String>,
 }
 
@@ -4056,7 +4058,7 @@ fn fail(msg: &str) -> ! {
 }
 
 fn parse(args: &[String]) -> Opts {
-    let mut o = Opts { foreground: false, log: None, cache_mb: 256, max_file_mb: 64, bin: true, hide: false, all: false, git_exclude: true, write: Write::Off, pos: Vec::new() };
+    let mut o = Opts { foreground: false, log: None, cache_mb: 256, max_file_mb: 64, bin: true, hide: false, all: false, git_exclude: true, write: Write::Off, layout: layout::Layout::A, pos: Vec::new() };
     let mut it = args.iter();
     let num = |v: Option<&String>, what: &str| -> u64 { v.and_then(|s| s.parse().ok()).unwrap_or_else(|| fail(&format!("{what} needs a number"))) };
     while let Some(a) = it.next() {
@@ -4072,6 +4074,14 @@ fn parse(args: &[String]) -> Opts {
             "--no-git-exclude" => o.git_exclude = false,
             "--write=edit" => o.write = Write::Edit,
             "--write=views" => o.write = Write::Views,
+            "--layout" => {
+                o.layout = match it.next().map(String::as_str) {
+                    Some("a") => layout::Layout::A,
+                    Some("b") => layout::Layout::B,
+                    Some("c") => layout::Layout::C,
+                    _ => fail("--layout needs a, b or c"),
+                }
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);

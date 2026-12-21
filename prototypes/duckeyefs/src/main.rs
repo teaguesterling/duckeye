@@ -2597,6 +2597,8 @@ struct Core {
     building: std::collections::HashSet<PathBuf>,
     uid: u32,
     gid: u32,
+    /// The targets of the requests in progress; `insert` drops nothing under them.
+    holding: Vec<PathBuf>,
 }
 
 fn stamp_of(md: &fs::Metadata) -> (i64, u64) {
@@ -2893,7 +2895,10 @@ impl Core {
         if total <= self.cfg.cache {
             return;
         }
-        let mut order: Vec<(u64, PathBuf)> = self.used.iter().filter(|(p, _)| **p != rel).map(|(p, t)| (*t, p.clone())).collect();
+        // Never a view that a request in progress needs: a folder's view needs all of its
+        // files at once, so a smaller cache would drop and build them without end.
+        let free = |p: &Path| p != rel && !self.holding.iter().any(|h| p.starts_with(h));
+        let mut order: Vec<(u64, PathBuf)> = self.used.iter().filter(|(p, _)| free(p)).map(|(p, t)| (*t, p.clone())).collect();
         order.sort();
         for (_, p) in order {
             if total <= self.cfg.cache {
@@ -3771,7 +3776,9 @@ fn failed_comp(root: &Path, rel: &Path, abs: &Path, md: &fs::Metadata, why: &str
 /// Build what `rel` needs without the lock: the stale files, on a few threads, each with a
 /// connection of its own. A thread takes a file only when it starts it, and a file that
 /// another thread builds is waited for, so no file is built twice.
+/// `rel` stays on `holding` until the caller takes it off, after it has used the views.
 fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
+    core.lock().unwrap().holding.push(rel.to_path_buf());
     loop {
         let (todo, dbs, cfg, src, one) = {
             let c = core.lock().unwrap();
@@ -3827,11 +3834,14 @@ impl Fs {
         let core = self.core.clone();
         std::thread::spawn(move || {
             let target = build_target(&core.lock().unwrap(), ino, op);
-            if let Some(t) = target {
-                prebuild(&core, &t);
+            if let Some(t) = &target {
+                prebuild(&core, t);
             }
             let mut c = core.lock().unwrap();
             f(&mut c);
+            if let Some(i) = target.and_then(|t| c.holding.iter().position(|h| *h == t)) {
+                c.holding.swap_remove(i);
+            }
         });
     }
 }
@@ -4054,6 +4064,7 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
         used: HashMap::new(),
         tick: 0,
         building: Default::default(),
+        holding: Vec::new(),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
     };

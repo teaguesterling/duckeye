@@ -1189,9 +1189,10 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
 // ast
 
 /// duckeye-core's definitions rule (classes::definitions_cte), with the semantic type kept.
-fn defs_sql(lang: &str) -> String {
-    format!(
-        "WITH a AS (SELECT * FROM read_ast(?, '{lang}')), \
+/// Over `dkf_ast`, the temporary table `build_ast` fills: one parse serves every query.
+fn defs_sql() -> String {
+    String::from(
+        "WITH a AS (SELECT * FROM dkf_ast), \
      d0 AS (SELECT node_id, parent_id, descendant_count, name, type, start_line, end_line, split_part(peek, chr(10), 1) AS sig, \
             semantic_type_to_string(semantic_type) AS st, type ILIKE '%function%' OR type ILIKE '%method%' AS callable FROM a \
             WHERE is_definition(semantic_type) AND is_construct(flags) AND coalesce(name, '') <> '' AND depth > 0), \
@@ -1246,10 +1247,11 @@ fn short_kind(ty: &str) -> String {
 
 fn build_ast(db: &Connection, path: &str, lang: &str) -> Result<Comp, String> {
     let mut c = Comp::new("ast", path);
+    db.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE dkf_ast AS SELECT * FROM read_ast({}, '{lang}')", lit(path))).map_err(es)?;
     let rows: Vec<(String, String, String, i64, i64, i64, String, bool)> = {
-        let mut st = db.prepare_cached(&defs_sql(lang)).map_err(es)?;
+        let mut st = db.prepare(&defs_sql()).map_err(es)?;
         let r = st
-            .query_map([path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
             .map_err(es)?
             .collect::<Result<_, _>>()
             .map_err(es)?;
@@ -1366,16 +1368,14 @@ fn build_ast(db: &Connection, path: &str, lang: &str) -> Result<Comp, String> {
     // imports.tsv
     if let Ok((_, rows)) = query(
         db,
-        &format!(
-            "SELECT start_line::VARCHAR, split_part(peek, chr(10), 1) FROM read_ast({}, '{lang}') \
-             WHERE semantic_type_to_string(semantic_type) LIKE 'EXTERNAL_IMPORT%' AND is_construct(flags) ORDER BY start_line",
-            lit(path)
-        ),
+        "SELECT start_line::VARCHAR, split_part(peek, chr(10), 1) FROM dkf_ast \
+         WHERE semantic_type_to_string(semantic_type) LIKE 'EXTERNAL_IMPORT%' AND is_construct(flags) ORDER BY start_line",
     ) {
         if !rows.is_empty() {
             put_table(&mut c, "ast/imports", &strs(&["line", "text"]), &rows, false, false);
         }
     }
+    let _ = db.execute_batch("DROP TABLE dkf_ast");
     // Blocks: one per line, in its innermost unit.
     let spans: Vec<(i64, i64, usize)> = c.units.iter().enumerate().map(|(i, u)| (u.start.unwrap(), u.end.unwrap(), i)).collect();
     for (k, l) in lines.iter().enumerate() {

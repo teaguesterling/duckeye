@@ -32,6 +32,7 @@
 //! subset of the formats in section 5. Tests: `./test.sh` (T1 to T9).
 
 mod edit;
+mod layout;
 
 use duckdb::Connection;
 use fuser::{
@@ -1587,11 +1588,11 @@ fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-/// D16 step 1 (spec 4.11): a `.duckdb` or `.sqlite` file, attached read-only with no
-/// extension autoloaded, so listing it runs nothing and reaches no network. Each table and
-/// view is a folder `data/SCHEMA/OBJECT/` with the views of a data file; `data/overview.md`
-/// lists the catalog. Table macros are listed only (executables come with catalog files).
-/// The server turns `autoload_known_extensions` off once, in `open_db`, so no build changes it.
+/// D16 step 1 (spec 4.11): a `.duckdb` or `.sqlite` file, attached read-only. Listing runs
+/// its views: a view can load an installed extension by name, and then reach the network.
+/// Each table and view is a folder `data/SCHEMA/OBJECT/` with the views of a data file;
+/// `data/overview.md` lists the catalog. Table macros are listed only (executables come with catalog files).
+/// `open_db` turns extension autoload and autoinstall off once, so no build downloads one.
 fn build_db(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("data", path);
     let opts = if d == Data::Sqlite { "TYPE sqlite, READ_ONLY" } else { "READ_ONLY" };
@@ -2579,6 +2580,7 @@ struct Cfg {
     max_file: u64,
     cache: u64,
     write: Write,
+    layout: layout::Layout,
     /// Set once the extensions are loaded; see `load_exts`.
     ext: std::sync::Arc<std::sync::OnceLock<()>>,
 }
@@ -2892,7 +2894,33 @@ impl Core {
     }
     /// Whether folder `dir` gets a `.@`: companions are on and it has no real `.@`.
     fn dot_here(&self, dir: &Path) -> bool {
-        !self.off && fs::symlink_metadata(self.abs(&dir.join(DOT))).is_err()
+        !self.off && fs::symlink_metadata(self.abs(&dir.join(self.cfg.layout.entry()))).is_err()
+    }
+
+    /// What the generated link `dir/name` shows: a folder, or in layout c also a file.
+    fn link_of(&self, dir: &Path, name: &str) -> Option<PathBuf> {
+        if !self.dot_here(dir) || !self.real_dir(dir) {
+            return None;
+        }
+        let entry = self.cfg.layout.entry();
+        if name == entry {
+            return Some(dir.to_path_buf());
+        }
+        let file = name.strip_suffix(entry).filter(|f| self.cfg.layout == layout::Layout::C && !f.starts_with('.'))?;
+        let real = fs::symlink_metadata(self.abs(&dir.join(name))).is_ok();
+        let file = dir.join(file);
+        (!real && self.abs(&file).is_file()).then_some(file)
+    }
+
+    /// Whether a companion is a database's, whose `data/` holds its own names.
+    fn is_db(&self, rel: &Path) -> bool {
+        self.comps.get(rel).is_some_and(|c| c.attach.is_some())
+    }
+
+    /// The target of the link `p` at a companion's top, in the layout's names.
+    fn top_target(&self, rel: &Path, p: &str) -> Option<String> {
+        let t = self.comps.get(rel)?.links.get(p)?;
+        Some(if self.cfg.layout.plain() { layout::outer_path(t, self.is_db(rel)) } else { t.clone() })
     }
 
     /// Files under `rel` (or `rel` itself) whose companion is missing or out of date.
@@ -2917,7 +2945,10 @@ impl Core {
         self.used.insert(rel.to_path_buf(), self.tick);
     }
 
-    fn insert(&mut self, rel: PathBuf, c: Comp) {
+    fn insert(&mut self, rel: PathBuf, mut c: Comp) {
+        if self.cfg.layout.plain() {
+            layout::readmes(&mut c, self.cfg.layout);
+        }
         self.touch(&rel);
         self.comps.insert(rel.clone(), c);
         let mut total: u64 = self.comps.values().map(comp_bytes).sum();
@@ -3088,16 +3119,19 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         if let Some(a) = as_path(p) {
             return self.as_entry(rel, p, a);
         }
+        if let Some(t) = self.top_target(rel, p) {
+            return Some(Ent::Link(t.len()));
+        }
+        if self.cfg.layout.plain() && p != "dynamic/README.md" && p.starts_with("dynamic/") && p.ends_with("/README.md") {
+            self.comps.get_mut(rel)?.hidden.insert(p.to_string(), layout::RESULTS_README.into());
+        }
         {
             let c = self.comps.get(rel)?;
-            if let Some(t) = c.links.get(p) {
-                return Some(Ent::Link(t.len()));
-            }
             if let Some(b) = c.files.get(p).or_else(|| c.hidden.get(p)) {
                 if p.starts_with('_') {
                     return None;
                 }
-                return Some(Ent::File(b.len() as u64, p.starts_with("bin/")));
+                return Some(Ent::File(b.len() as u64, p.starts_with("bin/") && !p.ends_with(".md")));
             }
             if c.is_dir(p) {
                 return Some(Ent::Dir);
@@ -3345,10 +3379,18 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         a
     }
 
-    /// Where `DIR/.@` points in mount mode: up to the root, then `.__duckeye/KEY`.
-    fn link_target(&self, dir: &Path) -> String {
+    /// Where the link for `rel` points in mount mode: up to the root, then `.__duckeye/KEY`,
+    /// then for a file its name, and in layout c for a folder its own companion.
+    fn link_target(&self, rel: &Path) -> String {
+        let file = self.cfg.layout == layout::Layout::C && self.abs(rel).is_file();
+        let dir = if file { rel.parent().unwrap_or(Path::new("")) } else { rel };
+        let tail = match rel.file_name() {
+            Some(n) if file => format!("/{}", n.to_string_lossy()),
+            _ if self.cfg.layout == layout::Layout::C => format!("/{}", layout::Layout::C.folder()),
+            _ => String::new(),
+        };
         let up = "../".repeat(dir.components().count());
-        format!("{up}{STORE}/{}", store_key(dir))
+        format!("{up}{STORE}/{}{tail}", store_key(dir))
     }
 
     fn attr_of(&mut self, ino: u64, n: &Node) -> Option<FileAttr> {
@@ -3417,8 +3459,8 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                         }
                         Node::Real(c)
                     }
-                } else if name == DOT && self.dot_here(&dir) && self.real_dir(&dir) {
-                    Node::Link(dir)
+                } else if let Some(t) = self.link_of(&dir, name) {
+                    Node::Link(t)
                 } else if name == STORE && dir.as_os_str().is_empty() && !self.off {
                     Node::Store
                 } else {
@@ -3438,10 +3480,12 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 // same node as `SUB/.@/`. Real names never start with `.`, so they never clash
                 // with `.@` or `.duckeye`.
                 let c = dir.join(name);
-                if name == DOT {
+                if name == self.cfg.layout.folder() {
                     Node::View(dir, String::new())
                 } else if name == ".duckeye" && self.cfg.bin {
                     Node::Meta(dir, String::new())
+                } else if self.cfg.layout == layout::Layout::B && name == "README.md" && !self.abs(&c).exists() {
+                    Node::Meta(dir, name.into())
                 } else if name.starts_with('.') || !self.has_comp(&c) {
                     return Err(libc::ENOENT);
                 } else if self.abs(&c).is_dir() {
@@ -3454,7 +3498,16 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                     Node::View(c, String::new())
                 }
             }
-            Node::View(rel, p) => Node::View(rel, if p.is_empty() { name.to_string() } else { format!("{p}/{name}") }),
+            Node::View(rel, p) => {
+                let name = if self.cfg.layout.plain() {
+                    self.ensure(&rel);
+                    layout::inner(&p, name, self.is_db(&rel))
+                } else {
+                    name
+                };
+                let p = layout::join(&p, name);
+                Node::View(rel, p)
+            }
             Node::Meta(dir, p) => Node::Meta(dir, if p.is_empty() { name.to_string() } else { format!("{p}/{name}") }),
             Node::Link(_) | Node::Readme => return Err(libc::ENOTDIR),
         };
@@ -3477,7 +3530,7 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         match self.node(ino).ok_or(libc::ENOENT)? {
             Node::Link(dir) => Ok(self.link_target(&dir).into_bytes()),
             Node::View(rel, p) if matches!(self.entry(&rel, &p), Some(Ent::Link(_))) => {
-                self.comps.get(&rel).and_then(|c| c.links.get(&p)).map(|t| t.clone().into_bytes()).ok_or(libc::EINVAL)
+                self.top_target(&rel, &p).map(String::into_bytes).ok_or(libc::EINVAL)
             }
             Node::Real(rel) if !self.cfg.serve => {
                 use std::os::unix::ffi::OsStrExt;
@@ -3575,7 +3628,16 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                     .collect();
                 names.sort_by(|a, b| a.0.cmp(&b.0));
                 if self.dot_here(dir) {
-                    entries.push((Node::Link(dir.clone()), FileType::Symlink, DOT.into()));
+                    let entry = self.cfg.layout.entry();
+                    entries.push((Node::Link(dir.clone()), FileType::Symlink, entry.into()));
+                    if self.cfg.layout == layout::Layout::C {
+                        for (n, _) in &names {
+                            let shown = format!("{n}{entry}");
+                            if let Some(t) = self.link_of(dir, &shown) {
+                                entries.push((Node::Link(t), FileType::Symlink, shown));
+                            }
+                        }
+                    }
                 }
                 for (name, kind) in names {
                     entries.push((Node::Real(dir.join(&name)), kind, name));
@@ -3595,7 +3657,10 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
                 names.sort();
                 // The folder's own companion, listed for `ls -a`; nothing is built to list it.
-                entries.push((Node::View(dir.clone(), String::new()), FileType::Directory, DOT.into()));
+                entries.push((Node::View(dir.clone(), String::new()), FileType::Directory, self.cfg.layout.folder().into()));
+                if self.cfg.layout == layout::Layout::B && !names.iter().any(|n| n == "README.md") {
+                    entries.push((Node::Meta(dir.clone(), "README.md".into()), FileType::RegularFile, "README.md".into()));
+                }
                 for name in names {
                     let c = dir.join(&name);
                     if name.starts_with('.') || !self.has_comp(&c) {
@@ -3619,8 +3684,11 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                     let parts: Vec<&str> = q.split('/').collect();
                     match parse_terms(&parts) {
                         Ok(_) => RESULTS.iter().map(|r| (r.to_string(), false)).collect(),
-                        Err(_) => vec![("error.txt".into(), false)],
+                        Err(_) => vec![("error.txt".to_string(), false)],
                     }
+                    .into_iter()
+                    .chain(self.cfg.layout.plain().then(|| ("README.md".to_string(), false)))
+                    .collect()
                 } else if p == "as" || p.starts_with("as/") {
                     if !self.ensure(rel) {
                         return Err(libc::ENOENT);
@@ -3637,15 +3705,21 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                     }
                     v
                 };
+                let (plain, db) = (self.cfg.layout.plain(), self.is_db(rel));
                 for (name, is_dir) in list {
-                    let cp = if p.is_empty() { name.clone() } else { format!("{p}/{name}") };
+                    if plain && layout::unlisted(p, &name) {
+                        continue;
+                    }
+                    let cp = layout::join(p, &name);
                     let kind = if is_dir { FileType::Directory } else { FileType::RegularFile };
-                    entries.push((Node::View(rel.clone(), cp), kind, name));
+                    let shown = if plain { layout::outer(p, &name, db).to_string() } else { name };
+                    entries.push((Node::View(rel.clone(), cp), kind, shown));
                 }
                 if p.is_empty() && self.cfg.show {
                     let links: Vec<String> = self.comps.get(rel).map(|c| c.links.keys().cloned().collect()).unwrap_or_default();
                     for name in links {
-                        entries.push((Node::View(rel.clone(), name.clone()), FileType::Symlink, name));
+                        let shown = if plain { layout::outer("", &name, db).to_string() } else { name.clone() };
+                        entries.push((Node::View(rel.clone(), name), FileType::Symlink, shown));
                     }
                 }
             }
@@ -3669,6 +3743,7 @@ impl Core {
     fn meta_file(&self, dir: &Path, p: &str) -> Option<Vec<u8>> {
         match p {
             "bin/set-format" => Some(SET_FORMAT_SH.as_bytes().to_vec()),
+            "README.md" => Some(self.dot_readme(dir).into_bytes()),
             "config" => Some(pin_list(&self.abs(dir), &self.src).into_bytes()),
             _ => None,
         }
@@ -3825,6 +3900,9 @@ fn failed_comp(root: &Path, rel: &Path, abs: &Path, md: &fs::Metadata, why: &str
 /// `rel` stays on `holding` until the caller takes it off, after it has used the views.
 fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
     core.lock().unwrap().holding.push(rel.to_path_buf());
+    // Passes that start builds: the second takes a file that changed during the first. A folder
+    // larger than the cache is never all fresh, so more passes cannot help; `ensure` finishes.
+    let mut passes = 0;
     loop {
         let (todo, dbs, cfg, src, one) = {
             let c = core.lock().unwrap();
@@ -3837,6 +3915,10 @@ fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
+            if passes == 2 {
+                return;
+            }
+            passes += 1;
             let dbs: Vec<Option<Connection>> = (0..stale.len().min(build_limit())).map(|_| c.db.try_clone().ok()).collect();
             let one = !c.abs(rel).is_dir();
             (stale, dbs, c.cfg.clone(), c.src.clone(), one)
@@ -4029,11 +4111,12 @@ struct Opts {
     all: bool,
     git_exclude: bool,
     write: Write,
+    layout: layout::Layout,
     pos: Vec<String>,
 }
 
 const USAGE: &str = "usage:
-  duckeyefs [--write=edit|views] [--hide] [--bin|--no-bin] [--cache-mb N] [--max-file-mb N] [--log FILE] [--foreground] SOURCE MOUNTPOINT
+  duckeyefs [--write=edit|views] [--layout a|b|c] [--hide] [--bin|--no-bin] [--cache-mb N] [--max-file-mb N] [--log FILE] [--foreground] SOURCE MOUNTPOINT
   duckeyefs serve [--write=edit|views] [--foreground] [--log FILE] [--cache-mb N] [--max-file-mb N] [--bin|--no-bin] [--hide]
   duckeyefs link [--all] [--no-git-exclude] SRC
   duckeyefs unlink SRC
@@ -4049,7 +4132,7 @@ fn fail(msg: &str) -> ! {
 }
 
 fn parse(args: &[String]) -> Opts {
-    let mut o = Opts { foreground: false, log: None, cache_mb: 256, max_file_mb: 64, bin: true, hide: false, all: false, git_exclude: true, write: Write::Off, pos: Vec::new() };
+    let mut o = Opts { foreground: false, log: None, cache_mb: 256, max_file_mb: 64, bin: true, hide: false, all: false, git_exclude: true, write: Write::Off, layout: layout::Layout::A, pos: Vec::new() };
     let mut it = args.iter();
     let num = |v: Option<&String>, what: &str| -> u64 { v.and_then(|s| s.parse().ok()).unwrap_or_else(|| fail(&format!("{what} needs a number"))) };
     while let Some(a) = it.next() {
@@ -4065,6 +4148,14 @@ fn parse(args: &[String]) -> Opts {
             "--no-git-exclude" => o.git_exclude = false,
             "--write=edit" => o.write = Write::Edit,
             "--write=views" => o.write = Write::Views,
+            "--layout" => {
+                o.layout = match it.next().map(String::as_str) {
+                    Some("a") => layout::Layout::A,
+                    Some("b") => layout::Layout::B,
+                    Some("c") => layout::Layout::C,
+                    _ => fail("--layout needs a, b or c"),
+                }
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -4149,11 +4240,13 @@ fn load_exts(db: &Connection, cfg: &Cfg) {
     });
 }
 
-/// The server's connection: autoload off before any file is read, so no read of a file or a
-/// database loads an extension or reaches the network. `load_exts` loads them by name.
+/// The server's connection: autoload and autoinstall off before any file is read, so no read
+/// downloads an extension; `load_exts` loads them by name. A database view can still load an
+/// installed one and reach the network.
 fn open_db() -> Connection {
     let db = Connection::open_in_memory().unwrap_or_else(|e| fail(&format!("duckdb: {e}")));
     db.execute_batch("SET autoload_known_extensions = false").unwrap_or_else(|e| fail(&format!("duckdb: autoload could not be turned off: {e}")));
+    db.execute_batch("SET autoinstall_known_extensions = false").unwrap_or_else(|e| fail(&format!("duckdb: autoinstall could not be turned off: {e}")));
     db
 }
 
@@ -4182,6 +4275,7 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
         max_file: o.max_file_mb << 20,
         cache: o.cache_mb << 20,
         write: o.write,
+        layout: o.layout,
         ext: Default::default(),
     };
     let mut core = Core {
@@ -4240,7 +4334,15 @@ fn cmd_mount(o: Opts) {
     run_fs(core, &mnt);
 }
 
+/// The server and `link` know layout a only.
+fn only_a(o: &Opts) {
+    if o.layout.plain() {
+        fail("--layout b and c work with a direct mount only: duckeyefs --layout b SOURCE MOUNTPOINT");
+    }
+}
+
 fn cmd_serve(o: Opts) {
+    only_a(&o);
     if !o.pos.is_empty() {
         fail(USAGE);
     }
@@ -4326,6 +4428,7 @@ fn our_link(dir: &Path, mnt: &Path) -> bool {
 }
 
 fn cmd_link(o: Opts) {
+    only_a(&o);
     if o.pos.len() != 1 {
         fail(USAGE);
     }
@@ -4440,6 +4543,7 @@ fn cmd_status() {
 /// `mount [SRC]`: start the server if it is not running, then link SRC (default `.`).
 /// The server is started as `serve` with the serve options given here, so it detaches as usual.
 fn cmd_up(mut o: Opts) {
+    only_a(&o);
     if o.pos.len() > 1 {
         fail(USAGE);
     }
@@ -5069,6 +5173,24 @@ mod tests {
         assert_eq!(after, "false", "listing a database loaded the excel extension");
     }
 
+    /// A view can ask for an extension by name, past the autoload setting. With autoinstall
+    /// off, that call cannot download one while the server lists the view.
+    #[test]
+    fn listing_a_database_installs_no_extension() {
+        let dir = private_tmp("no-install");
+        let db = open_db();
+        let one = |sql: &str| query(&db, sql).unwrap().1[0][0].clone().unwrap();
+        assert_eq!(one("SELECT current_setting('autoinstall_known_extensions')::VARCHAR"), "false");
+        let installed = "SELECT installed::VARCHAR FROM duckdb_extensions() WHERE extension_name = 'inet'";
+        let f = dir.join("v.duckdb");
+        Connection::open(&f).unwrap().execute_batch("LOAD panduck; LOAD duck_block_utils; CREATE VIEW v AS SELECT panduck_ensure_extension('inet'); CREATE VIEW w AS SELECT duck_block_ensure_extension('inet');").unwrap();
+        let before = one(installed);
+        let _ = build_db(&db, Data::Duckdb, &f.to_string_lossy());
+        let after = one(installed);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(after, before, "listing a database installed an extension");
+    }
+
     // ---- Folder builds (items 2 to 4 of the folder-parallel task) ----
 
     /// The build places are global, so a test that builds takes this lock for its whole run:
@@ -5224,6 +5346,35 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
         assert!(done.is_ok(), "a folder build did not end under one-file reads");
+    }
+
+    /// A folder whose companions are larger than the cache never has every file fresh at
+    /// once. Its build still ends, or one read keeps the server building for good.
+    #[test]
+    fn a_folder_larger_than_the_cache_ends_its_build() {
+        let root = private_tmp("over-cache");
+        fs::create_dir_all(root.join("d")).unwrap();
+        for i in 0..3 {
+            let body = "some words in one line\n\n".repeat(25_000);
+            fs::write(root.join("d").join(format!("probe-{i}.md")), format!("# T{i}\n\n{body}")).unwrap();
+        }
+        let core = test_core(&root);
+        core.lock().unwrap().cfg.cache = 1 << 20; // --cache-mb 1; the three files alone are larger
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = core.clone();
+        std::thread::spawn(move || {
+            prebuild(&c, Path::new("d"));
+            let _ = tx.send(());
+        });
+        // Far above the time of a few builds: only a loop without end runs into it.
+        assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok(), "the folder build did not end");
+        let mut c = core.lock().unwrap();
+        assert!(c.ensure(Path::new("d")), "the request did not finish");
+        let o = String::from_utf8(c.comps[Path::new("d")].files["outline.tsv"].clone()).unwrap();
+        for i in 0..3 {
+            assert!(o.contains(&format!("probe-{i}.md")), "a file is missing from the folder outline: {o}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A build that panics leaves no `building` mark and gives an `error.txt`; other files build.

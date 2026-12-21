@@ -1574,11 +1574,11 @@ fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-/// D16 step 1 (spec 4.11): a `.duckdb` or `.sqlite` file, attached read-only with no
-/// extension autoloaded, so listing it runs nothing and reaches no network. Each table and
+/// D16 step 1 (spec 4.11): a `.duckdb` or `.sqlite` file, attached read-only. Listing runs
+/// its views: a view can load an installed extension by name, and then reach the network. Each table and
 /// view is a folder `data/SCHEMA/OBJECT/` with the views of a data file; `data/overview.md`
 /// lists the catalog. Table macros are listed only (executables come with catalog files).
-/// The server turns `autoload_known_extensions` off once, in `open_db`, so no build changes it.
+/// `open_db` turns extension autoload and autoinstall off once, so no build downloads one.
 fn build_db(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("data", path);
     let opts = if d == Data::Sqlite { "TYPE sqlite, READ_ONLY" } else { "READ_ONLY" };
@@ -4000,14 +4000,15 @@ fn detach(mnt: &Path, log: &Option<PathBuf>, what: &str) {
     }
 }
 
-/// The server's connection: the extensions loaded by name, then autoload off, so no read of a
-/// file or a database loads another extension or reaches the network.
+/// The server's connection: the extensions loaded by name, then autoload and autoinstall off, so
+/// no read downloads one. A database view can still load an installed one and reach the network.
 fn open_db() -> Connection {
     let db = Connection::open_in_memory().unwrap_or_else(|e| fail(&format!("duckdb: {e}")));
     for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "duck_hunt", "json", "parquet"] {
         let _ = db.execute_batch(&format!("LOAD {e};"));
     }
     db.execute_batch("SET autoload_known_extensions = false").unwrap_or_else(|e| fail(&format!("duckdb: autoload could not be turned off: {e}")));
+    db.execute_batch("SET autoinstall_known_extensions = false").unwrap_or_else(|e| fail(&format!("duckdb: autoinstall could not be turned off: {e}")));
     db
 }
 

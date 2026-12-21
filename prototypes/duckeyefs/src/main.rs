@@ -43,6 +43,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// `--write`: which views take writes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Write {
+    Off,
+    Edit,
+    Views,
+}
+
 const TTL: Duration = Duration::from_secs(1);
 const DOT: &str = ".@";
 const HITS_MAX: usize = 60;
@@ -3510,6 +3518,20 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         v
     }
 
+    fn do_open(&mut self, _ino: u64, flags: i32) -> Result<(u64, bool), i32> {
+        if flags & libc::O_ACCMODE == libc::O_RDONLY { Ok((0, false)) } else { Err(libc::ENOSYS) }
+    }
+    fn do_write(&mut self, _fh: u64, _offset: i64, _data: &[u8]) -> Result<u32, i32> {
+        Err(libc::ENOSYS)
+    }
+    fn do_resize(&mut self, _ino: u64, _fh: Option<u64>, _size: u64) -> Result<(), i32> {
+        Err(libc::ENOSYS)
+    }
+    fn do_flush(&mut self, _fh: u64) -> Result<(), i32> {
+        Err(libc::ENOSYS)
+    }
+    fn do_release(&mut self, _fh: u64) {}
+
     fn do_readdir(&mut self, ino: u64) -> Result<Vec<(u64, FileType, String)>, i32> {
         let n = self.node(ino).ok_or(libc::ENOENT)?;
         let mut entries: Vec<(Node, FileType, String)> = Vec::new();
@@ -3915,6 +3937,7 @@ struct Opts {
     hide: bool,
     all: bool,
     git_exclude: bool,
+    write: Write,
     pos: Vec<String>,
 }
 
@@ -3935,7 +3958,7 @@ fn fail(msg: &str) -> ! {
 }
 
 fn parse(args: &[String]) -> Opts {
-    let mut o = Opts { foreground: false, log: None, cache_mb: 256, max_file_mb: 64, bin: true, hide: false, all: false, git_exclude: true, pos: Vec::new() };
+    let mut o = Opts { foreground: false, log: None, cache_mb: 256, max_file_mb: 64, bin: true, hide: false, all: false, git_exclude: true, write: Write::Off, pos: Vec::new() };
     let mut it = args.iter();
     let num = |v: Option<&String>, what: &str| -> u64 { v.and_then(|s| s.parse().ok()).unwrap_or_else(|| fail(&format!("{what} needs a number"))) };
     while let Some(a) = it.next() {
@@ -3949,6 +3972,8 @@ fn parse(args: &[String]) -> Opts {
             "--hide" => o.hide = true,
             "--all" => o.all = true,
             "--no-git-exclude" => o.git_exclude = false,
+            "--write=edit" => o.write = Write::Edit,
+            "--write=views" => o.write = Write::Views,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -5375,5 +5400,190 @@ mod tests {
         let bad: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
         let _ = fs::remove_dir_all(&dir);
         assert!(bad.is_empty(), "{} partial or failed stand-ins: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const PY: &str = "import os\n\n\ndef one():\n    return 1\n\n\ndef two():\n    return 2\n";
+
+    struct T {
+        root: PathBuf,
+        core: Core,
+    }
+
+    impl Drop for T {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn setup(name: &str, mode: &str, files: &[(&str, &str)]) -> T {
+        let root = std::env::temp_dir().join(format!("dkf-edit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        for (f, body) in files {
+            fs::write(root.join(f), body).unwrap();
+        }
+        let args: Vec<String> = [mode].iter().filter(|a| !a.is_empty()).map(|a| a.to_string()).collect();
+        let core = make_core(root.clone(), &parse(&args), false, PathBuf::new());
+        T { root, core }
+    }
+
+    impl T {
+        fn ino(&mut self, file: &str, view: &str) -> u64 {
+            self.core.ino(Node::View(PathBuf::from(file), view.into()))
+        }
+        fn source(&self, file: &str) -> String {
+            fs::read_to_string(self.root.join(file)).unwrap()
+        }
+        fn read(&mut self, file: &str, view: &str) -> String {
+            let i = self.ino(file, view);
+            String::from_utf8(self.core.do_read(i, 0, 1 << 20).unwrap()).unwrap()
+        }
+        /// As an editor writes: open, truncate, write, close.
+        fn put(&mut self, file: &str, view: &str, body: &str) -> Result<(), i32> {
+            let i = self.ino(file, view);
+            let (fh, _) = self.core.do_open(i, libc::O_WRONLY)?;
+            self.core.do_resize(i, Some(fh), 0)?;
+            self.core.do_write(fh, 0, body.as_bytes())?;
+            let r = self.core.do_flush(fh);
+            self.core.do_release(fh);
+            r
+        }
+    }
+
+    #[test]
+    fn a_body_edit_changes_only_its_unit_and_keeps_the_mode() {
+        let mut t = setup("body", "--write=edit", &[("m.py", PY)]);
+        fs::set_permissions(t.root.join("m.py"), fs::Permissions::from_mode(0o751)).unwrap();
+        assert_eq!(t.read("m.py", "edit/fn/one.py"), "def one():\n    return 1\n");
+        t.put("m.py", "edit/fn/one.py", "def one():\n    x = 10\n    return x\n").unwrap();
+        assert_eq!(t.source("m.py"), PY.replace("    return 1\n", "    x = 10\n    return x\n"));
+        assert_eq!(fs::metadata(t.root.join("m.py")).unwrap().permissions().mode() & 0o777, 0o751);
+        assert_eq!(t.read("m.py", "edit/fn/two.py"), "def two():\n    return 2\n");
+        assert_eq!(fs::read_dir(&t.root).unwrap().count(), 1, "a temporary file was left");
+    }
+
+    #[test]
+    fn a_rename_keeps_the_doc_comment_and_attribute_single() {
+        let src = "use std::fmt;\n\n/// Area.\n#[inline]\nfn area() -> u32 {\n    1\n}\n\nfn other() {}\n";
+        let mut t = setup("rename", "--write=edit", &[("m.rs", src)]);
+        let unit = t.read("m.rs", "edit/fn/area.rs");
+        assert_eq!(unit, "/// Area.\n#[inline]\nfn area() -> u32 {\n    1\n}\n");
+        t.put("m.rs", "edit/fn/area.rs", &unit.replace("fn area", "fn size")).unwrap();
+        assert_eq!(t.source("m.rs"), src.replace("fn area", "fn size"));
+        assert!(t.read("m.rs", "edit/fn/size.rs").contains("fn size"));
+    }
+
+    #[test]
+    fn an_edit_that_breaks_the_syntax_or_loses_the_unit_is_refused() {
+        let mut t = setup("syntax", "--write=edit", &[("m.py", PY)]);
+        assert_eq!(t.put("m.py", "edit/fn/one.py", "def one(:\n    return 1\n"), Err(libc::EINVAL));
+        assert_eq!(t.put("m.py", "edit/fn/one.py", ""), Err(libc::EINVAL));
+        assert_eq!(t.put("m.py", "edit/fn/one.py", "class one:\n    pass\n"), Err(libc::EINVAL));
+        assert_eq!(t.source("m.py"), PY);
+    }
+
+    #[test]
+    fn a_source_changed_between_open_and_close_is_refused() {
+        let mut t = setup("stale", "--write=edit", &[("m.py", PY)]);
+        let i = t.ino("m.py", "edit/fn/one.py");
+        let (fh, _) = t.core.do_open(i, libc::O_RDWR).unwrap();
+        t.core.do_write(fh, 0, b"def uno():\n    return 1\n").unwrap();
+        let other = PY.replace("return 2", "return 3");
+        fs::write(t.root.join("m.py"), &other).unwrap();
+        assert_eq!(t.core.do_flush(fh), Err(libc::ESTALE));
+        assert_eq!(t.source("m.py"), other);
+    }
+
+    /// A shell closes a copy of the descriptor before it writes: an early refused flush must
+    /// not spoil the write, and a later flush after more writes must not see its own commit as
+    /// a change by someone else.
+    #[test]
+    fn several_flushes_of_one_open_file_work() {
+        let mut t = setup("flush", "--write=edit", &[("m.py", PY)]);
+        let i = t.ino("m.py", "edit/fn/one.py");
+        let (fh, _) = t.core.do_open(i, libc::O_WRONLY).unwrap();
+        t.core.do_resize(i, Some(fh), 0).unwrap();
+        assert_eq!(t.core.do_flush(fh), Err(libc::EINVAL));
+        t.core.do_write(fh, 0, b"def one():\n").unwrap();
+        t.core.do_write(fh, 11, b"    return 5\n").unwrap();
+        t.core.do_flush(fh).unwrap();
+        t.core.do_write(fh, 24, b"    # done\n").unwrap();
+        t.core.do_flush(fh).unwrap();
+        assert_eq!(t.source("m.py"), PY.replace("return 1\n", "return 5\n    # done\n"));
+    }
+
+    #[test]
+    fn a_broken_file_takes_an_edit_that_adds_no_error_and_no_other() {
+        let src = "def one():\n    return 1\n\n\nclass Box(:\n    pass\n";
+        let mut t = setup("broken", "--write=edit", &[("m.py", src)]);
+        t.put("m.py", "edit/fn/one.py", "def one():\n    return 7\n").unwrap();
+        let now = src.replace("return 1", "return 7");
+        assert_eq!(t.source("m.py"), now);
+        assert_eq!(t.put("m.py", "edit/fn/one.py", "def one():\n    return )\n"), Err(libc::EINVAL));
+        assert_eq!(t.source("m.py"), now);
+    }
+
+    #[test]
+    fn a_symlinked_source_is_refused() {
+        let mut t = setup("link", "--write=edit", &[("real.py", PY)]);
+        std::os::unix::fs::symlink(t.root.join("real.py"), t.root.join("m.py")).unwrap();
+        assert_eq!(t.put("m.py", "edit/fn/one.py", "def one():\n    return 9\n"), Err(libc::ELOOP));
+        assert_eq!(t.source("real.py"), PY);
+    }
+
+    #[test]
+    fn without_write_nothing_takes_a_write() {
+        let mut t = setup("ro", "", &[("m.py", PY)]);
+        for view in ["edit/fn/one.py", "ast/fn/one", "ast/fn/one.py"] {
+            assert_eq!(t.put("m.py", view, "x = 1\n"), Err(libc::EROFS), "{view}");
+        }
+        assert!(t.read("m.py", "ast/fn/one").starts_with("     4\t"));
+        assert!(!t.core.comps[Path::new("m.py")].files.keys().any(|k| k.starts_with("edit/")));
+    }
+
+    #[test]
+    fn views_mode_shows_exact_bytes_and_takes_writes() {
+        let mut t = setup("views", "--write=views", &[("m.py", PY)]);
+        assert_eq!(t.read("m.py", "ast/fn/one"), "def one():\n    return 1\n");
+        t.put("m.py", "ast/fn/one", "def one():\n    return 4\n").unwrap();
+        t.put("m.py", "ast/fn/two.py", "def two():\n    return 8\n").unwrap();
+        assert_eq!(t.source("m.py"), PY.replace("return 1", "return 4").replace("return 2", "return 8"));
+        assert_eq!(t.put("m.py", "ast/fn/one.json", "{}"), Err(libc::EACCES));
+        assert_eq!(t.put("m.py", "outline.tsv", "x"), Err(libc::EACCES));
+    }
+
+    #[test]
+    fn a_markdown_section_takes_a_write_and_keeps_its_level_and_fences() {
+        let src = "# Title\n\n## Alpha\n\n* one\n\n## Beta\n\ntext\n";
+        for (mode, view) in [("--write=edit", "edit/sec/alpha.md"), ("--write=views", "doc/sec/alpha")] {
+            let mut t = setup("md", mode, &[("d.md", src)]);
+            assert_eq!(t.read("d.md", view), "## Alpha\n\n* one\n");
+            assert_eq!(t.put("d.md", view, "### Alpha\n\n* one\n"), Err(libc::EINVAL));
+            assert_eq!(t.put("d.md", view, "## Alpha\n\n```\n* one\n"), Err(libc::EINVAL));
+            assert_eq!(t.source("d.md"), src);
+            t.put("d.md", view, "## Alpha\n\n* two\n").unwrap();
+            assert_eq!(t.source("d.md"), src.replace("* one", "* two"));
+        }
+    }
+
+    #[test]
+    fn go_methods_and_structs_take_writes_and_other_units_do_not() {
+        let go = "package p\n\n// Box holds.\ntype Box struct {\n\tn int\n}\n\n// Area of it.\nfunc (b Box) Area() int {\n\treturn b.n\n}\n";
+        let mut t = setup("go", "--write=edit", &[("m.go", go), ("m.js", "function f() {\n  return 1\n}\n")]);
+        let m = t.read("m.go", "edit/fn/Box.Area.go");
+        assert!(m.starts_with("// Area of it.\nfunc"), "{m}");
+        t.put("m.go", "edit/fn/Box.Area.go", &m.replace("b.n", "b.n * 2")).unwrap();
+        let s = t.read("m.go", "edit/type/Box.go");
+        assert!(s.starts_with("// Box holds.\ntype Box"), "{s}");
+        t.put("m.go", "edit/type/Box.go", &s.replace("n int", "n, m int")).unwrap();
+        assert_eq!(t.source("m.go"), go.replace("b.n\n", "b.n * 2\n").replace("n int", "n, m int"));
+        assert_eq!(t.put("m.js", "ast/fn/f", "x"), Err(libc::EACCES));
     }
 }

@@ -5213,6 +5213,20 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A log build uses no extension, so it does not wait for them to load.
+    #[test]
+    fn a_log_build_does_not_wait_for_the_extensions() {
+        let root = private_tmp("log-no-ext");
+        fs::write(root.join("app.log"), "2026-12-01T10:00:00Z INFO server: started\n").unwrap();
+        let core = test_core(&root);
+        prebuild(&core, Path::new("app.log"));
+        let c = core.lock().unwrap();
+        assert!(c.cfg.ext.get().is_none(), "a log build loaded the extensions");
+        assert!(c.comps.contains_key(Path::new("app.log")));
+        drop(c);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A TMPDIR that is a dangling link or a plain file still gives a cache: the same checks
     /// run on a base in the fallback folder, and the link is never followed to make a folder.
     #[test]

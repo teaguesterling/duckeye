@@ -756,3 +756,10 @@ A refused write fails the `close`, and the source does not change. The log says 
 The server keeps one copy of the old file in its cache folder. The new file does not keep
 the old owner or extended attributes, and it has a new inode. `sed -i` fails, because it
 needs a new file in a read-only folder.
+
+## Folder layouts (`--layout a|b|c`, experimental)
+
+For a direct mount only. `a` is the default: `DIR/.@/FILE/`. `b` uses `DIR/_views/FILE/`, with the folder's own views in
+`_views/folder/`. `c` uses `DIR/FILE.views/`, with the folder's views in the hidden `DIR/.views/`. `b` and `c` use plain folder
+names (`sections/`, `functions/`, `query/`), do not list `as/`, and have a `README.md` in every folder. The entries are links,
+so `ls` and `tree` show them, and `rg --files`, `find` and `grep -r` do not enter them.

@@ -2580,6 +2580,7 @@ struct Cfg {
     max_file: u64,
     cache: u64,
     write: Write,
+    layout: layout::Layout,
     /// Set once the extensions are loaded; see `load_exts`.
     ext: std::sync::Arc<std::sync::OnceLock<()>>,
 }
@@ -2893,7 +2894,33 @@ impl Core {
     }
     /// Whether folder `dir` gets a `.@`: companions are on and it has no real `.@`.
     fn dot_here(&self, dir: &Path) -> bool {
-        !self.off && fs::symlink_metadata(self.abs(&dir.join(DOT))).is_err()
+        !self.off && fs::symlink_metadata(self.abs(&dir.join(self.cfg.layout.entry()))).is_err()
+    }
+
+    /// What the generated link `dir/name` shows: a folder, or in layout c also a file.
+    fn link_of(&self, dir: &Path, name: &str) -> Option<PathBuf> {
+        if !self.dot_here(dir) || !self.real_dir(dir) {
+            return None;
+        }
+        let entry = self.cfg.layout.entry();
+        if name == entry {
+            return Some(dir.to_path_buf());
+        }
+        let file = name.strip_suffix(entry).filter(|f| self.cfg.layout == layout::Layout::C && !f.starts_with('.'))?;
+        let real = fs::symlink_metadata(self.abs(&dir.join(name))).is_ok();
+        let file = dir.join(file);
+        (!real && self.abs(&file).is_file()).then_some(file)
+    }
+
+    /// Whether a companion is a database's, whose `data/` holds its own names.
+    fn is_db(&self, rel: &Path) -> bool {
+        self.comps.get(rel).is_some_and(|c| c.attach.is_some())
+    }
+
+    /// The target of the link `p` at a companion's top, in the layout's names.
+    fn top_target(&self, rel: &Path, p: &str) -> Option<String> {
+        let t = self.comps.get(rel)?.links.get(p)?;
+        Some(if self.cfg.layout.plain() { layout::outer_path(t, self.is_db(rel)) } else { t.clone() })
     }
 
     /// Files under `rel` (or `rel` itself) whose companion is missing or out of date.
@@ -2918,7 +2945,10 @@ impl Core {
         self.used.insert(rel.to_path_buf(), self.tick);
     }
 
-    fn insert(&mut self, rel: PathBuf, c: Comp) {
+    fn insert(&mut self, rel: PathBuf, mut c: Comp) {
+        if self.cfg.layout.plain() {
+            layout::readmes(&mut c, self.cfg.layout);
+        }
         self.touch(&rel);
         self.comps.insert(rel.clone(), c);
         let mut total: u64 = self.comps.values().map(comp_bytes).sum();
@@ -3089,16 +3119,19 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         if let Some(a) = as_path(p) {
             return self.as_entry(rel, p, a);
         }
+        if let Some(t) = self.top_target(rel, p) {
+            return Some(Ent::Link(t.len()));
+        }
+        if self.cfg.layout.plain() && p != "dynamic/README.md" && p.starts_with("dynamic/") && p.ends_with("/README.md") {
+            self.comps.get_mut(rel)?.hidden.insert(p.to_string(), layout::RESULTS_README.into());
+        }
         {
             let c = self.comps.get(rel)?;
-            if let Some(t) = c.links.get(p) {
-                return Some(Ent::Link(t.len()));
-            }
             if let Some(b) = c.files.get(p).or_else(|| c.hidden.get(p)) {
                 if p.starts_with('_') {
                     return None;
                 }
-                return Some(Ent::File(b.len() as u64, p.starts_with("bin/")));
+                return Some(Ent::File(b.len() as u64, p.starts_with("bin/") && !p.ends_with(".md")));
             }
             if c.is_dir(p) {
                 return Some(Ent::Dir);
@@ -3346,10 +3379,18 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         a
     }
 
-    /// Where `DIR/.@` points in mount mode: up to the root, then `.__duckeye/KEY`.
-    fn link_target(&self, dir: &Path) -> String {
+    /// Where the link for `rel` points in mount mode: up to the root, then `.__duckeye/KEY`,
+    /// then for a file its name, and in layout c for a folder its own companion.
+    fn link_target(&self, rel: &Path) -> String {
+        let file = self.cfg.layout == layout::Layout::C && self.abs(rel).is_file();
+        let dir = if file { rel.parent().unwrap_or(Path::new("")) } else { rel };
+        let tail = match rel.file_name() {
+            Some(n) if file => format!("/{}", n.to_string_lossy()),
+            _ if self.cfg.layout == layout::Layout::C => format!("/{}", layout::Layout::C.folder()),
+            _ => String::new(),
+        };
         let up = "../".repeat(dir.components().count());
-        format!("{up}{STORE}/{}", store_key(dir))
+        format!("{up}{STORE}/{}{tail}", store_key(dir))
     }
 
     fn attr_of(&mut self, ino: u64, n: &Node) -> Option<FileAttr> {
@@ -3418,8 +3459,8 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                         }
                         Node::Real(c)
                     }
-                } else if name == DOT && self.dot_here(&dir) && self.real_dir(&dir) {
-                    Node::Link(dir)
+                } else if let Some(t) = self.link_of(&dir, name) {
+                    Node::Link(t)
                 } else if name == STORE && dir.as_os_str().is_empty() && !self.off {
                     Node::Store
                 } else {
@@ -3439,10 +3480,12 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 // same node as `SUB/.@/`. Real names never start with `.`, so they never clash
                 // with `.@` or `.duckeye`.
                 let c = dir.join(name);
-                if name == DOT {
+                if name == self.cfg.layout.folder() {
                     Node::View(dir, String::new())
                 } else if name == ".duckeye" && self.cfg.bin {
                     Node::Meta(dir, String::new())
+                } else if self.cfg.layout == layout::Layout::B && name == "README.md" && !self.abs(&c).exists() {
+                    Node::Meta(dir, name.into())
                 } else if name.starts_with('.') || !self.has_comp(&c) {
                     return Err(libc::ENOENT);
                 } else if self.abs(&c).is_dir() {
@@ -3455,7 +3498,16 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                     Node::View(c, String::new())
                 }
             }
-            Node::View(rel, p) => Node::View(rel, if p.is_empty() { name.to_string() } else { format!("{p}/{name}") }),
+            Node::View(rel, p) => {
+                let name = if self.cfg.layout.plain() {
+                    self.ensure(&rel);
+                    layout::inner(&p, name, self.is_db(&rel))
+                } else {
+                    name
+                };
+                let p = layout::join(&p, name);
+                Node::View(rel, p)
+            }
             Node::Meta(dir, p) => Node::Meta(dir, if p.is_empty() { name.to_string() } else { format!("{p}/{name}") }),
             Node::Link(_) | Node::Readme => return Err(libc::ENOTDIR),
         };
@@ -3478,7 +3530,7 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         match self.node(ino).ok_or(libc::ENOENT)? {
             Node::Link(dir) => Ok(self.link_target(&dir).into_bytes()),
             Node::View(rel, p) if matches!(self.entry(&rel, &p), Some(Ent::Link(_))) => {
-                self.comps.get(&rel).and_then(|c| c.links.get(&p)).map(|t| t.clone().into_bytes()).ok_or(libc::EINVAL)
+                self.top_target(&rel, &p).map(String::into_bytes).ok_or(libc::EINVAL)
             }
             Node::Real(rel) if !self.cfg.serve => {
                 use std::os::unix::ffi::OsStrExt;
@@ -3576,7 +3628,16 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                     .collect();
                 names.sort_by(|a, b| a.0.cmp(&b.0));
                 if self.dot_here(dir) {
-                    entries.push((Node::Link(dir.clone()), FileType::Symlink, DOT.into()));
+                    let entry = self.cfg.layout.entry();
+                    entries.push((Node::Link(dir.clone()), FileType::Symlink, entry.into()));
+                    if self.cfg.layout == layout::Layout::C {
+                        for (n, _) in &names {
+                            let shown = format!("{n}{entry}");
+                            if let Some(t) = self.link_of(dir, &shown) {
+                                entries.push((Node::Link(t), FileType::Symlink, shown));
+                            }
+                        }
+                    }
                 }
                 for (name, kind) in names {
                     entries.push((Node::Real(dir.join(&name)), kind, name));
@@ -3596,7 +3657,10 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
                 names.sort();
                 // The folder's own companion, listed for `ls -a`; nothing is built to list it.
-                entries.push((Node::View(dir.clone(), String::new()), FileType::Directory, DOT.into()));
+                entries.push((Node::View(dir.clone(), String::new()), FileType::Directory, self.cfg.layout.folder().into()));
+                if self.cfg.layout == layout::Layout::B && !names.iter().any(|n| n == "README.md") {
+                    entries.push((Node::Meta(dir.clone(), "README.md".into()), FileType::RegularFile, "README.md".into()));
+                }
                 for name in names {
                     let c = dir.join(&name);
                     if name.starts_with('.') || !self.has_comp(&c) {
@@ -3620,8 +3684,11 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                     let parts: Vec<&str> = q.split('/').collect();
                     match parse_terms(&parts) {
                         Ok(_) => RESULTS.iter().map(|r| (r.to_string(), false)).collect(),
-                        Err(_) => vec![("error.txt".into(), false)],
+                        Err(_) => vec![("error.txt".to_string(), false)],
                     }
+                    .into_iter()
+                    .chain(self.cfg.layout.plain().then(|| ("README.md".to_string(), false)))
+                    .collect()
                 } else if p == "as" || p.starts_with("as/") {
                     if !self.ensure(rel) {
                         return Err(libc::ENOENT);
@@ -3638,15 +3705,21 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                     }
                     v
                 };
+                let (plain, db) = (self.cfg.layout.plain(), self.is_db(rel));
                 for (name, is_dir) in list {
-                    let cp = if p.is_empty() { name.clone() } else { format!("{p}/{name}") };
+                    if plain && layout::unlisted(p, &name) {
+                        continue;
+                    }
+                    let cp = layout::join(p, &name);
                     let kind = if is_dir { FileType::Directory } else { FileType::RegularFile };
-                    entries.push((Node::View(rel.clone(), cp), kind, name));
+                    let shown = if plain { layout::outer(p, &name, db).to_string() } else { name };
+                    entries.push((Node::View(rel.clone(), cp), kind, shown));
                 }
                 if p.is_empty() && self.cfg.show {
                     let links: Vec<String> = self.comps.get(rel).map(|c| c.links.keys().cloned().collect()).unwrap_or_default();
                     for name in links {
-                        entries.push((Node::View(rel.clone(), name.clone()), FileType::Symlink, name));
+                        let shown = if plain { layout::outer("", &name, db).to_string() } else { name.clone() };
+                        entries.push((Node::View(rel.clone(), name), FileType::Symlink, shown));
                     }
                 }
             }
@@ -3670,6 +3743,7 @@ impl Core {
     fn meta_file(&self, dir: &Path, p: &str) -> Option<Vec<u8>> {
         match p {
             "bin/set-format" => Some(SET_FORMAT_SH.as_bytes().to_vec()),
+            "README.md" => Some(self.dot_readme(dir).into_bytes()),
             "config" => Some(pin_list(&self.abs(dir), &self.src).into_bytes()),
             _ => None,
         }
@@ -4042,7 +4116,7 @@ struct Opts {
 }
 
 const USAGE: &str = "usage:
-  duckeyefs [--write=edit|views] [--hide] [--bin|--no-bin] [--cache-mb N] [--max-file-mb N] [--log FILE] [--foreground] SOURCE MOUNTPOINT
+  duckeyefs [--write=edit|views] [--layout a|b|c] [--hide] [--bin|--no-bin] [--cache-mb N] [--max-file-mb N] [--log FILE] [--foreground] SOURCE MOUNTPOINT
   duckeyefs serve [--write=edit|views] [--foreground] [--log FILE] [--cache-mb N] [--max-file-mb N] [--bin|--no-bin] [--hide]
   duckeyefs link [--all] [--no-git-exclude] SRC
   duckeyefs unlink SRC
@@ -4201,6 +4275,7 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
         max_file: o.max_file_mb << 20,
         cache: o.cache_mb << 20,
         write: o.write,
+        layout: o.layout,
         ext: Default::default(),
     };
     let mut core = Core {
@@ -4259,7 +4334,15 @@ fn cmd_mount(o: Opts) {
     run_fs(core, &mnt);
 }
 
+/// The server and `link` know layout a only.
+fn only_a(o: &Opts) {
+    if o.layout.plain() {
+        fail("--layout b and c work with a direct mount only: duckeyefs --layout b SOURCE MOUNTPOINT");
+    }
+}
+
 fn cmd_serve(o: Opts) {
+    only_a(&o);
     if !o.pos.is_empty() {
         fail(USAGE);
     }
@@ -4345,6 +4428,7 @@ fn our_link(dir: &Path, mnt: &Path) -> bool {
 }
 
 fn cmd_link(o: Opts) {
+    only_a(&o);
     if o.pos.len() != 1 {
         fail(USAGE);
     }
@@ -4459,6 +4543,7 @@ fn cmd_status() {
 /// `mount [SRC]`: start the server if it is not running, then link SRC (default `.`).
 /// The server is started as `serve` with the serve options given here, so it detaches as usual.
 fn cmd_up(mut o: Opts) {
+    only_a(&o);
     if o.pos.len() > 1 {
         fail(USAGE);
     }

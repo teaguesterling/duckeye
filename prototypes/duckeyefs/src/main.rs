@@ -5179,6 +5179,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The server is ready without the extensions: the first build loads them, with autoload
+    /// off from the start.
+    #[test]
+    fn the_server_starts_before_its_extensions_load() {
+        let root = private_tmp("late-ext");
+        probe_folder(&root, "d", 1);
+        let core = test_core(&root);
+        let one = |sql: &str| query(&core.lock().unwrap().db, sql).unwrap().1[0][0].clone().unwrap();
+        let loaded = "SELECT loaded::VARCHAR FROM duckdb_extensions() WHERE extension_name = 'sitting_duck'";
+        assert_eq!(one(loaded), "false", "an extension was loaded before the first build");
+        assert_eq!(one("SELECT current_setting('autoload_known_extensions')::VARCHAR"), "false");
+        prebuild(&core, Path::new("d/probe-00.md"));
+        assert_eq!(one(loaded), "true");
+        assert!(!core.lock().unwrap().comps[Path::new("d/probe-00.md")].files.contains_key("error.txt"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A TMPDIR that is a dangling link or a plain file still gives a cache: the same checks
     /// run on a base in the fallback folder, and the link is never followed to make a folder.
     #[test]

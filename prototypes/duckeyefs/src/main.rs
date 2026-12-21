@@ -5075,6 +5075,30 @@ mod tests {
         assert!(done.is_ok(), "a folder build did not end under one-file reads");
     }
 
+    /// A folder whose companions are larger than the cache never has every file fresh at
+    /// once. Its build still ends, or one read keeps the server building for good.
+    #[test]
+    fn a_folder_larger_than_the_cache_ends_its_build() {
+        let root = private_tmp("over-cache");
+        fs::create_dir_all(root.join("d")).unwrap();
+        for i in 0..3 {
+            let body = "some words in one line\n\n".repeat(25_000);
+            fs::write(root.join("d").join(format!("probe-{i}.md")), format!("# T{i}\n\n{body}")).unwrap();
+        }
+        let core = test_core(&root);
+        core.lock().unwrap().cfg.cache = 1 << 20; // --cache-mb 1; the three files alone are larger
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = core.clone();
+        std::thread::spawn(move || {
+            prebuild(&c, Path::new("d"));
+            let _ = tx.send(());
+        });
+        // Far above the time of a few builds: only a loop without end runs into it.
+        assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok(), "the folder build did not end");
+        assert!(core.lock().unwrap().ensure(Path::new("d")), "the request did not finish");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A build that panics leaves no `building` mark and gives an `error.txt`; other files build.
     #[test]
     fn a_build_that_panics_clears_its_mark() {

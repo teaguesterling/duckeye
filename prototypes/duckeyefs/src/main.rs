@@ -5104,6 +5104,22 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A folder whose logs hold no entry lists the same names before and after the first build.
+    #[test]
+    fn a_folder_of_empty_logs_keeps_its_names() {
+        let root = private_tmp("list-nolog");
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/a.md"), "# A\n").unwrap();
+        fs::write(root.join("d/e.log"), "").unwrap();
+        let mut core = make_core(root.clone(), &parse(&[]), false, PathBuf::new());
+        let ino = core.ino(Node::View(PathBuf::from("d"), String::new()));
+        let names = |c: &mut Core| c.do_readdir(ino).unwrap().into_iter().map(|e| e.2).collect::<Vec<_>>();
+        let plain = names(&mut core);
+        assert!(core.ensure(Path::new("d")));
+        assert_eq!(names(&mut core), plain, "the names differ after a build");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A TMPDIR that is a dangling link or a plain file still gives a cache: the same checks
     /// run on a base in the fallback folder, and the link is never followed to make a folder.
     #[test]

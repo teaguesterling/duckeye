@@ -5161,6 +5161,24 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A code file is parsed once per build. Counted by the query log, not by a clock.
+    #[test]
+    fn a_code_build_parses_the_file_once() {
+        let dir = private_tmp("one-parse");
+        let f = dir.join("a.py");
+        fs::write(&f, "import os\n\n\ndef f():\n    return os\n").unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("LOAD sitting_duck;").unwrap();
+        db.execute_batch("CALL enable_logging('QueryLog');").unwrap();
+        let c = build_ast(&db, &f.to_string_lossy(), "python").unwrap();
+        assert!(c.files.contains_key("ast/fn/f") && c.files.contains_key("ast/imports.tsv"));
+        let n: i64 = db
+            .query_row("SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND regexp_matches(message, 'read_ast\\(')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "statements that parse the file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A TMPDIR that is a dangling link or a plain file still gives a cache: the same checks
     /// run on a base in the fallback folder, and the link is never followed to make a folder.
     #[test]

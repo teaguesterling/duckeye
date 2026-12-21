@@ -5139,7 +5139,12 @@ mod tests {
         });
         // Far above the time of a few builds: only a loop without end runs into it.
         assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok(), "the folder build did not end");
-        assert!(core.lock().unwrap().ensure(Path::new("d")), "the request did not finish");
+        let mut c = core.lock().unwrap();
+        assert!(c.ensure(Path::new("d")), "the request did not finish");
+        let o = String::from_utf8(c.comps[Path::new("d")].files["outline.tsv"].clone()).unwrap();
+        for i in 0..3 {
+            assert!(o.contains(&format!("probe-{i}.md")), "a file is missing from the folder outline: {o}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

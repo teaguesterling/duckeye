@@ -3766,6 +3766,9 @@ fn failed_comp(root: &Path, rel: &Path, abs: &Path, md: &fs::Metadata, why: &str
 /// connection of its own. A thread takes a file only when it starts it, and a file that
 /// another thread builds is waited for, so no file is built twice.
 fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
+    // Passes that start builds: the second takes a file that changed during the first. A folder
+    // larger than the cache is never all fresh, so more passes cannot help; `ensure` finishes.
+    let mut passes = 0;
     loop {
         let (todo, dbs, cfg, src, one) = {
             let c = core.lock().unwrap();
@@ -3778,6 +3781,10 @@ fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
+            if passes == 2 {
+                return;
+            }
+            passes += 1;
             let dbs: Vec<Option<Connection>> = (0..stale.len().min(build_limit())).map(|_| c.db.try_clone().ok()).collect();
             let one = !c.abs(rel).is_dir();
             (stale, dbs, c.cfg.clone(), c.src.clone(), one)

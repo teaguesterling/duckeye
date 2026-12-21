@@ -2808,7 +2808,9 @@ fn build_file(db: &Connection, cfg: &Cfg, root: &Path, rel: &Path, abs: &Path, m
     let built = if md.len() > cfg.max_file {
         Err(format!("the file is {} MB, more than --max-file-mb {}", md.len() >> 20, cfg.max_file >> 20))
     } else {
-        load_exts(db, cfg);
+        if !matches!(model, Model::Log) {
+            load_exts(db, cfg);
+        }
         build_model(db, model, &p)
     };
     let st = stamp_of(md);

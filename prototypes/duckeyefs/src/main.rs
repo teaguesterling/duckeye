@@ -3006,7 +3006,7 @@ impl Core {
             }
         }
         put_outline(&mut c, &rows);
-        if !logs.is_empty() {
+        if self.has_log(kids) {
             let cols = strs(&LOG_COLS);
             c.files.insert("log.tsv".into(), render_tsv(&cols, &logs).into_bytes());
             c.hidden.insert("log.json".into(), render_jsonl(&cols, &logs).into_bytes());
@@ -3472,6 +3472,12 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
     /// The names at the top of a folder's companion, with no file built. From the companion
     /// when every file is already built; else from the files' models: `log.tsv` is there when
     /// a file is a log (a log that builds with no entries would make it differ: not checked).
+    /// Whether a folder of these files has a `log.tsv`, told from the names, so the listing
+    /// before a build and the views after it agree. Its logs may hold no entry.
+    fn has_log(&self, kids: &[PathBuf]) -> bool {
+        kids.iter().any(|k| matches!(model_for(&self.src, k), Some(Ok(Model::Log))))
+    }
+
     fn folder_list(&mut self, rel: &Path) -> Vec<(String, bool)> {
         if self.stale(rel).is_empty() && self.ensure(rel) {
             if let Some(c) = self.comps.get(rel) {
@@ -3485,7 +3491,7 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
             v.push(("bin".into(), true));
         }
         v.push(("dynamic".into(), true));
-        if kids.iter().any(|k| matches!(model_for(&self.src, k), Some(Ok(Model::Log)))) {
+        if self.has_log(&kids) {
             v.push(("log.tsv".into(), false));
         }
         v.push(("outline.tsv".into(), false));

@@ -31,9 +31,11 @@
 //! `excel` DuckDB extension; the log reader is the spike's own line parser, not duck_hunt; a
 //! subset of the formats in section 5. Tests: `./test.sh` (T1 to T9).
 
+mod edit;
+
 use duckdb::Connection;
 use fuser::{
-    FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, Request,
+    FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -316,6 +318,8 @@ struct Comp {
     pin: Option<String>,
     /// D16: a database file's ATTACH options (`READ_ONLY` or `TYPE sqlite, READ_ONLY`).
     attach: Option<String>,
+    /// `--write`: the views that take writes.
+    writable: BTreeMap<String, edit::Span>,
 }
 
 impl Comp {
@@ -335,6 +339,7 @@ impl Comp {
             links: BTreeMap::new(),
             pin: None,
             attach: None,
+            writable: BTreeMap::new(),
         }
     }
     fn unit_path(&self, i: usize) -> String {
@@ -2573,6 +2578,7 @@ struct Cfg {
     log_stderr: bool,
     max_file: u64,
     cache: u64,
+    write: Write,
     /// Set once the extensions are loaded; see `load_exts`.
     ext: std::sync::Arc<std::sync::OnceLock<()>>,
 }
@@ -2609,6 +2615,9 @@ struct Core {
     gid: u32,
     /// The targets of the requests in progress; `insert` drops nothing under them.
     holding: Vec<PathBuf>,
+    /// `--write`: the files open for writing, by handle number.
+    handles: HashMap<u64, edit::Handle>,
+    next_fh: u64,
 }
 
 fn stamp_of(md: &fs::Metadata) -> (i64, u64) {
@@ -2844,6 +2853,11 @@ fn build_file(db: &Connection, cfg: &Cfg, root: &Path, rel: &Path, abs: &Path, m
         verbs(&mut c, &cfg.cli, &cfg.duckdb, &[p.clone()], lang);
     }
     top_links(&mut c);
+    if cfg.write != Write::Off {
+        if let Some(lang) = edit::lang_of(model) {
+            edit::editable(&mut c, lang, cfg.write);
+        }
+    }
     log_line(cfg, &format!("built {} views of {} in {:.1} ms", c.files.len() + c.hidden.len(), rel.display(), t.elapsed().as_secs_f64() * 1e3));
     Some(c)
 }
@@ -3370,7 +3384,13 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 let m = fs::metadata(self.abs(rel)).ok()?.modified().ok()?;
                 match self.entry(rel, p)? {
                     Ent::Dir => Some(self.attr_view(ino, true, 0, m, false)),
-                    Ent::File(n, x) => Some(self.attr_view(ino, false, n, m, x)),
+                    Ent::File(n, x) => {
+                        let mut a = self.attr_view(ino, false, n, m, x);
+                        if self.writable(&Node::View(rel.clone(), p.clone())).is_some() {
+                            a.perm = 0o644;
+                        }
+                        Some(a)
+                    }
                     Ent::Link(n) => Some(self.attr_link(ino, n, m)),
                 }
             }
@@ -3444,6 +3464,12 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
 
     fn do_getattr(&mut self, ino: u64) -> Result<FileAttr, i32> {
         let n = self.node(ino).ok_or(libc::ENOENT)?;
+        // An open file has the size of what is written to it, even after a rename in the source.
+        if let Some(len) = self.handles.values().find(|h| h.ino == ino).map(|h| h.buf.len()) {
+            let mut a = self.attr_view(ino, false, len as u64, SystemTime::now(), false);
+            a.perm = 0o644;
+            return Ok(a);
+        }
         self.attr_of(ino, &n).ok_or(libc::ENOENT)
     }
 
@@ -3461,13 +3487,16 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         }
     }
 
-    fn do_read(&mut self, ino: u64, offset: i64, size: u32) -> Result<Vec<u8>, i32> {
+    fn do_read(&mut self, ino: u64, offset: i64, size: u32, fh: u64) -> Result<Vec<u8>, i32> {
         let n = self.node(ino).ok_or(libc::ENOENT)?;
         let slice = |b: &[u8]| {
             let a = (offset as usize).min(b.len());
             let z = (a + size as usize).min(b.len());
             b[a..z].to_vec()
         };
+        if let Some(h) = self.handles.get(&fh) {
+            return Ok(slice(&h.buf));
+        }
         match n {
             Node::Real(rel) if !self.cfg.serve => {
                 let mut buf = vec![0u8; size as usize];
@@ -3517,20 +3546,6 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         v.push(("outline.tsv".into(), false));
         v
     }
-
-    fn do_open(&mut self, _ino: u64, flags: i32) -> Result<(u64, bool), i32> {
-        if flags & libc::O_ACCMODE == libc::O_RDONLY { Ok((0, false)) } else { Err(libc::ENOSYS) }
-    }
-    fn do_write(&mut self, _fh: u64, _offset: i64, _data: &[u8]) -> Result<u32, i32> {
-        Err(libc::ENOSYS)
-    }
-    fn do_resize(&mut self, _ino: u64, _fh: Option<u64>, _size: u64) -> Result<(), i32> {
-        Err(libc::ENOSYS)
-    }
-    fn do_flush(&mut self, _fh: u64) -> Result<(), i32> {
-        Err(libc::ENOSYS)
-    }
-    fn do_release(&mut self, _fh: u64) {}
 
     fn do_readdir(&mut self, ino: u64) -> Result<Vec<(u64, FileType, String)>, i32> {
         let n = self.node(ino).ok_or(libc::ENOENT)?;
@@ -3696,6 +3711,8 @@ Run `duckeyefs link SRC` to put a `.@` link in each folder of SRC, then read `SR
 /// the lock, so a long build does not hold up a read of views that are already built.
 struct Fs {
     core: std::sync::Arc<std::sync::Mutex<Core>>,
+    /// How long the kernel keeps names and sizes: not at all when a write can change them.
+    ttl: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -3878,15 +3895,17 @@ impl Fs {
 impl Filesystem for Fs {
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let name = name.to_string_lossy().to_string();
+        let ttl = self.ttl;
         self.run(parent, Op::Child, move |c| match c.do_lookup(parent, &name) {
-            Ok(a) => reply.entry(&TTL, &a, 0),
+            Ok(a) => reply.entry(&ttl, &a, 0),
             Err(e) => reply.error(e),
         });
     }
 
     fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        let ttl = self.ttl;
         self.run(ino, Op::Attr, move |c| match c.do_getattr(ino) {
-            Ok(a) => reply.attr(&TTL, &a),
+            Ok(a) => reply.attr(&ttl, &a),
             Err(e) => reply.error(e),
         });
     }
@@ -3898,11 +3917,83 @@ impl Filesystem for Fs {
         });
     }
 
-    fn read(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, size: u32, _flags: i32, _lock: Option<u64>, reply: ReplyData) {
-        self.run(ino, Op::Attr, move |c| match c.do_read(ino, offset, size) {
+    fn read(&mut self, _req: &Request, ino: u64, fh: u64, offset: i64, size: u32, _flags: i32, _lock: Option<u64>, reply: ReplyData) {
+        self.run(ino, Op::Attr, move |c| match c.do_read(ino, offset, size, fh) {
             Ok(b) => reply.data(&b),
             Err(e) => reply.error(e),
         });
+    }
+
+    // Writes. Without `--write` the mount is read-only and the kernel sends none of these.
+    fn open(&mut self, _req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
+        self.run(ino, Op::Attr, move |c| match c.do_open(ino, flags) {
+            Ok((fh, direct)) => reply.opened(fh, if direct { fuser::consts::FOPEN_DIRECT_IO } else { 0 }),
+            Err(e) => reply.error(e),
+        });
+    }
+
+    fn write(&mut self, _req: &Request, _ino: u64, fh: u64, offset: i64, data: &[u8], _write_flags: u32, _flags: i32, _lock: Option<u64>, reply: ReplyWrite) {
+        let r = self.core.lock().unwrap().do_write(fh, offset, data);
+        match r {
+            Ok(n) => reply.written(n),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn setattr(&mut self, _req: &Request, ino: u64, _mode: Option<u32>, _uid: Option<u32>, _gid: Option<u32>, size: Option<u64>, _atime: Option<TimeOrNow>,
+        _mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, fh: Option<u64>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>,
+        _flags: Option<u32>, reply: ReplyAttr) {
+        let ttl = self.ttl;
+        self.run(ino, Op::Attr, move |c| {
+            // Mode, owner and times are not kept. A real file of the source takes no change.
+            let r = match c.node(ino) {
+                Some(Node::View(..)) => size.map_or(Ok(()), |n| c.do_resize(ino, fh, n)).and_then(|()| c.do_getattr(ino)),
+                _ => Err(libc::EROFS),
+            };
+            match r {
+                Ok(a) => reply.attr(&ttl, &a),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn flush(&mut self, _req: &Request, ino: u64, fh: u64, _lock: u64, reply: ReplyEmpty) {
+        self.run(ino, Op::Attr, move |c| match c.do_flush(fh) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        });
+    }
+
+    fn release(&mut self, _req: &Request, _ino: u64, fh: u64, _flags: i32, _lock: Option<u64>, _flush: bool, reply: ReplyEmpty) {
+        self.core.lock().unwrap().do_release(fh);
+        reply.ok();
+    }
+
+    // No new names and no removed ones: folders are read-only.
+    fn create(&mut self, _req: &Request, _parent: u64, _name: &OsStr, _mode: u32, _umask: u32, _flags: i32, reply: fuser::ReplyCreate) {
+        reply.error(libc::EROFS);
+    }
+    fn mknod(&mut self, _req: &Request, _parent: u64, _name: &OsStr, _mode: u32, _umask: u32, _rdev: u32, reply: ReplyEntry) {
+        reply.error(libc::EROFS);
+    }
+    fn mkdir(&mut self, _req: &Request, _parent: u64, _name: &OsStr, _mode: u32, _umask: u32, reply: ReplyEntry) {
+        reply.error(libc::EROFS);
+    }
+    fn symlink(&mut self, _req: &Request, _parent: u64, _name: &OsStr, _target: &Path, reply: ReplyEntry) {
+        reply.error(libc::EROFS);
+    }
+    fn link(&mut self, _req: &Request, _ino: u64, _parent: u64, _name: &OsStr, reply: ReplyEntry) {
+        reply.error(libc::EROFS);
+    }
+    fn unlink(&mut self, _req: &Request, _parent: u64, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(libc::EROFS);
+    }
+    fn rmdir(&mut self, _req: &Request, _parent: u64, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(libc::EROFS);
+    }
+    fn rename(&mut self, _req: &Request, _parent: u64, _name: &OsStr, _newparent: u64, _newname: &OsStr, _flags: u32, reply: ReplyEmpty) {
+        reply.error(libc::EROFS);
     }
 
     fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
@@ -3942,8 +4033,8 @@ struct Opts {
 }
 
 const USAGE: &str = "usage:
-  duckeyefs [--hide] [--bin|--no-bin] [--cache-mb N] [--max-file-mb N] [--log FILE] [--foreground] SOURCE MOUNTPOINT
-  duckeyefs serve [--foreground] [--log FILE] [--cache-mb N] [--max-file-mb N] [--bin|--no-bin] [--hide]
+  duckeyefs [--write=edit|views] [--hide] [--bin|--no-bin] [--cache-mb N] [--max-file-mb N] [--log FILE] [--foreground] SOURCE MOUNTPOINT
+  duckeyefs serve [--write=edit|views] [--foreground] [--log FILE] [--cache-mb N] [--max-file-mb N] [--bin|--no-bin] [--hide]
   duckeyefs link [--all] [--no-git-exclude] SRC
   duckeyefs unlink SRC
   duckeyefs mount [--all] [--no-git-exclude] [serve options] [SRC]   serve if needed, then link SRC (default .)
@@ -4090,6 +4181,7 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
         log_stderr: std::env::var_os("DUCKEYEFS_LOG").is_some(),
         max_file: o.max_file_mb << 20,
         cache: o.cache_mb << 20,
+        write: o.write,
         ext: Default::default(),
     };
     let mut core = Core {
@@ -4105,6 +4197,8 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
         tick: 0,
         building: Default::default(),
         holding: Vec::new(),
+        handles: HashMap::new(),
+        next_fh: 0,
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
     };
@@ -4113,12 +4207,20 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
 }
 
 fn run_fs(core: Core, mnt: &Path) {
-    let opts = [MountOption::RO, MountOption::FSName("duckeyefs".into()), MountOption::Subtype("duckeyefs".into())];
+    let mut opts = vec![MountOption::FSName("duckeyefs".into()), MountOption::Subtype("duckeyefs".into())];
+    let mut ttl = TTL;
+    if core.cfg.write == Write::Off {
+        opts.push(MountOption::RO);
+    } else {
+        // The kernel enforces the modes: folders 0555, and 0644 only on a writable unit.
+        opts.push(MountOption::DefaultPermissions);
+        ttl = Duration::ZERO;
+    }
     if let Ok(db) = core.db.try_clone() {
         let cfg = core.cfg.clone();
         std::thread::spawn(move || load_exts(&db, &cfg));
     }
-    let fs = Fs { core: std::sync::Arc::new(std::sync::Mutex::new(core)) };
+    let fs = Fs { core: std::sync::Arc::new(std::sync::Mutex::new(core)), ttl };
     if let Err(e) = fuser::mount2(fs, mnt, &opts) {
         fail(&format!("mount at {}: {e}", mnt.display()));
     }
@@ -4358,10 +4460,17 @@ fn cmd_up(mut o: Opts) {
         if let Some(l) = &o.log {
             cmd.arg("--log").arg(l);
         }
+        match o.write {
+            Write::Off => {}
+            Write::Edit => drop(cmd.arg("--write=edit")),
+            Write::Views => drop(cmd.arg("--write=views")),
+        }
         let st = cmd.status().unwrap_or_else(|e| fail(&format!("cannot start the server: {e}")));
         if !st.success() {
             std::process::exit(st.code().unwrap_or(1));
         }
+    } else if o.write != Write::Off {
+        eprintln!("duckeyefs: a server already runs; --write takes effect only when it starts");
     }
     if o.pos.is_empty() {
         o.pos.push(".".into());
@@ -5443,7 +5552,7 @@ mod edit_tests {
         }
         fn read(&mut self, file: &str, view: &str) -> String {
             let i = self.ino(file, view);
-            String::from_utf8(self.core.do_read(i, 0, 1 << 20).unwrap()).unwrap()
+            String::from_utf8(self.core.do_read(i, 0, 1 << 20, 0).unwrap()).unwrap()
         }
         /// As an editor writes: open, truncate, write, close.
         fn put(&mut self, file: &str, view: &str, body: &str) -> Result<(), i32> {

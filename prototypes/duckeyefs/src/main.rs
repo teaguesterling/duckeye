@@ -2565,6 +2565,8 @@ struct Cfg {
     log_stderr: bool,
     max_file: u64,
     cache: u64,
+    /// Set once the extensions are loaded; see `load_exts`.
+    ext: std::sync::Arc<std::sync::OnceLock<()>>,
 }
 
 fn log_line(cfg: &Cfg, msg: &str) {
@@ -2654,6 +2656,7 @@ fn build_model(db: &Connection, model: Model, p: &str) -> Result<Comp, String> {
 /// own layout; `as/MODEL/X` reads `X`, then `MODEL/X`, of this companion.
 fn build_as(db: &Connection, cfg: &Cfg, p: &str, spec: &str, md: &fs::Metadata) -> Comp {
     let name = file_name(p);
+    load_exts(db, cfg);
     let mut c = if md.len() > cfg.max_file {
         Err(format!("the file is {} MB, more than --max-file-mb {}", md.len() >> 20, cfg.max_file >> 20))
     } else if let Some(sub) = spec.strip_prefix("log:") {
@@ -2684,12 +2687,13 @@ fn build_as(db: &Connection, cfg: &Cfg, p: &str, spec: &str, md: &fs::Metadata) 
 
 /// The models `as/` lists, and the formats `as/MODEL/fmt/` lists.
 const AS_MODELS: [&str; 4] = ["doc", "ast", "log", "data"];
-fn as_formats(db: &Connection, model: &str) -> Vec<String> {
+fn as_formats(db: &Connection, cfg: &Cfg, model: &str) -> Vec<String> {
     let v: &[&str] = match model {
         "doc" => &["markdown", "docx", "odt", "epub", "rst"],
         "data" => &["csv", "tsv", "parquet", "json", "jsonl", "yaml", "xlsx", "duckdb", "sqlite"],
         "ast" => &["py", "rs", "go", "js", "ts", "c", "cpp", "java", "rb", "sh", "sql", "lua", "php", "swift", "kt", "cs", "zig"],
         "log" => {
+            load_exts(db, cfg);
             return query(db, "SELECT format FROM duck_hunt_formats() ORDER BY 1")
                 .map(|(_, r)| r.into_iter().filter_map(|x| x[0].clone()).collect())
                 .unwrap_or_default();
@@ -2804,6 +2808,7 @@ fn build_file(db: &Connection, cfg: &Cfg, root: &Path, rel: &Path, abs: &Path, m
     let built = if md.len() > cfg.max_file {
         Err(format!("the file is {} MB, more than --max-file-mb {}", md.len() >> 20, cfg.max_file >> 20))
     } else {
+        load_exts(db, cfg);
         build_model(db, model, &p)
     };
     let st = stamp_of(md);
@@ -3141,7 +3146,7 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         }
         Some(match as_path(p)? {
             AsPath::Root => AS_MODELS.iter().map(|m| (m.to_string(), true)).collect(),
-            AsPath::Fmt(m) => as_formats(&self.db, &m).into_iter().map(|f| (f, true)).collect(),
+            AsPath::Fmt(m) => as_formats(&self.db, &self.cfg, &m).into_iter().map(|f| (f, true)).collect(),
             AsPath::Model(m) => {
                 let mut v = self.as_inner_list(rel, &m, "")?;
                 v.push(("fmt".into(), true));
@@ -3185,7 +3190,7 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
             AsPath::In(spec, inner) => (spec, inner),
         };
         if let Some(sub) = spec.strip_prefix("log:") {
-            let known = as_formats(&self.db, "log");
+            let known = as_formats(&self.db, &self.cfg, "log");
             if !known.is_empty() && !known.iter().any(|f| f == sub) {
                 return None;
             }
@@ -4016,13 +4021,20 @@ fn detach(mnt: &Path, log: &Option<PathBuf>, what: &str) {
     }
 }
 
-/// The server's connection: the extensions loaded by name, then autoload off, so no read of a
-/// file or a database loads another extension or reaches the network.
+/// Load the extensions by name, once for the database. The server does this beside the mount,
+/// so it is ready at once; a build waits here until it is done.
+fn load_exts(db: &Connection, cfg: &Cfg) {
+    cfg.ext.get_or_init(|| {
+        for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "duck_hunt", "json", "parquet"] {
+            let _ = db.execute_batch(&format!("LOAD {e};"));
+        }
+    });
+}
+
+/// The server's connection: autoload off before any file is read, so no read of a file or a
+/// database loads an extension or reaches the network. `load_exts` loads them by name.
 fn open_db() -> Connection {
     let db = Connection::open_in_memory().unwrap_or_else(|e| fail(&format!("duckdb: {e}")));
-    for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "duck_hunt", "json", "parquet"] {
-        let _ = db.execute_batch(&format!("LOAD {e};"));
-    }
     db.execute_batch("SET autoload_known_extensions = false").unwrap_or_else(|e| fail(&format!("duckdb: autoload could not be turned off: {e}")));
     db
 }
@@ -4051,6 +4063,7 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
         log_stderr: std::env::var_os("DUCKEYEFS_LOG").is_some(),
         max_file: o.max_file_mb << 20,
         cache: o.cache_mb << 20,
+        ext: Default::default(),
     };
     let mut core = Core {
         src,
@@ -4074,6 +4087,10 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
 
 fn run_fs(core: Core, mnt: &Path) {
     let opts = [MountOption::RO, MountOption::FSName("duckeyefs".into()), MountOption::Subtype("duckeyefs".into())];
+    if let Ok(db) = core.db.try_clone() {
+        let cfg = core.cfg.clone();
+        std::thread::spawn(move || load_exts(&db, &cfg));
+    }
     let fs = Fs { core: std::sync::Arc::new(std::sync::Mutex::new(core)) };
     if let Err(e) = fuser::mount2(fs, mnt, &opts) {
         fail(&format!("mount at {}: {e}", mnt.display()));

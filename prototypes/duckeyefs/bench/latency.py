@@ -4,6 +4,8 @@
   latency.py BINARY SOURCE OUT.tsv [--corpus NAME] [--commit SHA] [--layout main|dir]
              [--run N] [--ops a,b,c] [--cold-max 20] [--warm-n 10]
   latency.py --summary OUT.tsv [OUT.tsv ...]
+  latency.py --compare BASE_BIN HEAD_BIN REPO OUT.tsv [--runs 7] [--factor 1.5] [--floor-ms 50]
+             [--base-cli PATH] [--head-cli PATH]
 
 One TSV row per sample. States (the kernel page cache of the source is warm in all):
   cold     fresh process, empty cache folder, first op on that path
@@ -11,6 +13,10 @@ One TSV row per sample. States (the kernel page cache of the source is warm in a
   restart  fresh process, the cache folder from the cold run kept
 Each op group gets its own fresh process, so a cold sample is never made warm by an
 earlier op on the same path. Ops run as `ls` and `cat` child processes (spawn included).
+--compare is the CI check. It copies a corpus out of REPO, then runs BASE and HEAD in turn
+(order swapped each round), a fresh process and cache each time. It exits 1 if a head median is
+over the base median by both the factor and the floor, or if any sample fails. The table goes to
+stdout and to $GITHUB_STEP_SUMMARY.
 Python standard library only. It never touches a real runtime or state folder: the mount,
 XDG_RUNTIME_DIR, XDG_STATE_HOME, XDG_CACHE_HOME and TMPDIR are all private.
 --layout dir: folder views are at .@/DIR/.@/ (as in PR 106); main: at .@/DIR/.
@@ -29,7 +35,7 @@ def now():
 
 
 class Mount:
-    def __init__(self, binary, src, work, cache_dir):
+    def __init__(self, binary, src, work, cache_dir, extra_env=None):
         self.src, self.work = src, work
         self.mnt = os.path.join(work, "mnt")
         os.makedirs(self.mnt, exist_ok=True)
@@ -37,6 +43,7 @@ class Mount:
         self.env.update(
             XDG_RUNTIME_DIR=os.path.join(work, "run"), XDG_STATE_HOME=os.path.join(work, "state"),
             XDG_CACHE_HOME=os.path.join(work, "xdgcache"), TMPDIR=cache_dir)
+        self.env.update(extra_env or {})
         for k in ("XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):
             os.makedirs(self.env[k], exist_ok=True)
         os.chmod(self.env["XDG_RUNTIME_DIR"], 0o700)
@@ -89,7 +96,7 @@ def run(cmd, timeout=TIMEOUT):
         n = len(r.stdout)
         note = ""
         if r.returncode:
-            note = "err:" + r.stderr.decode("utf8", "replace").strip().splitlines()[-1][:80] if r.stderr.strip() else "err"
+            note = "err:" + r.stderr.decode("utf8", "replace").strip().splitlines()[-1][-80:] if r.stderr.strip() else "err"
         elif n == 0:
             note = "empty"
         elif r.stdout[:200].lstrip().lower().startswith((b"error", b"# error", b"cannot", b"could not")):
@@ -386,6 +393,122 @@ def summary(files):
         print("\t".join((*k, str(len(allm[k])), p50, p95, f"{max(allm[k]):.1f}", str(errs[k]))))
 
 
+# ---- compare base and head (the CI check) ---------------------------------------------
+def make_corpus(repo, dest):
+    """Copy files of the repo into dest, plus `small/`, a folder of three documents."""
+    skip = shutil.ignore_patterns("target", "__pycache__", ".*")
+    for d in ("docs", "prototypes/duckeyefs/src", "prototypes/duckeyefs/tests", "prototypes/duckeyefs/bench"):
+        shutil.copytree(os.path.join(repo, d), os.path.join(dest, d), ignore=skip)
+    os.makedirs(os.path.join(dest, "small"))
+    for f in pick(sorted(x for x in os.listdir(os.path.join(dest, "docs/duckeyefs")) if x.endswith(".md")), 3):
+        shutil.copy(os.path.join(dest, "docs/duckeyefs", f), os.path.join(dest, "small", f))
+
+
+def compare_plan(src):
+    """(first_path, [(op, kind, [path relative to the mount])]). No file is used by two ops,
+    so each first read of a path is cold."""
+    comp = lambda f: f"{os.path.dirname(f)}/.@/{os.path.basename(f)}"
+    # duckeyefs cuts a long section key, so only documents with a short first heading are used
+    docs = [f for f in walk(src) if f.endswith(".md") and not f.startswith("small/")
+            and 0 < len(first_heading(os.path.join(src, f)) or "") <= 40]
+    code = [f for f in walk(src) if f.endswith((".py", ".rs")) and first_def(os.path.join(src, f))]  # sel needs a match
+    if len(docs) < 13 or not code:
+        sys.exit(f"corpus too small: {len(docs)} documents, {len(code)} code files")
+    d = pick(docs, 13)
+    first, d = d[0], d[1:]
+    sel = [comp(f) + "/dynamic/sel:" + ("function_definition" if f.endswith(".py") else ".function") + "/hits" for f in pick(code, 2)]
+    return comp(first) + "/README.md", [
+        ("ls", "dir", [comp(f) + "/" for f in d[0::4]]),
+        ("readme", "file", [comp(f) + "/README.md" for f in d[1::4]]),
+        ("outline", "file", [comp(f) + "/outline.tsv" for f in d[2::4]]),
+        ("section", "file", [comp(f) + f"/doc/sec/{first_heading(os.path.join(src, f))}.md" for f in d[3::4]]),
+        ("folder-outline", "file", [".@/small/.@/outline.tsv"]),
+        ("sel", "file", sel),
+    ]
+
+
+def one_side(binary, cli, src, work, first, ops, warm_n):
+    """One fresh process. Yields (op, state, path, ms, bytes, rc, note)."""
+    m = Mount(binary, src, work, os.path.join(work, "cache"), {"DUCKEYEFS_CLI": cli} if cli else None)
+    try:
+        ms = m.start()
+        yield "start", "cold", "", ms or 0, 0, 0 if ms else 1, "" if ms else "no-mount"
+        if ms is None:
+            return
+        # The first view of a process also pays its one-time set-up, so it is a row of its own.
+        yield ("first-view", "cold", first, *run(["cat", f"{m.mnt}/{first}"]))
+        for op, kind, paths in ops:
+            for p in paths:
+                for state in ["cold"] + ["warm"] * warm_n:
+                    yield (op, state, p, *run(cmd_for(kind, f"{m.mnt}/{p}")))
+    finally:
+        m.stop()
+
+
+def median(v):
+    v = sorted(v)
+    return (v[(len(v) - 1) // 2] + v[len(v) // 2]) / 2
+
+
+def judge(times, bad, factor, floor):
+    """times: {(op, state): {side: {round: [ms]}}}. Return (markdown table, slow or failed rows)."""
+    lines = ["| op | state | base ms | head ms | head/base | result |", "|---|---|---|---|---|---|"]
+    failed = []
+    for (op, state), sides in times.items():
+        # median of the paths in a round, then median of the rounds
+        b, h = (median([median(v) for v in sides[s].values()]) if sides.get(s) else None for s in ("base", "head"))
+        if b is None or h is None:
+            res = "NO DATA"
+        elif h > b * factor and h - b > floor:
+            res = "SLOWER"
+        else:
+            res = "ok"
+        if (op, state) in bad:
+            res = "ERROR: " + bad[op, state]
+        if res != "ok":
+            failed.append(f"{op} ({state}): {res}")
+        fmt = lambda x: "-" if x is None else f"{x:.1f}"
+        ratio = f"{h / b:.2f}" if b and h is not None else "-"
+        lines.append(f"| {op} | {state} | {fmt(b)} | {fmt(h)} | {ratio} | {res.replace('|', '/')} |")
+    return "\n".join(lines), failed
+
+
+def compare(a):
+    base_bin, head_bin, repo, out = (os.path.abspath(x) for x in a.pos)
+    sides = {"base": (base_bin, a.base_cli), "head": (head_bin, a.head_cli)}
+    times, bad = {}, {}
+    work = tempfile.mkdtemp(prefix="latency-", dir=os.environ.get("TMPDIR"))
+    rec = {s: Rec(out, s, "", 0) for s in sides}
+    done = 0
+    try:
+        src = os.path.join(work, "src")
+        make_corpus(repo, src)
+        first, ops = compare_plan(src)
+        for r in range(a.runs):
+            for side in (("base", "head") if r % 2 == 0 else ("head", "base")):
+                d = os.path.join(work, "side")
+                for op, state, p, ms, nb, rc, note in one_side(*sides[side], src, d, first, ops, a.warm_n):
+                    rec[side].row(op, p, 0, state, r, ms, nb, rc, note)
+                    times.setdefault((op, state), {}).setdefault(side, {}).setdefault(r, []).append(ms)
+                    if rc or note:
+                        bad.setdefault((op, state), f"{side} rc={rc} {note}")
+                shutil.rmtree(d, ignore_errors=True)
+            done += 1
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        table, failed = judge(times, bad, a.factor, a.floor_ms)
+        if done < a.runs:
+            failed.append(f"only {done} of {a.runs} rounds ran")
+        verdict = "FAIL: " + "; ".join(failed) if failed else "PASS"
+        text = (f"### duckeyefs timing, base against head\n\n{done} rounds. Fails when head > base x{a.factor} "
+                f"and by more than {a.floor_ms:g} ms.\n\n{table}\n\n**{verdict}**\n")
+        print(text, flush=True)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                f.write(text)
+    sys.exit(1 if failed else 0)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("pos", nargs="*")
@@ -396,11 +519,23 @@ def main():
     ap.add_argument("--run", default="1")
     ap.add_argument("--ops", default="")
     ap.add_argument("--cold-max", type=int, default=20)
-    ap.add_argument("--warm-n", type=int, default=10)
+    ap.add_argument("--warm-n", type=int, default=None)
     ap.add_argument("--contention", action="store_true")
+    ap.add_argument("--compare", action="store_true", help="time BASE_BIN against HEAD_BIN; exit 1 on a clear slowdown")
+    ap.add_argument("--runs", type=int, default=7, help="--compare: rounds of base and head")
+    ap.add_argument("--factor", type=float, default=1.5)
+    ap.add_argument("--floor-ms", type=float, default=50)
+    ap.add_argument("--base-cli", default="", help="--compare: the duckeye that BASE_BIN runs")
+    ap.add_argument("--head-cli", default="")
     a = ap.parse_args()
     if a.summary:
         return summary(a.pos)
+    if a.warm_n is None:
+        a.warm_n = 3 if a.compare else 10
+    if a.compare:
+        if len(a.pos) != 4 or a.runs < 1:
+            ap.error("need BASE_BIN HEAD_BIN REPO OUT.tsv and --runs of 1 or more")
+        return compare(a)
     if len(a.pos) != 3:
         ap.error("need BINARY SOURCE OUT.tsv")
     a.binary, a.src, a.out = (os.path.abspath(x) for x in a.pos)

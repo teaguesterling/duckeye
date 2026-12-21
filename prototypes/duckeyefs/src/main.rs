@@ -5126,6 +5126,30 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A cache smaller than a folder's views still ends the folder read, with every file in it.
+    #[test]
+    fn a_folder_read_ends_with_no_cache() {
+        let root = private_tmp("no-cache");
+        probe_folder(&root, "d", 3);
+        let core = test_core(&root);
+        core.lock().unwrap().cfg.cache = 0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = core.clone();
+        std::thread::spawn(move || {
+            prebuild(&c, Path::new("d"));
+            let _ = tx.send(());
+        });
+        // Far above the time of three small builds: only a loop without end runs into it.
+        assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok(), "the folder read did not end");
+        let mut c = core.lock().unwrap();
+        assert!(c.ensure(Path::new("d")));
+        let o = String::from_utf8(c.comps[Path::new("d")].files["outline.tsv"].clone()).unwrap();
+        for i in 0..3 {
+            assert!(o.contains(&format!("probe-{i:02}.md")), "a file is missing from the folder outline: {o}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A TMPDIR that is a dangling link or a plain file still gives a cache: the same checks
     /// run on a base in the fallback folder, and the link is never followed to make a folder.
     #[test]

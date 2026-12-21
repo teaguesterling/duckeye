@@ -731,4 +731,5 @@ umount MOUNTPOINT
 ```
 
 With a stock libduckdb, duckeyefs runs `LOAD markdown; LOAD duck_block_utils; LOAD
-sitting_duck; LOAD panduck;` at start, so the extensions must be installed for that DuckDB version.
+sitting_duck; LOAD panduck;` beside the mount, so the extensions must be installed for that DuckDB
+version. The mount is ready at once; the first build waits for the loads.

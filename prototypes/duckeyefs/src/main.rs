@@ -1575,9 +1575,9 @@ fn ident(s: &str) -> String {
 }
 
 /// D16 step 1 (spec 4.11): a `.duckdb` or `.sqlite` file, attached read-only. Listing runs
-/// its views: a view can load an installed extension by name, and then reach the network. Each table and
-/// view is a folder `data/SCHEMA/OBJECT/` with the views of a data file; `data/overview.md`
-/// lists the catalog. Table macros are listed only (executables come with catalog files).
+/// its views: a view can load an installed extension by name, and then reach the network.
+/// Each table and view is a folder `data/SCHEMA/OBJECT/` with the views of a data file;
+/// `data/overview.md` lists the catalog. Table macros are listed only (executables come with catalog files).
 /// `open_db` turns extension autoload and autoinstall off once, so no build downloads one.
 fn build_db(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("data", path);

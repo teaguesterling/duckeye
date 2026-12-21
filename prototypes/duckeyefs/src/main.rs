@@ -4899,6 +4899,24 @@ mod tests {
         assert_eq!(after, "false", "listing a database loaded the excel extension");
     }
 
+    /// A view can ask for an extension by name, past the autoload setting. With autoinstall
+    /// off, that call cannot download one while the server lists the view.
+    #[test]
+    fn listing_a_database_installs_no_extension() {
+        let dir = private_tmp("no-install");
+        let db = open_db();
+        let one = |sql: &str| query(&db, sql).unwrap().1[0][0].clone().unwrap();
+        assert_eq!(one("SELECT current_setting('autoinstall_known_extensions')::VARCHAR"), "false");
+        let installed = "SELECT installed::VARCHAR FROM duckdb_extensions() WHERE extension_name = 'inet'";
+        let f = dir.join("v.duckdb");
+        Connection::open(&f).unwrap().execute_batch("LOAD panduck; LOAD duck_block_utils; CREATE VIEW v AS SELECT panduck_ensure_extension('inet'); CREATE VIEW w AS SELECT duck_block_ensure_extension('inet');").unwrap();
+        let before = one(installed);
+        let _ = build_db(&db, Data::Duckdb, &f.to_string_lossy());
+        let after = one(installed);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(after, before, "listing a database installed an extension");
+    }
+
     // ---- Folder builds (items 2 to 4 of the folder-parallel task) ----
 
     /// The build places are global, so a test that builds takes this lock for its whole run:

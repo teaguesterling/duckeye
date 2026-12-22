@@ -2398,7 +2398,7 @@ if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
     *.md|*.markdown|*.txt|*.pdf|*.docx|*.html|*.htm|*.epub|*.odt|*.rtf|*.rst|*.org|*.tex|*.ipynb)
       if [[ -z ${DUCKEYE_NO_SPEC:-} && -f $f && $f != *://* && $f != *\** && $f != *\?* &&
             ( $mode == full || $mode == toc || $mode == section || $mode == search ) &&
-            -z $as_data$reader$sheet$rank_criterion$find_query${selector:-}${extract_kind:-}$explicit_doc &&
+            -z $as_data$reader$sheet$rank_criterion$find_query${extract_kind:-}$explicit_doc &&
             $out_fmt != unparse ]]; then
         case $(lower "$f") in
           *.md|*.markdown) spec_name=markdown norm=md ;;

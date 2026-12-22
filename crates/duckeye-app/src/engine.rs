@@ -512,7 +512,23 @@ mod tests {
         let run = |sql: String| conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE r AS FROM sqlite_query('duckeye_src', '{}')", sql.replace('\'', "''"))).map_err(|e| e.to_string());
         let before = std::fs::metadata(&outside).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let spill = "PRAGMA temp_store = FILE; PRAGMA cache_size = 10; WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 100000) SELECT count(*) AS n FROM (SELECT randomblob(200) AS b FROM c ORDER BY b)";
+        // One statement with no PRAGMA: a newer sqlite_scanner refuses a PRAGMA on a READ_ONLY attach,
+        // and the spill never ran. The sort (20 MB past SQLite's default 2 MB page cache) goes to disk.
+        let spill = "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 100000) SELECT count(*) AS n FROM (SELECT randomblob(200) AS b FROM c ORDER BY b)";
+        // The spill ran: SQLite's documented `sqlite3_temp_directory` points its temp files at a folder this
+        // test watches (SQLITE_TMPDIR did not move them in this process). Without this, "nothing outside"
+        // would pass on a spill that never happened. The setting is put back after the one run.
+        let probe = root.join("probe");
+        std::fs::create_dir_all(&probe).unwrap();
+        // Safety: a live handle; the symbol is SQLite's `char *sqlite3_temp_directory`, read by each temp file's creation.
+        let dir = unsafe { libc::dlsym(duckdb_handle().unwrap(), c"sqlite3_temp_directory".as_ptr()) }.cast::<*mut std::os::raw::c_char>();
+        assert!(!dir.is_null(), "this engine does not export sqlite3_temp_directory");
+        let mine = std::ffi::CString::new(probe.display().to_string()).unwrap().into_raw();
+        let probed = std::fs::metadata(&probe).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let ran = unsafe { let old = *dir; *dir = mine; let r = run(spill.into()); *dir = old; r };
+        ran.unwrap();
+        assert_ne!(std::fs::metadata(&probe).unwrap().modified().unwrap(), probed, "the spill made no temp file: this test checks nothing");
         let asked: Vec<_> = [format!("PRAGMA temp_store_directory = '{o}'; SELECT 1 AS x"), format!("PRAGMA main.Temp_Store_Directory('{o}'); SELECT 1 AS x"),
             format!("SELECT * FROM pragma_temp_store_directory('{o}')"), format!("PRAGMA data_store_directory = '{o}'; SELECT 1 AS x")]
             .into_iter().map(|sql| { let r = run(sql.clone()); let _ = run(spill.into()); (sql, r) }).collect();

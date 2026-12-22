@@ -4251,6 +4251,57 @@ has 'many: --help head shows #name'       "heading#Intro"               bash -c 
 # (d) --help says one piped row is one line.
 has 'many: --help says | wc -l counts rows' 'counts rows' bash -c "$DUCKEYE --help | head -40"
 
+# Many FILEs, read bugs #118-#122 (suite-usefulness findings on 91a99ca).
+MF=$TMP/mf; mkdir -p "$MF"
+printf '# One\n\nalpha\n\n```py\nx = 1\n```\n' >"$MF/a.md"
+printf '# Two\n\nbeta\n' >"$MF/b.md"
+printf '{"cells":[{"cell_type":"markdown","metadata":{},"source":["# Note\\n","gamma"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}' >"$MF/n.ipynb"
+printf "not a zip" >"$MF/bad.docx"
+# #118: a notebook in a FILE list keeps its rows, with file_path like the other formats.
+same '#118: a notebook in a FILE list has file_path, 2 distinct files' 2 \
+    "$DUCKEYE -d -t csv -c file_path '$MF/a.md' '$MF/n.ipynb' 2>/dev/null | tail -n +2 | sort -u | wc -l"
+_run $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/n.ipynb"
+[[ $_rc == 0 && -z $_err ]] && { pass=$((pass+1)); echo '  ok   #118: a notebook in a FILE list prints nothing on stderr'; } ||
+  { fail=$((fail+1)); printf '  FAIL #118: notebook in a list (rc %s, err %q)\n' "$_rc" "${_err:0:120}"; }
+# #118: a FILE that fails inside a read of many makes the run exit non-zero and is named.
+_run $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/bad.docx"
+[[ $_rc != 0 && $_err == *bad.docx* && $_out == *a.md* ]] && { pass=$((pass+1)); echo '  ok   #118: a FILE that fails in a list exits non-zero and is named'; } ||
+  { fail=$((fail+1)); printf '  FAIL #118: failing FILE in a list (rc %s, err %q)\n' "$_rc" "${_err:0:160}"; }
+# #119, #120: a quoted glob gives the same rows as the list the shell would make of it.
+mkdir -p "$MF/dx" "$MF/mix"
+if command -v pandoc >/dev/null; then
+  pandoc "$MF/a.md" -o "$MF/dx/x.docx" 2>/dev/null; pandoc "$MF/b.md" -o "$MF/dx/y.docx" 2>/dev/null
+  cp "$MF/dx/x.docx" "$MF/mix/x.docx"
+fi
+cp "$MF/a.md" "$MF/mix/a.md"; cp "$MF/n.ipynb" "$MF/mix/n.ipynb"
+# globeq NAME DIR GLOB: -d on the quoted GLOB and on the unquoted one print the same, non-empty rows.
+globeq() { local n=$1 d=$2 g=$3
+  _run bash -c "cd '$d' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path '$g'"; local q=$_out qe=$_err qr=$_rc
+  _run bash -c "cd '$d' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path $g"
+  if [[ $qr == 0 && -n $q && $q == "$_out" && $(wc -l <<<"$q") -gt 2 ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (quoted rc %s, err %q; list rc %s)\n' "$n" "$qr" "${qe:0:120}" "$_rc"; fi; }
+if [[ -f $MF/dx/x.docx ]]; then
+  globeq '#119: a quoted DOCX glob gives the rows of the list' "$MF/dx" '*.docx'
+  globeq '#120: a quoted glob with no extension gives the rows of the list' "$MF/mix" '*'
+else skipping '#119/#120: DOCX globs' 'needs pandoc'; fi
+# #121: -d -Q over many document FILEs keeps file_path (only a.md holds a code block).
+_run $DUCKEYE -d -t csv -c file_path -Q code "$MF/a.md" "$MF/b.md"
+[[ $_rc == 0 && $_out == *a.md* && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #121: -d -Q over a FILE list has file_path'; } ||
+  { fail=$((fail+1)); printf '  FAIL #121: -d -Q over a list (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:120}"; }
+_run bash -c "cd '$MF' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path -Q code '*.md'"
+[[ $_rc == 0 && $_out == *a.md* && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #121: -d -Q over a quoted glob has file_path'; } ||
+  { fail=$((fail+1)); printf '  FAIL #121: -d -Q over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:120}"; }
+# #122: -E over many FILEs puts file_path first; tables with other columns are refused.
+printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
+printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"
+_run $DUCKEYE -E table:1 -t csv "$MF/t1.md" "$MF/t2.md"
+[[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path,a,b* && $(tail -n +2 <<<"$_out" | cut -d, -f1 | sort -u | wc -l) == 2 && $(grep -c . <<<"$_out") == 3 ]] && { pass=$((pass+1)); echo '  ok   #122: -E over a FILE list has file_path first, one header, one row per file'; } ||
+  { fail=$((fail+1)); printf '  FAIL #122: -E over a list (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:120}"; }
+_run $DUCKEYE -E table:1 -t csv "$MF/t1.md" "$MF/t3.md"
+[[ $_rc == 65 && -z $_out && $_err == *'same columns'* && $_err == *t3.md* ]] && { pass=$((pass+1)); echo '  ok   #122: -E over tables with other columns is refused and prints no rows'; } ||
+  { fail=$((fail+1)); printf '  FAIL #122: -E over unlike tables (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:160}"; }
+no_leak '#122: -E on one FILE adds no file_path' 'file_path' $DUCKEYE -E table:1 -t csv "$MF/t1.md"
+
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then
   printf ', %d known-broken upstream' "$known"

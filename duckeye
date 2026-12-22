@@ -2177,8 +2177,27 @@ elif [[ $# == 1 && ! -e $f && $f == *[\*\?\[]* && $f != *://* ]]; then
   # link) would be dropped without a word. Then the glob is expanded here and run as a FILE
   # list, which names it and exits 66. A glob whose matches all read goes to DuckDB as before.
   shopt -s globstar nullglob; _g=($f); shopt -u globstar nullglob
+  # The readers take a glob for markdown and html only. A glob with no extension of its own
+  # ('d/*'), or one that matches a panduck format (docx, ipynb, ...), would reach DuckDB as a
+  # table name or a file called '*.docx' (#119, #120): it is expanded here and run as a FILE
+  # list, so each match is read by its own format.
+  _ex=; _gb=${f##*/}
+  [[ $_gb != *.[A-Za-z0-9]* || ${_gb##*.} == *[\*\?\[]* ]] && _ex=1
+  # -d -Q / -E / -x over a glob of documents: the one-glob read has no file_path column (#121).
+  [[ $mode == raw && -n ${selector:-}${as_data:-}${extract_kind:-}${find_query:-} ]] &&
+    case ${_gb,,} in *.md|*.markdown|*.html|*.htm) _ex=1 ;; esac
   for _x in "${_g[@]}"; do
-    if [[ ! -r $_x && ! -d $_x ]]; then
+    case ${_x,,} in *.docx|*.odt|*.epub|*.org|*.tex|*.rtf|*.textile|*.mediawiki|*.ipynb|*.rst) _ex=1 ;; esac
+  done
+  if [[ -n $_ex ]] && (( ${#_g[@]} )); then
+    _fl=(); for _y in "${_g[@]}"; do [[ -d $_y && ! -L $_y ]] || _fl+=("$_y"); done
+    if (( ${#_fl[@]} )); then
+      for _j in "${!orig_args[@]}"; do [[ ${orig_args[_j]} == "$f" ]] && unset 'orig_args[_j]'; done
+      orig_args=("${orig_args[@]}"); set -- "${_fl[@]}"; _lone=1
+    fi
+  fi
+  for _x in "${_g[@]}"; do
+    if [[ -z $_ex && ! -r $_x && ! -d $_x ]]; then
       # A directory the glob matched is skipped, as a readable glob skips it; a lone
       # unreadable match still takes the FILE-list route below, so it is named too.
       _fl=(); for _y in "${_g[@]}"; do [[ -d $_y && ! -L $_y ]] || _fl+=("$_y"); done
@@ -2199,23 +2218,45 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
   _hdr=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
     [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == csv || ${keep[_j+1]} == tsv ]] && _hdr=1
   done
-  _first=1
+  _first=1; many_fail=; _ef=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX")
+  # -E and -x over several FILEs: the tables become one csv/tsv table, so they must share
+  # their columns. The output is held until every FILE is read, and refused if they differ (#122).
+  _tab=; _of=; _h1=; [[ -n $_hdr && -n ${as_data:-}${extract_kind:-} ]] && { _tab=1; _of=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX"); _acc=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX"); }
   for _a in "$@"; do
     [[ $_a == -?* ]] && _a=./$_a   # a name that starts with - is a file, never an option
     if [[ $_a != *://* && $_a != - && ! -r $_a ]]; then
       printf 'duckeye: cannot read %s\n' "$_a" >&2; many_miss=1; continue
     fi
-    if [[ -n $_hdr && -z $_first ]]; then
-      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" | tail -n +2; _r=${PIPESTATUS[0]}
+    if [[ -n $_tab ]]; then
+      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef" >"$_of"; _r=$?
+      if [[ -s $_of ]]; then
+        _h=$(head -n1 "$_of")
+        if [[ -z $_h1 ]]; then _h1=$_h; cat "$_of" >>"$_acc"
+        elif [[ $_h != "$_h1" ]]; then
+          rm -f "$_ef" "$_of" "$_acc"
+          die "-E and -x over several FILEs need tables with the same columns: $_a has ${_h//$'\r'/}, the first has ${_h1//$'\r'/}" 65
+        else tail -n +2 "$_of" >>"$_acc"; fi
+      fi
+    elif [[ -n $_hdr && -z $_first ]]; then
+      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef" | tail -n +2; _r=${PIPESTATUS[0]}
     else
-      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a"; _r=$?
+      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"; _r=$?
     fi
+    cat "$_ef" >&2
     _first=
-    if (( _r == 0 )); then many_hit=1
+    # A child exits 1 for "no match", and also when DuckDB itself fails on its FILE. A DuckDB
+    # error line (Binder Error:, IO Error:, ...) on stderr tells the two apart: that FILE is
+    # named and the run exits non-zero, so a lost FILE is never a quiet success (#118).
+    if (( _r == 1 )) && grep -qE '^[A-Z][A-Za-z]+ Error: ' "$_ef"; then
+      printf 'duckeye: %s failed\n' "$_a" >&2; many_fail=1
+    elif (( _r == 0 )); then many_hit=1
     elif (( _r != 1 )); then many_rc=$_r; fi
   done
   [[ -n $many_hit && $many_rc == 1 ]] && many_rc=0
   [[ -n $many_miss ]] && many_rc=66
+  [[ -n $_tab ]] && cat "$_acc"
+  rm -f "$_ef" "$_of" "${_acc:-}"
+  [[ -n $many_fail ]] && many_rc=70
   exit "$many_rc"
 fi
 
@@ -3325,7 +3366,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
   # panduck's readers (docx, odt, epub, ...) have no filename option, so a glob of those
   # has no column; a FILE list does, from the literal name.
   if [[ $mode == raw && -z ${selector:-}${as_data}${extract_kind}${find_query} && -z $fmt ]]; then
-    if [[ -n ${DUCKEYE_FILE_COLUMN:-} && $from == read_*_blocks\(* || -n ${DUCKEYE_FILE_COLUMN:-} && $from == "$md_reader" ]]; then
+    if [[ -n ${DUCKEYE_FILE_COLUMN:-} && ( $from == read_*_blocks\(* || $from == read_panduck_doc\(* || $from == doc_reader\(* || $from == "$md_reader" ) ]]; then
       from="(SELECT '$src' AS file_path, * FROM $from)"
     elif [[ $f == *[\*\?\[]* && ! -e $f ]]; then
       case $from in
@@ -3462,12 +3503,19 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
        Pick one, e.g. -E table:1" 1
     else
       from="(SELECT unnest(b) FROM __duckeye_m ORDER BY ord)"
+      # Over many FILEs the matched blocks say which FILE they came from, as -d does (#121).
+      [[ -n ${DUCKEYE_FILE_COLUMN:-} && $mode == raw && -z ${as_data:-}${extract_kind:-} ]] &&
+        from="(SELECT '$src' AS file_path, * FROM $from)"
     fi
   elif [[ -n $as_data ]]; then
     die "-x and -E select blocks of a document, and $f is read as data, not as a document" 64
   elif [[ -n ${selector:-} && $from != ast_select\(* ]]; then
     die "-Q selects document blocks or code, and $f is read as data; drop -Q or use -w" 64
   fi
+
+  # -E and -x over many FILEs: the rows say which FILE they came from, as -d does (#122).
+  [[ -n ${DUCKEYE_FILE_COLUMN:-} && $mode == raw && -n ${as_data:-}${extract_kind:-} ]] &&
+    from="(SELECT '$src' AS file_path, * FROM $from)"
 
   # DuckDB's .mode jsonlines prints an EXTENSION-DEFINED type's label UNQUOTED at the
   # top level -- {"semantic_type":DEFINITION_MODULE} -- which is not valid JSON. The same

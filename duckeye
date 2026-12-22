@@ -4069,12 +4069,18 @@ CREATE OR REPLACE TEMP TABLE __sel AS
       doc="SELECT CASE
   WHEN (SELECT coalesce(bool_and(is_definition(semantic_type) AND is_construct(flags) AND name IS NOT NULL), true) FROM __sel)
   THEN (SELECT list(block) FROM ast_to_blocks_from('__seldoc'))
-  ELSE (SELECT flatten(list(duckeye_code_at(s.language, $stmt_text, s.start_line)
-                            ORDER BY s.file_path, s.start_line, s.node_id))
-        FROM __sel s JOIN (SELECT file_path, peek FROM __ast WHERE depth = 0) r ON r.file_path = s.file_path
-        WHERE NOT EXISTS (SELECT 1 FROM __sel p WHERE p.file_path = s.file_path
-                          AND p.node_id < s.node_id AND s.node_id <= p.node_id + p.descendant_count))
+  ELSE (SELECT flatten(list(CASE WHEN many AND rn = 1 THEN list_concat([duck_block_heading(file_path, 1)], c) ELSE c END
+                            ORDER BY file_path, start_line, node_id))
+        FROM (SELECT s.file_path, s.start_line, s.node_id,
+                     ${DUCKEYE_FILE_COLUMN:+true OR }(SELECT count(*) FROM __ast WHERE depth = 0) > 1 AS many,
+                     row_number() OVER (PARTITION BY s.file_path ORDER BY s.start_line, s.node_id) AS rn,
+                     duckeye_code_at(s.language, $stmt_text, s.start_line) AS c
+              FROM __sel s JOIN (SELECT file_path, peek FROM __ast WHERE depth = 0) r ON r.file_path = s.file_path
+              WHERE NOT EXISTS (SELECT 1 FROM __sel p WHERE p.file_path = s.file_path
+                                AND p.node_id < s.node_id AND s.node_id <= p.node_id + p.descendant_count)))
 END AS blocks"
+      # A match prints without its path, so over several FILEs (a glob, or a FILE list:
+      # DUCKEYE_FILE_COLUMN) the first match of each file gets a heading naming it (#126).
     elif [[ $mode == full ]]; then
       src_ast_pre="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src'$ast_lang_arg, peek := 'full');
 CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "

@@ -1189,9 +1189,10 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
 // ast
 
 /// duckeye-core's definitions rule (classes::definitions_cte), with the semantic type kept.
-fn defs_sql(lang: &str) -> String {
-    format!(
-        "WITH a AS (SELECT * FROM read_ast(?, '{lang}')), \
+/// Over `dkf_ast`, the temporary table `build_ast` fills: one parse serves every query.
+fn defs_sql() -> String {
+    String::from(
+        "WITH a AS (SELECT * FROM dkf_ast), \
      d0 AS (SELECT node_id, parent_id, descendant_count, name, type, start_line, end_line, split_part(peek, chr(10), 1) AS sig, \
             semantic_type_to_string(semantic_type) AS st, type ILIKE '%function%' OR type ILIKE '%method%' AS callable FROM a \
             WHERE is_definition(semantic_type) AND is_construct(flags) AND coalesce(name, '') <> '' AND depth > 0), \
@@ -1246,10 +1247,11 @@ fn short_kind(ty: &str) -> String {
 
 fn build_ast(db: &Connection, path: &str, lang: &str) -> Result<Comp, String> {
     let mut c = Comp::new("ast", path);
+    db.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE dkf_ast AS SELECT * FROM read_ast({}, '{lang}')", lit(path))).map_err(es)?;
     let rows: Vec<(String, String, String, i64, i64, i64, String, bool)> = {
-        let mut st = db.prepare_cached(&defs_sql(lang)).map_err(es)?;
+        let mut st = db.prepare(&defs_sql()).map_err(es)?;
         let r = st
-            .query_map([path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
             .map_err(es)?
             .collect::<Result<_, _>>()
             .map_err(es)?;
@@ -1366,16 +1368,14 @@ fn build_ast(db: &Connection, path: &str, lang: &str) -> Result<Comp, String> {
     // imports.tsv
     if let Ok((_, rows)) = query(
         db,
-        &format!(
-            "SELECT start_line::VARCHAR, split_part(peek, chr(10), 1) FROM read_ast({}, '{lang}') \
-             WHERE semantic_type_to_string(semantic_type) LIKE 'EXTERNAL_IMPORT%' AND is_construct(flags) ORDER BY start_line",
-            lit(path)
-        ),
+        "SELECT start_line::VARCHAR, split_part(peek, chr(10), 1) FROM dkf_ast \
+         WHERE semantic_type_to_string(semantic_type) LIKE 'EXTERNAL_IMPORT%' AND is_construct(flags) ORDER BY start_line",
     ) {
         if !rows.is_empty() {
             put_table(&mut c, "ast/imports", &strs(&["line", "text"]), &rows, false, false);
         }
     }
+    let _ = db.execute_batch("DROP TABLE dkf_ast");
     // Blocks: one per line, in its innermost unit.
     let spans: Vec<(i64, i64, usize)> = c.units.iter().enumerate().map(|(i, u)| (u.start.unwrap(), u.end.unwrap(), i)).collect();
     for (k, l) in lines.iter().enumerate() {
@@ -1574,32 +1574,23 @@ fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-/// D16 step 1 (spec 4.11): a `.duckdb` or `.sqlite` file, attached read-only with no
-/// extension autoloaded, so listing it runs nothing and reaches no network. Each table and
-/// view is a folder `data/SCHEMA/OBJECT/` with the views of a data file; `data/overview.md`
-/// lists the catalog. Table macros are listed only (executables come with catalog files).
-/// `autoload_known_extensions` is one setting of the whole database, shared by every clone of
-/// the connection, so builds that read a database file take turns: each one saves the setting,
-/// turns it off, and puts it back before the next one starts. Other builds do not wait.
-static AUTOLOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+/// D16 step 1 (spec 4.11): a `.duckdb` or `.sqlite` file, attached read-only. Listing runs
+/// its views: a view can load an installed extension by name, and then reach the network.
+/// Each table and view is a folder `data/SCHEMA/OBJECT/` with the views of a data file;
+/// `data/overview.md` lists the catalog. Table macros are listed only (executables come with catalog files).
+/// `open_db` turns extension autoload and autoinstall off once, so no build downloads one.
 fn build_db(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("data", path);
     let opts = if d == Data::Sqlite { "TYPE sqlite, READ_ONLY" } else { "READ_ONLY" };
     // A name of this build's own: a build detaches only what it attached.
     let an = format!("dkf_db{}", ATTACH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let turn = AUTOLOAD.lock().unwrap_or_else(|e| e.into_inner());
-    let (_, auto) = query(db, "SELECT current_setting('autoload_known_extensions')::VARCHAR").unwrap_or_default();
-    let auto = auto.first().and_then(|r| r[0].clone()).unwrap_or_else(|| "true".into());
-    let _ = db.execute_batch("SET autoload_known_extensions = false");
     let load = if d == Data::Sqlite {
         db.execute_batch("LOAD sqlite").map_err(|e| format!("reading a SQLite file needs the sqlite extension (INSTALL sqlite): {}", es(e)))
     } else {
         Ok(())
     };
     let res = load.and_then(|_| db.execute_batch(&format!("ATTACH {} AS {an} ({opts})", lit(path))).map_err(es)).and_then(|_| db_views(db, &mut c, d, &an));
-    let _ = db.execute_batch(&format!("DETACH DATABASE IF EXISTS {an}; SET autoload_known_extensions = {auto};"));
-    drop(turn);
+    let _ = db.execute_batch(&format!("DETACH DATABASE IF EXISTS {an}"));
     res?;
     c.attach = Some(opts.into());
     let rows = outline_rows(&c, &file_name(path));
@@ -2574,6 +2565,8 @@ struct Cfg {
     log_stderr: bool,
     max_file: u64,
     cache: u64,
+    /// Set once the extensions are loaded; see `load_exts`.
+    ext: std::sync::Arc<std::sync::OnceLock<()>>,
 }
 
 fn log_line(cfg: &Cfg, msg: &str) {
@@ -2606,6 +2599,8 @@ struct Core {
     building: std::collections::HashSet<PathBuf>,
     uid: u32,
     gid: u32,
+    /// The targets of the requests in progress; `insert` drops nothing under them.
+    holding: Vec<PathBuf>,
 }
 
 fn stamp_of(md: &fs::Metadata) -> (i64, u64) {
@@ -2661,6 +2656,7 @@ fn build_model(db: &Connection, model: Model, p: &str) -> Result<Comp, String> {
 /// own layout; `as/MODEL/X` reads `X`, then `MODEL/X`, of this companion.
 fn build_as(db: &Connection, cfg: &Cfg, p: &str, spec: &str, md: &fs::Metadata) -> Comp {
     let name = file_name(p);
+    load_exts(db, cfg);
     let mut c = if md.len() > cfg.max_file {
         Err(format!("the file is {} MB, more than --max-file-mb {}", md.len() >> 20, cfg.max_file >> 20))
     } else if let Some(sub) = spec.strip_prefix("log:") {
@@ -2691,12 +2687,13 @@ fn build_as(db: &Connection, cfg: &Cfg, p: &str, spec: &str, md: &fs::Metadata) 
 
 /// The models `as/` lists, and the formats `as/MODEL/fmt/` lists.
 const AS_MODELS: [&str; 4] = ["doc", "ast", "log", "data"];
-fn as_formats(db: &Connection, model: &str) -> Vec<String> {
+fn as_formats(db: &Connection, cfg: &Cfg, model: &str) -> Vec<String> {
     let v: &[&str] = match model {
         "doc" => &["markdown", "docx", "odt", "epub", "rst"],
         "data" => &["csv", "tsv", "parquet", "json", "jsonl", "yaml", "xlsx", "duckdb", "sqlite"],
         "ast" => &["py", "rs", "go", "js", "ts", "c", "cpp", "java", "rb", "sh", "sql", "lua", "php", "swift", "kt", "cs", "zig"],
         "log" => {
+            load_exts(db, cfg);
             return query(db, "SELECT format FROM duck_hunt_formats() ORDER BY 1")
                 .map(|(_, r)| r.into_iter().filter_map(|x| x[0].clone()).collect())
                 .unwrap_or_default();
@@ -2737,8 +2734,46 @@ fn as_path(p: &str) -> Option<AsPath> {
     Some(AsPath::In(m.into(), rest.into()))
 }
 
+/// Test support: a build of `probe-*` counts the builds that run at once (by source root) and
+/// takes 100 ms; a build of `boom-*` panics.
+#[cfg(test)]
+static PROBE: std::sync::Mutex<BTreeMap<String, (usize, usize)>> = std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+struct ProbeGuard(Option<String>);
+
+#[cfg(test)]
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if let Some(k) = &self.0 {
+            PROBE.lock().unwrap().get_mut(k).unwrap().0 -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_probe(root: &Path, name: &str) -> ProbeGuard {
+    if name.starts_with("boom-") {
+        panic!("a build that panics, for a test");
+    }
+    if !name.starts_with("probe-") {
+        return ProbeGuard(None);
+    }
+    let k = root.to_string_lossy().to_string();
+    {
+        let mut m = PROBE.lock().unwrap();
+        let e = m.entry(k.clone()).or_default();
+        e.0 += 1;
+        e.1 = e.1.max(e.0);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    ProbeGuard(Some(k))
+}
+
 fn build_file(db: &Connection, cfg: &Cfg, root: &Path, rel: &Path, abs: &Path, md: &fs::Metadata) -> Option<Comp> {
     let name = rel.file_name()?.to_string_lossy().to_string();
+    #[cfg(test)]
+    let _probe = test_probe(root, &name);
     let pin = pin_of(root, rel);
     let p = abs.to_string_lossy().to_string();
     let Some(found) = model_for(root, rel) else {
@@ -2773,6 +2808,9 @@ fn build_file(db: &Connection, cfg: &Cfg, root: &Path, rel: &Path, abs: &Path, m
     let built = if md.len() > cfg.max_file {
         Err(format!("the file is {} MB, more than --max-file-mb {}", md.len() >> 20, cfg.max_file >> 20))
     } else {
+        if !matches!(model, Model::Log) {
+            load_exts(db, cfg);
+        }
         build_model(db, model, &p)
     };
     let st = stamp_of(md);
@@ -2864,7 +2902,10 @@ impl Core {
         if total <= self.cfg.cache {
             return;
         }
-        let mut order: Vec<(u64, PathBuf)> = self.used.iter().filter(|(p, _)| **p != rel).map(|(p, t)| (*t, p.clone())).collect();
+        // Never a view that a request in progress needs: a folder's view needs all of its
+        // files at once, so a smaller cache would drop and build them without end.
+        let free = |p: &Path| p != rel && !self.holding.iter().any(|h| p.starts_with(h));
+        let mut order: Vec<(u64, PathBuf)> = self.used.iter().filter(|(p, _)| free(p)).map(|(p, t)| (*t, p.clone())).collect();
         order.sort();
         for (_, p) in order {
             if total <= self.cfg.cache {
@@ -2977,7 +3018,7 @@ impl Core {
             }
         }
         put_outline(&mut c, &rows);
-        if !logs.is_empty() {
+        if self.has_log(kids) {
             let cols = strs(&LOG_COLS);
             c.files.insert("log.tsv".into(), render_tsv(&cols, &logs).into_bytes());
             c.hidden.insert("log.json".into(), render_jsonl(&cols, &logs).into_bytes());
@@ -3107,7 +3148,7 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         }
         Some(match as_path(p)? {
             AsPath::Root => AS_MODELS.iter().map(|m| (m.to_string(), true)).collect(),
-            AsPath::Fmt(m) => as_formats(&self.db, &m).into_iter().map(|f| (f, true)).collect(),
+            AsPath::Fmt(m) => as_formats(&self.db, &self.cfg, &m).into_iter().map(|f| (f, true)).collect(),
             AsPath::Model(m) => {
                 let mut v = self.as_inner_list(rel, &m, "")?;
                 v.push(("fmt".into(), true));
@@ -3151,7 +3192,7 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
             AsPath::In(spec, inner) => (spec, inner),
         };
         if let Some(sub) = spec.strip_prefix("log:") {
-            let known = as_formats(&self.db, "log");
+            let known = as_formats(&self.db, &self.cfg, "log");
             if !known.is_empty() && !known.iter().any(|f| f == sub) {
                 return None;
             }
@@ -3440,6 +3481,35 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         }
     }
 
+    /// The names at the top of a folder's companion, with no file built. From the companion
+    /// when every file is already built; else from the files' models: `log.tsv` is there when
+    /// a file is a log (a log that builds with no entries would make it differ: not checked).
+    /// Whether a folder of these files has a `log.tsv`, told from the names, so the listing
+    /// before a build and the views after it agree. Its logs may hold no entry.
+    fn has_log(&self, kids: &[PathBuf]) -> bool {
+        kids.iter().any(|k| matches!(model_for(&self.src, k), Some(Ok(Model::Log))))
+    }
+
+    fn folder_list(&mut self, rel: &Path) -> Vec<(String, bool)> {
+        if self.stale(rel).is_empty() && self.ensure(rel) {
+            if let Some(c) = self.comps.get(rel) {
+                return c.children("");
+            }
+        }
+        let mut kids = Vec::new();
+        self.walk(rel, &mut kids);
+        let mut v = vec![("README.md".to_string(), false)];
+        if self.cfg.bin {
+            v.push(("bin".into(), true));
+        }
+        v.push(("dynamic".into(), true));
+        if self.has_log(&kids) {
+            v.push(("log.tsv".into(), false));
+        }
+        v.push(("outline.tsv".into(), false));
+        v
+    }
+
     fn do_readdir(&mut self, ino: u64) -> Result<Vec<(u64, FileType, String)>, i32> {
         let n = self.node(ino).ok_or(libc::ENOENT)?;
         let mut entries: Vec<(Node, FileType, String)> = Vec::new();
@@ -3506,6 +3576,8 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
             Node::View(rel, p) => {
                 let list: Vec<(String, bool)> = if p.is_empty() && !self.cfg.show {
                     Vec::new()
+                } else if p.is_empty() && fs::metadata(self.abs(rel)).is_ok_and(|m| m.is_dir()) {
+                    self.folder_list(rel)
                 } else if let Some(q) = p.strip_prefix("dynamic/") {
                     let parts: Vec<&str> = q.split('/').collect();
                     match parse_terms(&parts) {
@@ -3616,16 +3688,110 @@ fn build_target(core: &Core, ino: u64, op: Op) -> Option<PathBuf> {
     match (core.node(ino)?, op) {
         (Node::View(rel, _), Op::Child) => Some(rel),
         (Node::View(rel, p), Op::Attr) if !p.is_empty() => Some(rel),
+        // A plain listing of a folder companion builds no file: see `folder_list`.
+        (Node::View(rel, p), Op::List) if p.is_empty() && fs::metadata(core.abs(&rel)).is_ok_and(|m| m.is_dir()) => None,
         (Node::View(rel, p), Op::List) if !p.is_empty() || core.cfg.show => Some(rel),
         _ => None,
     }
 }
 
-/// Build what `rel` needs without the lock. Two threads never build the same file at once.
+/// How many builds run at once in the whole server. A folder build takes a place in line.
+/// A read of one file takes a free place when no folder build waits, else the one spare place
+/// that no folder build takes, so it waits for no folder: the server runs at most one build above the limit.
+struct Slots {
+    /// Places in use, the next ticket, the ticket that goes next, the spare place in use.
+    m: std::sync::Mutex<(usize, u64, u64, bool)>,
+    cv: std::sync::Condvar,
+}
+
+static SLOTS: Slots = Slots { m: std::sync::Mutex::new((0, 0, 0, false)), cv: std::sync::Condvar::new() };
+
+fn build_limit() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(8))
+}
+
+struct Place(bool);
+
+impl Place {
+    /// A read of one file: an ordinary place when one is free and no folder build waits for
+    /// one, else the spare place, else the first of the two to be free.
+    fn take_one() -> Place {
+        let mut m = SLOTS.m.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if m.0 < build_limit() && m.1 == m.2 {
+                m.0 += 1;
+                return Place(false);
+            }
+            if !m.3 {
+                m.3 = true;
+                return Place(true);
+            }
+            m = SLOTS.cv.wait(m).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn take() -> Place {
+        let mut m = SLOTS.m.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = m.1;
+        m.1 += 1;
+        while ticket != m.2 || m.0 >= build_limit() {
+            m = SLOTS.cv.wait(m).unwrap_or_else(|e| e.into_inner());
+        }
+        m.0 += 1;
+        m.2 += 1;
+        SLOTS.cv.notify_all();
+        Place(false)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut m = SLOTS.m.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0 {
+            m.3 = false;
+        } else {
+            m.0 -= 1;
+        }
+        SLOTS.cv.notify_all();
+    }
+}
+
+/// The `building` mark of one file: it goes away on every path, a panic too.
+struct Mark<'a> {
+    core: &'a std::sync::Mutex<Core>,
+    f: &'a Path,
+}
+
+impl Drop for Mark<'_> {
+    fn drop(&mut self) {
+        self.core.lock().unwrap_or_else(|e| e.into_inner()).building.remove(self.f);
+    }
+}
+
+/// A companion that only says the build failed, for a build that could not run or panicked.
+fn failed_comp(root: &Path, rel: &Path, abs: &Path, md: &fs::Metadata, why: &str) -> Comp {
+    let name = rel.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut c = Comp::new("none", &abs.to_string_lossy());
+    c.files.insert("error.txt".into(), format!("{why}\n").into_bytes());
+    c.files.insert("README.md".into(), format!("# .@/{name}/\n\nduckeye could not read this file: see error.txt.\n").into_bytes());
+    c.stamp = stamp_of(md);
+    c.pin = pin_of(root, rel);
+    c
+}
+
+/// Build what `rel` needs without the lock: the stale files, on a few threads, each with a
+/// connection of its own. A thread takes a file only when it starts it, and a file that
+/// another thread builds is waited for, so no file is built twice.
+/// `rel` stays on `holding` until the caller takes it off, after it has used the views.
 fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
+    core.lock().unwrap().holding.push(rel.to_path_buf());
+    // Passes that start builds: the second takes a file that changed during the first. A folder
+    // larger than the cache is never all fresh, so more passes cannot help; `ensure` finishes.
+    let mut passes = 0;
     loop {
-        let (todo, db, cfg, src) = {
-            let mut c = core.lock().unwrap();
+        let (todo, dbs, cfg, src, one) = {
+            let c = core.lock().unwrap();
             let stale = c.stale(rel);
             if stale.is_empty() {
                 return;
@@ -3635,22 +3801,44 @@ fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let todo: Vec<PathBuf> = stale.into_iter().filter(|f| !c.building.contains(f)).collect();
-            for f in &todo {
-                c.building.insert(f.clone());
+            if passes == 2 {
+                return;
             }
-            let Ok(db) = c.db.try_clone() else { return };
-            (todo, db, c.cfg.clone(), c.src.clone())
+            passes += 1;
+            let dbs: Vec<Option<Connection>> = (0..stale.len().min(build_limit())).map(|_| c.db.try_clone().ok()).collect();
+            let one = !c.abs(rel).is_dir();
+            (stale, dbs, c.cfg.clone(), c.src.clone(), one)
         };
-        for f in todo {
-            let abs = src.join(&f);
-            let built = fs::metadata(&abs).ok().and_then(|md| build_file(&db, &cfg, &src, &f, &abs, &md));
-            let mut c = core.lock().unwrap();
-            c.building.remove(&f);
-            if let Some(comp) = built {
-                c.insert(f, comp);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (todo, cfg, src, next) = (&todo, &cfg, &src, &next);
+        std::thread::scope(|s| {
+            for db in dbs {
+                s.spawn(move || loop {
+                    let Some(f) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                    let _place = if one { Place::take_one() } else { Place::take() };
+                    let abs = src.join(f);
+                    let Ok(md) = fs::metadata(&abs) else { continue };
+                    {
+                        let mut c = core.lock().unwrap();
+                        if c.building.contains(f) || c.fresh(f, &md) {
+                            continue;
+                        }
+                        c.building.insert(f.clone());
+                    }
+                    let _mark = Mark { core, f };
+                    let built = match &db {
+                        Some(db) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_file(db, cfg, src, f, &abs, &md))).unwrap_or_else(|_| {
+                            log_line(cfg, &format!("error in {}: the build panicked", f.display()));
+                            Some(failed_comp(src, f, &abs, &md, "the build failed with an internal error"))
+                        }),
+                        None => Some(failed_comp(src, f, &abs, &md, "no database connection was free for this build")),
+                    };
+                    if let Some(comp) = built {
+                        core.lock().unwrap().insert(f.clone(), comp);
+                    }
+                });
             }
-        }
+        });
     }
 }
 
@@ -3660,11 +3848,14 @@ impl Fs {
         let core = self.core.clone();
         std::thread::spawn(move || {
             let target = build_target(&core.lock().unwrap(), ino, op);
-            if let Some(t) = target {
-                prebuild(&core, &t);
+            if let Some(t) = &target {
+                prebuild(&core, t);
             }
             let mut c = core.lock().unwrap();
             f(&mut c);
+            if let Some(i) = target.and_then(|t| c.holding.iter().position(|h| *h == t)) {
+                c.holding.swap_remove(i);
+            }
         });
     }
 }
@@ -3839,11 +4030,28 @@ fn detach(mnt: &Path, log: &Option<PathBuf>, what: &str) {
     }
 }
 
-fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
+/// Load the extensions by name, once for the database. The server does this beside the mount,
+/// so it is ready at once; a build waits here until it is done.
+fn load_exts(db: &Connection, cfg: &Cfg) {
+    cfg.ext.get_or_init(|| {
+        for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "duck_hunt", "json", "parquet"] {
+            let _ = db.execute_batch(&format!("LOAD {e};"));
+        }
+    });
+}
+
+/// The server's connection: autoload and autoinstall off before any file is read, so no read
+/// downloads an extension; `load_exts` loads them by name. A database view can still load an
+/// installed one and reach the network.
+fn open_db() -> Connection {
     let db = Connection::open_in_memory().unwrap_or_else(|e| fail(&format!("duckdb: {e}")));
-    for e in ["markdown", "duck_block_utils", "sitting_duck", "panduck", "duck_hunt", "json", "parquet"] {
-        let _ = db.execute_batch(&format!("LOAD {e};"));
-    }
+    db.execute_batch("SET autoload_known_extensions = false").unwrap_or_else(|e| fail(&format!("duckdb: autoload could not be turned off: {e}")));
+    db.execute_batch("SET autoinstall_known_extensions = false").unwrap_or_else(|e| fail(&format!("duckdb: autoinstall could not be turned off: {e}")));
+    db
+}
+
+fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
+    let db = open_db();
     let cli = std::env::var("DUCKEYEFS_CLI").unwrap_or_else(|_| "duckeye".into());
     let duckdb = std::env::var("DUCKEYEFS_DUCKDB").unwrap_or_else(|_| "duckdb".into());
     for (what, p) in [("duckeye", &cli), ("duckdb", &duckdb)] {
@@ -3866,6 +4074,7 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
         log_stderr: std::env::var_os("DUCKEYEFS_LOG").is_some(),
         max_file: o.max_file_mb << 20,
         cache: o.cache_mb << 20,
+        ext: Default::default(),
     };
     let mut core = Core {
         src,
@@ -3879,6 +4088,7 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
         used: HashMap::new(),
         tick: 0,
         building: Default::default(),
+        holding: Vec::new(),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
     };
@@ -3888,6 +4098,10 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
 
 fn run_fs(core: Core, mnt: &Path) {
     let opts = [MountOption::RO, MountOption::FSName("duckeyefs".into()), MountOption::Subtype("duckeyefs".into())];
+    if let Ok(db) = core.db.try_clone() {
+        let cfg = core.cfg.clone();
+        std::thread::spawn(move || load_exts(&db, &cfg));
+    }
     let fs = Fs { core: std::sync::Arc::new(std::sync::Mutex::new(core)) };
     if let Err(e) = fuser::mount2(fs, mnt, &opts) {
         fail(&format!("mount at {}: {e}", mnt.display()));
@@ -4688,22 +4902,26 @@ mod tests {
         assert!(bad.is_empty(), "{} of {} builds without their own tables: {:?}", bad.len(), THREADS * ROUNDS, &bad[..bad.len().min(3)]);
     }
 
-    /// A build that reads a database file switches the autoload setting off for the listing.
-    /// Whatever the overlap, the setting is back as it was at the end, and a build never
-    /// leaves it off for the next one.
+    /// Listing a database file loads no extension: a view in it that names a function of an
+    /// extension that is installed but not loaded must not make the build load it. The
+    /// builds overlap, as they do in the server, and each runs on a clone of one connection.
     #[test]
-    fn database_builds_leave_the_autoload_setting_as_they_found_it() {
+    fn listing_a_database_loads_no_extension() {
         use std::sync::{Arc, Barrier};
         const THREADS: usize = 4;
-        const ROUNDS: usize = 25;
-        let dir = private_tmp("ovl-auto");
-        let db = Connection::open_in_memory().unwrap();
-        let _ = db.execute_batch("LOAD json;");
-        let setting = |c: &Connection| query(c, "SELECT current_setting('autoload_known_extensions')::VARCHAR").unwrap().1[0][0].clone().unwrap();
-        let f = dir.join("a.duckdb");
-        Connection::open(&f).unwrap().execute_batch("CREATE TABLE t(v INTEGER);").unwrap();
+        const ROUNDS: usize = 10;
+        let dir = private_tmp("no-ext");
+        let db = open_db();
+        let loaded = |c: &Connection| query(c, "SELECT loaded::VARCHAR FROM duckdb_extensions() WHERE extension_name = 'excel'").unwrap().1[0][0].clone().unwrap();
+        let xlsx = dir.join("x.xlsx").to_string_lossy().to_string();
+        Connection::open_in_memory().unwrap().execute_batch(&format!("LOAD excel; COPY (SELECT 1 AS a) TO '{xlsx}' (FORMAT xlsx, HEADER true)")).unwrap();
+        // The control: this read does autoload the extension on a connection that allows it.
+        let probe = Connection::open_in_memory().unwrap();
+        probe.execute_batch(&format!("SELECT * FROM read_xlsx('{xlsx}')")).unwrap();
+        assert_eq!(loaded(&probe), "true", "the excel extension is not installed here, so this test cannot tell");
+        let f = dir.join("v.duckdb");
+        Connection::open(&f).unwrap().execute_batch(&format!("LOAD excel; CREATE VIEW v AS SELECT * FROM read_xlsx('{xlsx}');")).unwrap();
         let f = f.to_string_lossy().to_string();
-        let before = setting(&db);
         let barrier = Arc::new(Barrier::new(THREADS));
         let hs: Vec<_> = (0..THREADS)
             .map(|_| {
@@ -4713,7 +4931,7 @@ mod tests {
                 std::thread::spawn(move || {
                     for _ in 0..ROUNDS {
                         barrier.wait();
-                        build_db(&db, Data::Duckdb, &f).unwrap();
+                        let _ = build_db(&db, Data::Duckdb, &f);
                     }
                 })
             })
@@ -4721,9 +4939,350 @@ mod tests {
         for h in hs {
             h.join().unwrap();
         }
-        let after = setting(&db.try_clone().unwrap());
+        let after = loaded(&db);
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!(after, before, "autoload_known_extensions was left changed by overlapping builds");
+        assert_eq!(after, "false", "listing a database loaded the excel extension");
+    }
+
+    /// A view can ask for an extension by name, past the autoload setting. With autoinstall
+    /// off, that call cannot download one while the server lists the view.
+    #[test]
+    fn listing_a_database_installs_no_extension() {
+        let dir = private_tmp("no-install");
+        let db = open_db();
+        let one = |sql: &str| query(&db, sql).unwrap().1[0][0].clone().unwrap();
+        assert_eq!(one("SELECT current_setting('autoinstall_known_extensions')::VARCHAR"), "false");
+        let installed = "SELECT installed::VARCHAR FROM duckdb_extensions() WHERE extension_name = 'inet'";
+        let f = dir.join("v.duckdb");
+        Connection::open(&f).unwrap().execute_batch("LOAD panduck; LOAD duck_block_utils; CREATE VIEW v AS SELECT panduck_ensure_extension('inet'); CREATE VIEW w AS SELECT duck_block_ensure_extension('inet');").unwrap();
+        let before = one(installed);
+        let _ = build_db(&db, Data::Duckdb, &f.to_string_lossy());
+        let after = one(installed);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(after, before, "listing a database installed an extension");
+    }
+
+    // ---- Folder builds (items 2 to 4 of the folder-parallel task) ----
+
+    /// The build places are global, so a test that builds takes this lock for its whole run:
+    /// another test that holds places would change what it sees.
+    static PLACES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    thread_local!(static HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> = const { std::cell::RefCell::new(None) });
+
+    fn test_core(src: &Path) -> std::sync::Arc<std::sync::Mutex<Core>> {
+        HELD.with(|h| *h.borrow_mut() = Some(PLACES.lock().unwrap_or_else(|e| e.into_inner())));
+        std::sync::Arc::new(std::sync::Mutex::new(make_core(src.to_path_buf(), &parse(&[]), false, PathBuf::new())))
+    }
+
+    fn probe_folder(root: &Path, dir: &str, n: usize) {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        for i in 0..n {
+            fs::write(root.join(dir).join(format!("probe-{i:02}.md")), format!("# T{i}\n\ntext {i}\n")).unwrap();
+        }
+    }
+
+    fn probe_max(root: &Path) -> usize {
+        PROBE.lock().unwrap().get(&root.to_string_lossy().to_string()).map_or(0, |e| e.1)
+    }
+
+    fn limit() -> usize {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+    }
+
+    /// The files of a folder build at the same time, not one after another.
+    #[test]
+    fn a_folder_builds_its_files_in_parallel() {
+        assert!(limit() >= 2, "this test needs two cores");
+        let root = private_tmp("par-folder");
+        probe_folder(&root, "d", 8);
+        let core = test_core(&root);
+        prebuild(&core, Path::new("d"));
+        assert_eq!(core.lock().unwrap().comps.len(), 8);
+        assert!(probe_max(&root) >= 2, "builds ran one at a time: at most {} at once", probe_max(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The limit holds for the whole server: many requests at once do not multiply it.
+    #[test]
+    fn many_requests_share_one_build_limit() {
+        let root = private_tmp("par-limit");
+        let n = limit() + 3;
+        for i in 0..n {
+            probe_folder(&root, &format!("d{i}"), 3);
+        }
+        let core = test_core(&root);
+        let hs: Vec<_> = (0..n)
+            .map(|i| {
+                let core = core.clone();
+                std::thread::spawn(move || prebuild(&core, Path::new(&format!("d{i}"))))
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert!(probe_max(&root) <= limit(), "{} builds at once, the limit is {}", probe_max(&root), limit());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A read of one file in a folder that is being built does not wait for the whole folder.
+    #[test]
+    fn a_one_file_read_does_not_wait_for_the_folder() {
+        let root = private_tmp("par-one");
+        probe_folder(&root, "big", 80);
+        let core = test_core(&root);
+        let t0 = Instant::now();
+        let c2 = core.clone();
+        let folder = std::thread::spawn(move || {
+            prebuild(&c2, Path::new("big"));
+            t0.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        prebuild(&core, Path::new("big/probe-79.md"));
+        let single = t0.elapsed();
+        let whole = folder.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(single < whole.mul_f64(0.75), "one file took {single:?}, the folder {whole:?}");
+    }
+
+    /// A read of one file does not wait for a place: it finishes while folder builds hold every one.
+    #[test]
+    fn a_one_file_read_needs_no_folder_place() {
+        let root = private_tmp("par-reserve");
+        probe_folder(&root, "d", 1);
+        let core = test_core(&root);
+        let held: Vec<Place> = (0..limit()).map(|_| Place::take()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = core.clone();
+        std::thread::spawn(move || {
+            prebuild(&c, Path::new("d/probe-00.md"));
+            let _ = tx.send(());
+        });
+        let done = rx.recv_timeout(Duration::from_secs(20));
+        drop(held);
+        let _ = fs::remove_dir_all(&root);
+        assert!(done.is_ok(), "a one-file read waited behind folder builds");
+    }
+
+    /// Reads of different files build at the same time when the server is idle.
+    #[test]
+    fn one_file_reads_of_different_files_build_together() {
+        assert!(limit() >= 2, "this test needs two cores");
+        let root = private_tmp("par-readers");
+        probe_folder(&root, "d", 6);
+        let core = test_core(&root);
+        let hs: Vec<_> = (0..4)
+            .map(|i| {
+                let core = core.clone();
+                std::thread::spawn(move || prebuild(&core, Path::new(&format!("d/probe-{i:02}.md"))))
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let max = probe_max(&root);
+        let _ = fs::remove_dir_all(&root);
+        assert!(max >= 2, "one-file reads built one at a time: at most {max} at once");
+    }
+
+    /// A folder build ends while one-file reads keep coming.
+    #[test]
+    fn a_folder_build_ends_under_one_file_reads() {
+        let root = private_tmp("par-flow");
+        probe_folder(&root, "big", 40);
+        probe_folder(&root, "solo", 400);
+        let core = test_core(&root);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|k| {
+                let (core, stop) = (core.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut i = k;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) && i < 400 {
+                        prebuild(&core, Path::new(&format!("solo/probe-{i:02}.md")));
+                        i += 4;
+                    }
+                })
+            })
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = core.clone();
+        std::thread::spawn(move || {
+            prebuild(&c, Path::new("big"));
+            let _ = tx.send(());
+        });
+        let done = rx.recv_timeout(Duration::from_secs(60));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
+        assert!(done.is_ok(), "a folder build did not end under one-file reads");
+    }
+
+    /// A folder whose companions are larger than the cache never has every file fresh at
+    /// once. Its build still ends, or one read keeps the server building for good.
+    #[test]
+    fn a_folder_larger_than_the_cache_ends_its_build() {
+        let root = private_tmp("over-cache");
+        fs::create_dir_all(root.join("d")).unwrap();
+        for i in 0..3 {
+            let body = "some words in one line\n\n".repeat(25_000);
+            fs::write(root.join("d").join(format!("probe-{i}.md")), format!("# T{i}\n\n{body}")).unwrap();
+        }
+        let core = test_core(&root);
+        core.lock().unwrap().cfg.cache = 1 << 20; // --cache-mb 1; the three files alone are larger
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = core.clone();
+        std::thread::spawn(move || {
+            prebuild(&c, Path::new("d"));
+            let _ = tx.send(());
+        });
+        // Far above the time of a few builds: only a loop without end runs into it.
+        assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok(), "the folder build did not end");
+        let mut c = core.lock().unwrap();
+        assert!(c.ensure(Path::new("d")), "the request did not finish");
+        let o = String::from_utf8(c.comps[Path::new("d")].files["outline.tsv"].clone()).unwrap();
+        for i in 0..3 {
+            assert!(o.contains(&format!("probe-{i}.md")), "a file is missing from the folder outline: {o}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A build that panics leaves no `building` mark and gives an `error.txt`; other files build.
+    #[test]
+    fn a_build_that_panics_clears_its_mark() {
+        let root = private_tmp("par-panic");
+        fs::create_dir_all(root.join("d")).unwrap();
+        for n in ["probe-1.md", "boom-1.md", "probe-2.md"] {
+            fs::write(root.join("d").join(n), "# T\n").unwrap();
+        }
+        let core = test_core(&root);
+        let run = |core: &std::sync::Arc<std::sync::Mutex<Core>>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let c = core.clone();
+            std::thread::spawn(move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prebuild(&c, Path::new("d"))));
+                let _ = tx.send(r.is_ok());
+            });
+            rx.recv_timeout(Duration::from_secs(20))
+        };
+        assert_eq!(run(&core), Ok(true), "the request did not finish cleanly");
+        assert_eq!(run(&core), Ok(true), "a second request waited on a stuck mark");
+        let c = core.lock().unwrap();
+        assert!(c.building.is_empty(), "marks left: {:?}", c.building);
+        let err = c.comps.get(Path::new("d/boom-1.md")).and_then(|c| c.files.get("error.txt")).map(|b| String::from_utf8_lossy(b).to_string());
+        assert!(err.is_some_and(|e| !e.is_empty()), "no error.txt for the build that panicked");
+        assert!(c.comps.contains_key(Path::new("d/probe-1.md")) && c.comps.contains_key(Path::new("d/probe-2.md")));
+        drop(c);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A plain listing of a folder companion builds no file, and its names are those after a build.
+    #[test]
+    fn a_plain_listing_of_a_folder_companion_builds_nothing() {
+        let root = private_tmp("list-folder");
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/a.md"), "# A\n").unwrap();
+        fs::write(root.join("d/app.log"), "2026-12-01T10:00:00Z INFO server: started\n2026-12-01T10:00:05Z ERROR server: lost the database\n").unwrap();
+        let mut core = make_core(root.clone(), &parse(&[]), false, PathBuf::new());
+        let ino = core.ino(Node::View(PathBuf::from("d"), String::new()));
+        assert!(build_target(&core, ino, Op::List).is_none(), "a listing asks for a build");
+        let names = |c: &mut Core| c.do_readdir(ino).unwrap().into_iter().map(|e| e.2).collect::<Vec<_>>();
+        let plain = names(&mut core);
+        assert!(core.comps.is_empty(), "a listing built {:?}", core.comps.keys().collect::<Vec<_>>());
+        assert!(plain.contains(&"outline.tsv".to_string()) && plain.contains(&"log.tsv".to_string()), "{plain:?}");
+        assert!(core.ensure(Path::new("d")));
+        assert_eq!(names(&mut core), plain, "the names differ after a build");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A folder whose logs hold no entry lists the same names before and after the first build.
+    #[test]
+    fn a_folder_of_empty_logs_keeps_its_names() {
+        let root = private_tmp("list-nolog");
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/a.md"), "# A\n").unwrap();
+        fs::write(root.join("d/e.log"), "").unwrap();
+        let mut core = make_core(root.clone(), &parse(&[]), false, PathBuf::new());
+        let ino = core.ino(Node::View(PathBuf::from("d"), String::new()));
+        let names = |c: &mut Core| c.do_readdir(ino).unwrap().into_iter().map(|e| e.2).collect::<Vec<_>>();
+        let plain = names(&mut core);
+        assert!(core.ensure(Path::new("d")));
+        assert_eq!(names(&mut core), plain, "the names differ after a build");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A cache smaller than a folder's views still ends the folder read, with every file in it.
+    #[test]
+    fn a_folder_read_ends_with_no_cache() {
+        let root = private_tmp("no-cache");
+        probe_folder(&root, "d", 3);
+        let core = test_core(&root);
+        core.lock().unwrap().cfg.cache = 0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = core.clone();
+        std::thread::spawn(move || {
+            prebuild(&c, Path::new("d"));
+            let _ = tx.send(());
+        });
+        // Far above the time of three small builds: only a loop without end runs into it.
+        assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok(), "the folder read did not end");
+        let mut c = core.lock().unwrap();
+        assert!(c.ensure(Path::new("d")));
+        let o = String::from_utf8(c.comps[Path::new("d")].files["outline.tsv"].clone()).unwrap();
+        for i in 0..3 {
+            assert!(o.contains(&format!("probe-{i:02}.md")), "a file is missing from the folder outline: {o}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A code file is parsed once per build. Counted by the query log, not by a clock.
+    #[test]
+    fn a_code_build_parses_the_file_once() {
+        let dir = private_tmp("one-parse");
+        let f = dir.join("a.py");
+        fs::write(&f, "import os\n\n\ndef f():\n    return os\n").unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("LOAD sitting_duck;").unwrap();
+        db.execute_batch("CALL enable_logging('QueryLog');").unwrap();
+        let c = build_ast(&db, &f.to_string_lossy(), "python").unwrap();
+        assert!(c.files.contains_key("ast/fn/f") && c.files.contains_key("ast/imports.tsv"));
+        let n: i64 = db
+            .query_row("SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND regexp_matches(message, 'read_ast\\(')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "statements that parse the file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The server is ready without the extensions: the first build loads them, with autoload
+    /// off from the start.
+    #[test]
+    fn the_server_starts_before_its_extensions_load() {
+        let root = private_tmp("late-ext");
+        probe_folder(&root, "d", 1);
+        let core = test_core(&root);
+        let one = |sql: &str| query(&core.lock().unwrap().db, sql).unwrap().1[0][0].clone().unwrap();
+        let loaded = "SELECT loaded::VARCHAR FROM duckdb_extensions() WHERE extension_name = 'sitting_duck'";
+        assert_eq!(one(loaded), "false", "an extension was loaded before the first build");
+        assert_eq!(one("SELECT current_setting('autoload_known_extensions')::VARCHAR"), "false");
+        prebuild(&core, Path::new("d/probe-00.md"));
+        assert_eq!(one(loaded), "true");
+        assert!(!core.lock().unwrap().comps[Path::new("d/probe-00.md")].files.contains_key("error.txt"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A log build uses no extension, so it does not wait for them to load.
+    #[test]
+    fn a_log_build_does_not_wait_for_the_extensions() {
+        let root = private_tmp("log-no-ext");
+        fs::write(root.join("app.log"), "2026-12-01T10:00:00Z INFO server: started\n").unwrap();
+        let core = test_core(&root);
+        prebuild(&core, Path::new("app.log"));
+        let c = core.lock().unwrap();
+        assert!(c.cfg.ext.get().is_none(), "a log build loaded the extensions");
+        assert!(c.comps.contains_key(Path::new("app.log")));
+        drop(c);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A TMPDIR that is a dangling link or a plain file still gives a cache: the same checks

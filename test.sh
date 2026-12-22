@@ -4331,6 +4331,17 @@ _run $DUCKEYE -E table:1 -t csv "$MF/t1.md" "$MF/t3.md"
   { fail=$((fail+1)); printf '  FAIL #122: -E over unlike tables (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:160}"; }
 no_leak '#122: -E on one FILE adds no file_path' 'file_path' $DUCKEYE -E table:1 -t csv "$MF/t1.md"
 
+# #126: -Q over several code FILEs names each match's file; one FILE prints as before.
+printf 'def a():\n    print(1)\n' >"$MF/x.py"; printf 'def b():\n    print(2)\n' >"$MF/y.py"
+for _sp in "$MF/x.py $MF/y.py" "'$MF/*.py'"; do
+  for _t in text md; do
+    _run bash -c "cd '$MF' && ${SCRIPT/#.\//$PWD/} -n -t $_t -Q '.call#print' ${_sp//$MF\//}"
+    [[ $_rc == 0 && $_out == *x.py*print\(1\)*y.py*print\(2\)* ]] && { pass=$((pass+1)); echo "  ok   #126: -Q -t $_t over several FILEs names each file ($_sp)"; } ||
+      { fail=$((fail+1)); printf '  FAIL #126: -Q -t %s over %s (rc %s, out %q)\n' "$_t" "$_sp" "$_rc" "${_out:0:160}"; }
+  done
+done
+no_leak '#126: -Q on one FILE adds no file name' 'x.py' $DUCKEYE -n -Q '.call#print' "$MF/x.py"
+
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then
   printf ', %d known-broken upstream' "$known"

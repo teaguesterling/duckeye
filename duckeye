@@ -2260,7 +2260,7 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
       # A column that is text in one FILE and a number in another is typed JSON by union_by_name,
       # which prints "n/a" as """n/a""" (#140). Read those columns as VARCHAR; the rest keep their type.
       _rj="read_json('$_acc', format := 'newline_delimited', union_by_name := true, sample_size := -1, dateformat := 'none', timestampformat := 'none')"
-      _cols=$(duckdb -no-agent -noheader -list -c "SELECT '{' || string_agg('''' || replace(column_name, '''', '''''') || ''':''' || CASE WHEN column_type = 'JSON' THEN 'VARCHAR' ELSE column_type END || '''', ',') || '}' FROM (DESCRIBE SELECT * FROM $_rj)") &&
+      _cols=$(duckdb -no-agent -noheader -list -c "SELECT '{' || string_agg('''' || replace(column_name, '''', '''''') || ''':''' || replace(CASE WHEN column_type = 'JSON' THEN 'VARCHAR' ELSE column_type END, '''', '''''') || '''', ',') || '}' FROM (DESCRIBE SELECT * FROM $_rj)") &&
       duckdb -no-agent $(duckdb_color_mode) -cmd ".mode $_wm" -cmd ".maxwidth $term_cols" \
         -c "SELECT * FROM read_json('$_acc', format := 'newline_delimited', columns := $_cols, dateformat := 'none', timestampformat := 'none')" ||
         { many_fail=1; }

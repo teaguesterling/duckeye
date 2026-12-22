@@ -4353,7 +4353,7 @@ printf 'def a():\n    print(1)\n' >"$MF/x.py"; printf 'def b():\n    print(2)\n'
 for _sp in "$MF/x.py $MF/y.py" "'$MF/*.py'"; do
   for _t in text md; do
     _run bash -c "cd '$MF' && ${SCRIPT/#.\//$PWD/} -n -t $_t -Q '.call#print' ${_sp//$MF\//}"
-    [[ $_rc == 0 && $_out == *x.py*print\(1\)*y.py*print\(2\)* ]] && { pass=$((pass+1)); echo "  ok   #126: -Q -t $_t over several FILEs names each file ($_sp)"; } ||
+    [[ $_rc == 0 && $_out == *x.py*print\(1\)*y.py*print\(2\)* ]] && { pass=$((pass+1)); echo "  ok   #126: -Q -t $_t over several FILEs names each file (${_sp//$MF\//})"; } ||
       { fail=$((fail+1)); printf '  FAIL #126: -Q -t %s over %s (rc %s, out %q)\n' "$_t" "$_sp" "$_rc" "${_out:0:160}"; }
   done
 done

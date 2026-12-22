@@ -1466,9 +1466,12 @@ mod locked_flows {
     fn databases_workbooks_and_typed_sql_work_in_the_cache() {
         let cache = std::env::temp_dir().join(format!("duckeye-flows-{}", std::process::id()));
         std::fs::create_dir_all(&cache).unwrap();
-        let fixture = |n: &str| { let to = cache.join(n); std::fs::copy(format!("{}/../duckeye-core/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR")), &to).unwrap(); to.display().to_string() };
+        // The cache's copy folders are all SQL may read (#137): the files go in shared/.
+        let shared = cache.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let fixture = |n: &str| { let to = shared.join(n); std::fs::copy(format!("{}/../duckeye-core/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR")), &to).unwrap(); to.display().to_string() };
         let state = AppState::new(Ok(cache.clone()), None);
-        let lite = cache.join("l.sqlite").display().to_string();
+        let lite = shared.join("l.sqlite").display().to_string();
         with_conn(&state, |c| c.execute_batch(&format!("ATTACH '{lite}' AS w (TYPE sqlite); CREATE TABLE w.t AS SELECT 7 AS x; DETACH w")).map_err(|e| e.to_string())).unwrap();
         let dir = cache.join("sql");
         for (path, kind) in [(fixture("storage-v2.duckdb"), source::DbKind::DuckDb), (fixture("storage-v1.duckdb"), source::DbKind::DuckDb),
@@ -1542,7 +1545,9 @@ mod typed_urls {
     #[test]
     fn stored_sql_never_asks() {
         let t = T::new("stored");
-        let db = t.cache.join("v.duckdb").display().to_string();
+        // In shared/: the lock reads only the cache's copy folders (#137).
+        std::fs::create_dir_all(t.cache.join("shared")).unwrap();
+        let db = t.cache.join("shared").join("v.duckdb").display().to_string();
         duckdb::Connection::open_in_memory().unwrap().execute_batch(&format!(
             "ATTACH '{db}' AS w; CREATE MACRO w.main.m() AS TABLE SELECT * FROM read_text('{URL}')")).unwrap();
         with_conn(&t.state, |c| c.execute_batch(&format!("ATTACH '{db}' AS d (READ_ONLY)")).map_err(|e| e.to_string())).unwrap();

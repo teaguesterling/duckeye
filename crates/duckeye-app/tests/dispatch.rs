@@ -4,7 +4,7 @@
 //!
 //! Each object below is copied from an `invoke(...)` call in dist/app.js; `args()` is app.js:91-94
 //! with the DEFAULTS of app.js:57
-//! (line numbers as at 4c1cab0; main added docVariant to args(), and held and localNetwork to open_share). Each call must reach its command: an argument error fails.
+//! (line numbers as at 4c1cab0; main added codeFormat, logFormat, codeVariant, logVariant and logHide to args() (#149), and held and localNetwork to open_share). Each call must reach its command: an argument error fails.
 //!
 //! Run: DUCKDB_LIB_DIR=<x86 engine>/src LD_LIBRARY_PATH=<same> cargo test -p duckeye-app
 use duckeye_app::{dispatch, AppState};
@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 /// app.js's `args()` with its defaults, and `mode` as given.
 fn args(mode: &str) -> Value {
-    json!({ "output": "view", "reading": true, "docVariant": "reader", "mode": mode,
+    json!({ "output": "view", "reading": true, "codeFormat": "view", "logFormat": "view", "codeVariant": "definitions", "logVariant": "sections", "logHide": "", "mode": mode,
         "dataOutput": "view", "dataVariant": "table", "vizOutput": "view", "vizChart": "auto",
         "vizX": "", "vizY": "", "vizS": "", "vizBy": "", "rowLimit": 1000, "more": 0, "style": "deepfield", "theme": "auto", "assetOrigin": "http://tauri.localhost",
         "query": "", "parseAs": "", "original": false })

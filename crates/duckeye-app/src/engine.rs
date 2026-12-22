@@ -186,9 +186,9 @@ pub fn definitions(conn: &Connection, path: &str, language: &str) -> Option<Vec<
     rows.collect::<Result<Vec<_>, _>>().ok()
 }
 
-/// A log's events (class views): None for text that is no log, and for a log with no events.
+/// A log's events (class views): None for a log with no events. The caller asks `log_summary` first
+/// whether it is a log, and keeps that answer (the guess is slow).
 pub fn events(conn: &Connection, path: &str) -> Option<Vec<duckeye_core::classes::Event>> {
-    log_summary(conn, path)?;
     let mut st = conn.prepare(&duckeye_core::classes::events_sql()).ok()?;
     let rows = st.query_map([path], |r| Ok(duckeye_core::classes::Event { section: r.get(0)?, severity: r.get(1)?, status: r.get(2)?, message: r.get(3)?, ref_file: r.get(4)?,
         ref_line: r.get::<_, i64>(5)? as u32, error_code: r.get(6)?, test_name: r.get(7)?, log_line_start: r.get::<_, i64>(8)? as u32, log_line_end: r.get::<_, i64>(9)? as u32 })).ok()?;

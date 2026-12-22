@@ -10,7 +10,7 @@ fn open(state: &AppState, dir: &std::path::Path, name: &str, text: &str, output:
     let path = dir.join(name);
     std::fs::write(&path, text).unwrap();
     let a = json!({ "share": { "kind": "file", "path": path.display().to_string(), "mime": "text/markdown", "name": name },
-        "output": output, "reading": true, "docVariant": "reader", "mode": "doc",
+        "output": output, "reading": true, "codeFormat": "view", "logFormat": "view", "codeVariant": "definitions", "logVariant": "sections", "logHide": "", "mode": "doc",
         "dataOutput": "view", "dataVariant": "table", "vizOutput": "view", "vizChart": "auto",
         "vizX": "", "vizY": "", "vizS": "", "vizBy": "", "rowLimit": 1000, "more": 0, "style": "deepfield", "theme": "auto",
         "assetOrigin": "http://tauri.localhost", "query": "", "parseAs": "", "original": false, "held": [], "localNetwork": true });

@@ -4339,6 +4339,13 @@ done
 _run $DUCKEYE -x -t jsonl "$MF/t1.md" "$MF/t3.md"
 [[ $_rc == 0 && $(grep -c . <<<"$_out") == 2 ]] && { pass=$((pass+1)); echo '  ok   #137: -x over unlike tables, jsonl'; } ||
   { fail=$((fail+1)); printf '  FAIL #137: -x over unlike tables, jsonl (rc %s, out %q)\n' "$_rc" "${_out:0:160}"; }
+# #140: a column that is a number in one FILE and text in another keeps each cell's own text (was: JSON-typed, "n/a" printed as """n/a""").
+printf '# T\n\n| id | v |\n|---|---|\n| 1 | 5 |\n' >"$MF/u1.md"; printf '# T\n\n| id | v |\n|---|---|\n| 2 | n/a |\n| 3 | 007 |\n' >"$MF/u2.md"
+for _t in csv tsv md box jsonl; do
+  _run $DUCKEYE -E table:1 -t $_t "$MF/u1.md" "$MF/u2.md"; _out=${_out//$'\r'/}
+  [[ $_rc == 0 && $_out == *n/a* && $_out == *007* && $_out != *'"n/a"'* && $_out != *'"007"'* ]] && { pass=$((pass+1)); echo "  ok   #140: -E over a column of mixed types keeps each cell as is ($_t)"; } ||
+    { fail=$((fail+1)); printf '  FAIL #140: -E over mixed-type column, %s (rc %s, out %q, err %q)\n' "$_t" "$_rc" "${_out:0:200}" "${_err:0:120}"; }
+done
 no_leak '#122: -E on one FILE adds no file_path' 'file_path' $DUCKEYE -E table:1 -t csv "$MF/t1.md"
 
 # #126: -Q over several code FILEs names each match's file; one FILE prints as before.

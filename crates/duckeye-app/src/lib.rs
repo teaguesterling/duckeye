@@ -16,10 +16,10 @@ use std::{collections::HashMap, path::PathBuf, sync::{atomic::{AtomicU64, Orderi
 
 /// The Wikipedia "Python" page saved 2026-11-10 (882,401 B), the page phase 1 tested.
 const SELFTEST_PAGE: &[u8] = include_bytes!("../selftest/wiki_large.html");
-/// sha256 of duckeye's `-t html` SQL on that page, run by an x86 build of the same engine recipe
-/// (engine/p4.cmake, same extension commits) on a build host, 2026-11-11. The registry still serves
-/// older webbed and markdown, so a stock duckeye install gives the p2 hash, 5511d4e5….
-const SELFTEST_SHA256: &str = "6612deff982c7e2f1e0612cbbad04eeba1f25d9e48df254237fb81712dc15413";
+/// sha256 of the app's own conversion of that page (duckeye's `-t html` SQL), as engine p13 (DuckDB 2.0.1)
+/// gives it, x86 and arm64 alike. Engine p9 (DuckDB 2.0.0) gives 451a4f1b…, which differs by two trailing
+/// spaces; p4 gave 6612deff…, a stock duckeye install on old webbed and markdown 5511d4e5….
+const SELFTEST_SHA256: &str = "947a1332a2df9618849636881f19279433f0249a6147c4827e70652b1ea49090";
 
 /// What was opened last, so a switch of output, style or theme re-renders without a fetch.
 #[derive(Clone)]
@@ -1914,5 +1914,24 @@ mod modes_tests {
             assert!(v.document.contains("<svg"), "{}", v.document);
             assert!(parse_mode("viz").is_err(), "Viz is not a mode any more");
         });
+    }
+}
+
+#[cfg(test)]
+mod selftest_hash {
+    use super::*;
+
+    /// Help > Self-test compares the app's own page conversion with SELFTEST_SHA256, which is
+    /// engine p13's (DuckDB 2.0.1). Needs that engine: on another one the hash differs by design.
+    #[test]
+    fn self_test_matches_on_engine_p13() {
+        let cache = std::env::temp_dir().join(format!("duckeye-selftest-{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let state = AppState::new(Ok(cache.clone()), None);
+        let version = with_conn(&state, |c| c.query_row("SELECT version()", [], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())).unwrap();
+        assert!(version.starts_with("v2.0.1"), "this test needs engine p13 (DuckDB 2.0.1); this engine is {version}");
+        let t = self_test(&state).unwrap();
+        assert!(t.matches, "self-test DIFFERS FROM NATIVE on {version}: got {}, expected {}", t.sha256, t.expected);
+        std::fs::remove_dir_all(&cache).ok();
     }
 }

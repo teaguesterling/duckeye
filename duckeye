@@ -2409,7 +2409,7 @@ if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
     *.md|*.markdown|*.txt|*.pdf|*.docx|*.html|*.htm|*.epub|*.odt|*.rtf|*.rst|*.org|*.tex|*.ipynb)
       if [[ -z ${DUCKEYE_NO_SPEC:-} && -f $f && $f != *://* && $f != *\** && $f != *\?* &&
             ( $mode == full || $mode == toc || $mode == section || $mode == search ) &&
-            -z $as_data$reader$sheet$rank_criterion$find_query${selector:-}${extract_kind:-}$explicit_doc &&
+            -z $as_data$reader$sheet$rank_criterion$find_query${extract_kind:-}$explicit_doc &&
             $out_fmt != unparse ]]; then
         case $(lower "$f") in
           *.md|*.markdown) spec_name=markdown norm=md ;;
@@ -3100,15 +3100,22 @@ doc_select() {
   # So pass 2 runs ONLY when the selector carries a `#`. With `[...]` stripped
   # before the selector runs, `#` is the only syntax left that reads `name`, so for
   # every other selector that second run would return the same set for nothing.
-  qidtab='' qidpass=''
+  qidtab='' qidsrc='__qa' qidfold='node_id'
   if [[ $aliased == *'#'* ]]; then
+    # ONE ast_select_from over both passes, not one call each. The macro costs about 1 s to
+    # plan whatever the table's size (measured: 5 rows and 35 rows both 1.0 s), and two calls
+    # in one statement cost 2.9 s, not 2.0. Pass 2 is a second copy of the nodes, as another
+    # file with its ids moved up by the node count, so no span or parent link crosses the two.
+    # The matched ids fold back with (node_id - 1) % count + 1.
     qidtab="CREATE OR REPLACE TEMP TABLE __qi AS
-      SELECT a.* REPLACE (coalesce(b.atr['id'], a.name) AS name)
-      FROM __qa a LEFT JOIN __qb b ON b.ord + 1 = a.node_id;
+      SELECT a.* REPLACE (coalesce(b.atr['id'], a.name) AS name,
+                          a.node_id + n.c AS node_id, a.parent_id + n.c AS parent_id,
+                          a.file_path || '#id' AS file_path)
+      FROM __qa a CROSS JOIN (SELECT count(*) AS c FROM __qa) n
+      LEFT JOIN __qb b ON b.ord + 1 = a.node_id;
+    CREATE OR REPLACE TEMP TABLE __qz AS SELECT * FROM __qa UNION ALL SELECT * FROM __qi;
     "
-    qidpass="
-               UNION SELECT node_id FROM ast_select_from('__qi',
-                 regexp_replace('$qsel', '\\[[^\\]]*\\]', '', 'g'))"
+    qidsrc='__qz' qidfold='(node_id - 1) % (SELECT count(*) FROM __qa) + 1'
   fi
   # A log's blocks are renamed to tool, file and event before the projection, and the
   # attributes -Q matches are the renamed ones. __qb keeps each block as it is, to render.
@@ -3169,8 +3176,8 @@ doc_select() {
       FROM parse_ast_list_table('$qsel','css') an WHERE an.type = 'attribute_name';
     ${qidtab}CREATE OR REPLACE TEMP TABLE __qs AS
       SELECT b.node_id FROM (
-               SELECT node_id FROM ast_select_from('__qa',
-                 regexp_replace('$qsel', '\[[^\]]*\]', '', 'g'))$qidpass) b
+               SELECT DISTINCT $qidfold AS node_id FROM ast_select_from('$qidsrc',
+                 regexp_replace('$qsel', '\[[^\]]*\]', '', 'g'))) b
       WHERE NOT EXISTS (SELECT 1 FROM __qc c WHERE NOT EXISTS (
               SELECT 1 FROM __qat a WHERE a.node_id = b.node_id AND a.key = c.key
                 AND (c.value IS NULL OR a.value = c.value)));

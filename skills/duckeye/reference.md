@@ -53,9 +53,15 @@ duckeye -Q '.class#Calculator' FILE # extract specific class & methods
 duckeye -Q '.func:async' FILE       # extract async functions
 duckeye -Q '.func[name^=test_]' FILE # extract test functions
 duckeye -T 'src/**/*.py'            # glob outline across multiple source files
-# Known issue (v0.28.0): use one file at a time; a glob mixes the outlines.
 duckeye -d 'data/*.parquet'         # aggregate raw data over multiple files
 ```
+
+**Many files: one call, not a loop.** FILE takes a glob or several paths
+(`duckeye -d -c file_path,element_type DIR/*.md`, or `duckeye -d a.md b.md`). Where the mode has a
+`file_path` column, `-c file_path,...` says which file each row came from. Measured on main:
+`-T` over a glob prints each file's outline one after the other, **without file names**, so use
+`-d -c file_path,name -Q '.func'` when you need to know the file. `-n -Q` over several files
+prints a heading per file.
 
 `-T`, `-S`, `-s`, `-d`, `-z`, and `-Z` are **mutually exclusive** (`-t` is not: it composes with `-S`/`-s`/`-Q`).
 Input files support glob patterns (e.g. `'src/**/*.rs'`, `'data/*.parquet'`).
@@ -136,6 +142,22 @@ duckeye -E code:1 notes.md                          # a ```csv fence as rows
 duckeye -x -t json one-table.md                     # the document's only table
 cat page.html | duckeye -E table:1 -f html -        # stdin needs -f
 duckeye -d -Q table report.md                       # the table BLOCKS, one row each
+```
+
+Over many files, one call reads them all; do not loop. `-E table:N` unions the tables by
+column name and puts `file_path` first:
+
+```sh
+duckeye -E table:1 -t csv 'docs/*.md'               # file_path,k,v ... one row per table row
+duckeye -d -c file_path,element_type,content -w "element_type='heading'" 'docs/*.md'
+duckeye -n -Q '.call#print' 'src/*.py'              # a heading per file, then its matches
+```
+
+Under `-d`, `element_type='code'` holds inline code (`kind='inline'`) **and** code blocks
+(`kind='block'`). To count or list code blocks only, filter on both:
+
+```sh
+duckeye -d -c file_path,content -w "element_type='code' AND kind='block'" 'docs/*.md'
 ```
 
 `-x` refuses a selection holding more than one table: two tables have no shared columns.

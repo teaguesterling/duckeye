@@ -4462,7 +4462,7 @@ if [[ " $unavailable " == *" sitting_duck "* ]]; then skipping 'graft: -Q headin
 else
   t_head=$(t_of $DUCKEYE -d -Q heading "$TMP/many.md"); t_code=$(t_of $DUCKEYE -d -Q 'code .func' "$TMP/many.md")
   n_code=$($DUCKEYE -d -Q 'code .func' "$TMP/many.md" 2>/dev/null | grep -c .)
-  if (( n_code == 12000 && t_head * 2 < t_code )); then pass=$((pass+1)); printf '  ok   graft: -Q heading parses no code block (%s ms against %s ms)\n' "$t_head" "$t_code"
+  if (( n_code == 12000 && t_head * 2 < t_code )); then pass=$((pass+1)); printf '  ok   graft: -Q heading parses no code block\n'
   else fail=$((fail+1)); printf '  FAIL graft: -Q heading parses no code block (heading %s ms, code .func %s ms, %s rows)\n' "$t_head" "$t_code" "$n_code"; fi
 fi
 # The guard stays: a context attribute is refused until sitting_duck#117.

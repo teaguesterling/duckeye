@@ -4364,6 +4364,21 @@ for _sp in "$MF/x.py $MF/y.py" "'$MF/*.py'"; do
 done
 no_leak '#126: -Q on one FILE adds no file name' 'x.py' $DUCKEYE -n -Q '.call#print' "$MF/x.py"
 
+# sitting_duck#160: ast_select_from takes ~1 s to plan, almost all of it the optimizer. duckeye
+# turns three rules off around the call and must turn them back on after it, or every later
+# statement in the session runs unoptimised. Check the setting AFTER the call, not just that
+# the text exists, and that every call site is bracketed.
+eval "$(grep -E '^SELOPT_(OFF|ON)=' "$SCRIPT")"
+_sel="LOAD sitting_duck; CREATE TEMP TABLE __t AS SELECT * FROM read_ast('$MF/x.py');
+${SELOPT_OFF:-}SELECT current_setting('disabled_optimizers') AS during; SELECT count(*) FROM ast_select_from('__t', '.func'); ${SELOPT_ON:-}SELECT current_setting('disabled_optimizers') AS after;"
+_run duckdb -noheader -list -c "$_sel"
+gated sitting_duck ok '#160: optimizer rules are off during the call and on again after it' bash -c \
+  '[[ $1 == *join_order* && $1 == *$'"'"'\n'"'"'* ]] && [[ $(printf %s "$1" | tail -n 1) != *join_order* ]] && [[ $(printf %s "$1" | tail -n 1) != *projection_pullup* ]] && [[ $(printf %s "$1" | tail -n 1) != *cte_inlining* ]]' _ "$_out"
+_calls=$(grep -E "FROM ast_select_from\(" "$SCRIPT" | grep -vcE '^\s*#')
+_offs=$(grep -c '\${SELOPT_OFF}' "$SCRIPT"); _ons=$(grep -c '\${SELOPT_ON}' "$SCRIPT")
+ok '#160: every ast_select_from statement sits between SELOPT_OFF and SELOPT_ON' \
+  bash -c '(( $1 > 0 && $1 == $2 && $2 == $3 ))' _ "$_calls" "$_offs" "$_ons"
+
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then
   printf ', %d known-broken upstream' "$known"

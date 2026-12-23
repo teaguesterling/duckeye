@@ -2109,7 +2109,7 @@ else:
     print("up", flush=True)
     s.serve_forever()
 PYEOF
-_defsock=_defpid= _defino= _defbusy=
+_defsock= _defpid= _defino= _defbusy=
 inode() { ls -di "$1" 2>/dev/null | awk '{print $1}'; }
 # Stop the default-path stub (see below) and remove the socket only if it is still ours.
 defstop() {

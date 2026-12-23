@@ -28,8 +28,11 @@ fn shown_front_matter(view: &Value) -> &str {
 #[test]
 fn front_matter_shows_in_the_doc_view() {
     let dir = std::env::temp_dir().join(format!("duckeye-app-frontmatter-{}", std::process::id()));
+    // Files go in the cache's shared/ folder: SQL reads only the copy folders (#137).
+    let cache = dir.clone();
+    let dir = cache.join("shared");
     std::fs::create_dir_all(&dir).unwrap();
-    let state = AppState::new(Ok(dir.clone()), None);
+    let state = AppState::new(Ok(cache.clone()), None);
 
     // YAML, with text that must be escaped and must not end the block early.
     let view = open(&state, &dir, "y.md", "---\ntitle: \"Ducks & <b>geese</b> </script>\"\ntags: [pond]\n---\n\n# Head\n\ntext\n", "view");
@@ -56,5 +59,5 @@ fn front_matter_shows_in_the_doc_view() {
     let (d, body) = (view["document"].as_str().unwrap(), view["shown"].as_str().unwrap());
     assert!(body.starts_with("<h1") && d.contains(body), "unchanged: {body}");
     assert!(!d.contains("<pre class=\"frontmatter\">"));
-    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&cache).ok();
 }

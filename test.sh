@@ -2109,7 +2109,7 @@ else:
     print("up", flush=True)
     s.serve_forever()
 PYEOF
-_defsock=_defpid= _defino= _defbusy=
+_defsock= _defpid= _defino= _defbusy=
 inode() { ls -di "$1" 2>/dev/null | awk '{print $1}'; }
 # Stop the default-path stub (see below) and remove the socket only if it is still ours.
 defstop() {
@@ -4251,6 +4251,35 @@ has 'many: --help head shows #name'       "heading#Intro"               bash -c 
 # (d) --help says one piped row is one line.
 has 'many: --help says | wc -l counts rows' 'counts rows' bash -c "$DUCKEYE --help | head -40"
 
+# --help names the call selectors (#123): a function that calls NAME, with a file glob.
+has '--help names :calls'  ':calls(' bash -c "$DUCKEYE --help"
+has '--help names :has'    ':has(.call#' bash -c "$DUCKEYE --help"
+CG=$TMP/callglob; mkdir -p "$CG"
+printf 'package a\n\nfunc Run() {\n\tEmitEvent("a")\n}\n\nfunc EmitEvent(s string) {}\n' >"$CG/a.go"
+cp "$CG/a.go" "$CG/b.go"
+# The :calls example line in --help runs as printed, with its 'app/*.go' pointed at the fixtures.
+_ex=$(bash -c "$DUCKEYE --help" 2>/dev/null | grep -m1 -o "duckeye -d [^#]*:calls([A-Za-z]*)[^#]*app/[*]\.go'")
+_ex=${_ex/duckeye/${DUCKEYE/#.\//$PWD/}}; _ex=${_ex/app\//$CG/}
+same '--help :calls example runs on a glob and returns rows' 2 "bash -c \"$_ex\" | grep -c Run"
+
+# -d on documents has a section column (#124): the nearest heading above the row, at any
+# level; NULL above the first heading. A heading row carries its own title.
+SC=$TMP/sec; mkdir -p "$SC"
+printf '# A\n\n```sh\nrebuild(x)\n```\n\n## B\n\npara b\n' >"$SC/a.md"
+printf 'pre\n\n# Z\n\nzed\n\n## Y\n\n### X\n\ndeep\n\n## W\n\nback\n' >"$SC/b.md"
+same 'section: code and paragraph rows carry the heading above them' $'code,A\nparagraph,B' \
+    "$DUCKEYE -d -t csv -c element_type,section -w \"element_type IN ('code','paragraph')\" '$SC/a.md'  | tail -n +2 | tr -d '\\r'"
+same 'section: a row above the first heading is NULL' 1 \
+    "$DUCKEYE -d -t csv -c element_type -w 'section IS NULL' '$SC/b.md' | tail -n +2 | tr -d '\\r' | wc -l"
+same 'section: a row under an h3 inside an h2 gets the h3 text' 'deep,X' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'deep'\" '$SC/b.md' | tail -n +2 | tr -d '\\r'"
+same 'section: the next h2 after an h3 resets it' 'back,W' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'back'\" '$SC/b.md' | tail -n +2 | tr -d '\\r'"
+same 'section: a glob has section per file, beside file_path' $'a.md,B\nb.md,W' \
+    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/*.md' | tail -n +2 | tr -d '\\r' | sed 's#.*/##'"
+same 'section: a FILE list gives the same per-file sections' $'a.md,B\nb.md,W' \
+    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/a.md' '$SC/b.md' | tail -n +2 | tr -d '\\r' | sed 's#.*/##'"
+
 # Many FILEs, read bugs #118-#122 (suite-usefulness findings on 91a99ca).
 MF=$TMP/mf; mkdir -p "$MF"
 printf '# One\n\nalpha\n\n```py\nx = 1\n```\n' >"$MF/a.md"
@@ -4291,15 +4320,37 @@ _run $DUCKEYE -d -t csv -c file_path -Q code "$MF/a.md" "$MF/b.md"
 _run bash -c "cd '$MF' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path -Q code '*.md'"
 [[ $_rc == 0 && $_out == *a.md* && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #121: -d -Q over a quoted glob has file_path'; } ||
   { fail=$((fail+1)); printf '  FAIL #121: -d -Q over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:120}"; }
-# #122: -E over many FILEs puts file_path first; tables with other columns are refused.
+# #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"
 _run $DUCKEYE -E table:1 -t csv "$MF/t1.md" "$MF/t2.md"
 [[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path,a,b* && $(tail -n +2 <<<"$_out" | cut -d, -f1 | sort -u | wc -l) == 2 && $(grep -c . <<<"$_out") == 3 ]] && { pass=$((pass+1)); echo '  ok   #122: -E over a FILE list has file_path first, one header, one row per file'; } ||
   { fail=$((fail+1)); printf '  FAIL #122: -E over a list (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:120}"; }
-_run $DUCKEYE -E table:1 -t csv "$MF/t1.md" "$MF/t3.md"
-[[ $_rc == 65 && -z $_out && $_err == *'same columns'* && $_err == *t3.md* ]] && { pass=$((pass+1)); echo '  ok   #122: -E over tables with other columns is refused and prints no rows'; } ||
-  { fail=$((fail+1)); printf '  FAIL #122: -E over unlike tables (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:160}"; }
+# #137: tables with other columns are joined by name, NULL where a FILE lacks a column (was: refused, exit 65).
+_run $DUCKEYE -E table:1 -t csv "$MF/t1.md" "$MF/t3.md"; _out=${_out//$'\r'/}
+[[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path,a,b,c && $(grep -c . <<<"$_out") == 3 && $_out == *t1.md,1,2,NULL* && $_out == *t3.md,5,NULL,6* ]] && { pass=$((pass+1)); echo '  ok   #137: -E over tables with other columns joins them by name (csv)'; } ||
+  { fail=$((fail+1)); printf '  FAIL #137: -E over unlike tables, csv (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:160}"; }
+for _t in tsv box md json; do
+  _run $DUCKEYE -E table:1 -t $_t "$MF/t1.md" "$MF/t3.md"
+  case $_t in json) _want='"b":null' _n=2 ;; *) _want=NULL _n=1 ;; esac
+  [[ $_rc == 0 && $_out == *"$_want"* && $_out == *t1.md* && $_out == *t3.md* && $(grep -o 'file_path' <<<"$_out" | wc -l) == $_n ]] && { pass=$((pass+1)); echo "  ok   #137: -E over tables with other columns is one table ($_t)"; } ||
+    { fail=$((fail+1)); printf '  FAIL #137: -E over unlike tables, %s (rc %s, out %q, err %q)\n' "$_t" "$_rc" "${_out:0:160}" "${_err:0:160}"; }
+done
+_run $DUCKEYE -x -t jsonl "$MF/t1.md" "$MF/t3.md"
+[[ $_rc == 0 && $(grep -c . <<<"$_out") == 2 ]] && { pass=$((pass+1)); echo '  ok   #137: -x over unlike tables, jsonl'; } ||
+  { fail=$((fail+1)); printf '  FAIL #137: -x over unlike tables, jsonl (rc %s, out %q)\n' "$_rc" "${_out:0:160}"; }
+# #140: a column that is a number in one FILE and text in another keeps each cell's own text (was: JSON-typed, "n/a" printed as """n/a""").
+printf '# T\n\n| id | v |\n|---|---|\n| 1 | 5 |\n' >"$MF/u1.md"; printf '# T\n\n| id | v |\n|---|---|\n| 2 | n/a |\n| 3 | 007 |\n' >"$MF/u2.md"
+for _t in csv tsv md box; do
+  _run $DUCKEYE -E table:1 -t $_t "$MF/u1.md" "$MF/u2.md"; _out=${_out//$'\r'/}
+  [[ $_rc == 0 && $_out == *n/a* && $_out == *007* && $_out != *'"n/a"'* && $_out != *'"007"'* ]] && { pass=$((pass+1)); echo "  ok   #140: -E over a column of mixed types keeps each cell as is ($_t)"; } ||
+    { fail=$((fail+1)); printf '  FAIL #140: -E over mixed-type column, %s (rc %s, out %q, err %q)\n' "$_t" "$_rc" "${_out:0:200}" "${_err:0:120}"; }
+done
+# #140: a column name with a quote survives the VARCHAR column list.
+printf '# T\n\n| it'"'"'s | v |\n|---|---|\n| 1 | 5 |\n' >"$MF/q1.md"; printf '# T\n\n| it'"'"'s | v |\n|---|---|\n| x | n/a |\n' >"$MF/q2.md"
+_run $DUCKEYE -E table:1 -t csv "$MF/q1.md" "$MF/q2.md"; _out=${_out//$'\r'/}
+[[ $_rc == 0 && $_out == *"it's"* && $_out == *x,n/a* ]] && { pass=$((pass+1)); echo '  ok   #140: -E over a column named with a quote'; } ||
+  { fail=$((fail+1)); printf '  FAIL #140: -E over a quoted column name (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:200}" "${_err:0:120}"; }
 no_leak '#122: -E on one FILE adds no file_path' 'file_path' $DUCKEYE -E table:1 -t csv "$MF/t1.md"
 
 # --- -Q from a code block into its code (#112, "Part of") ----------------------------
@@ -4376,6 +4427,32 @@ else
 fi
 # The guard stays: a context attribute is refused until sitting_duck#117.
 gated sitting_duck refuses64 'graft: a context attribute is still refused' 'sitting_duck#117' $DUCKEYE -Q 'code[language=bash] .call' "$TMP/graft.md"
+
+# #126: -Q over several code FILEs names each match's file; one FILE prints as before.
+printf 'def a():\n    print(1)\n' >"$MF/x.py"; printf 'def b():\n    print(2)\n' >"$MF/y.py"
+for _sp in "$MF/x.py $MF/y.py" "'$MF/*.py'"; do
+  for _t in text md; do
+    _run bash -c "cd '$MF' && ${SCRIPT/#.\//$PWD/} -n -t $_t -Q '.call#print' ${_sp//$MF\//}"
+    [[ $_rc == 0 && $_out == *x.py*print\(1\)*y.py*print\(2\)* ]] && { pass=$((pass+1)); echo "  ok   #126: -Q -t $_t over several FILEs names each file (${_sp//$MF\//})"; } ||
+      { fail=$((fail+1)); printf '  FAIL #126: -Q -t %s over %s (rc %s, out %q)\n' "$_t" "$_sp" "$_rc" "${_out:0:160}"; }
+  done
+done
+no_leak '#126: -Q on one FILE adds no file name' 'x.py' $DUCKEYE -n -Q '.call#print' "$MF/x.py"
+
+# sitting_duck#160: ast_select_from takes ~1 s to plan, almost all of it the optimizer. duckeye
+# turns three rules off around the call and must turn them back on after it, or every later
+# statement in the session runs unoptimised. Check the setting AFTER the call, not just that
+# the text exists, and that every call site is bracketed.
+eval "$(grep -E '^SELOPT_(OFF|ON)=' "$SCRIPT")"
+_sel="LOAD sitting_duck; CREATE TEMP TABLE __t AS SELECT * FROM read_ast('$MF/x.py');
+${SELOPT_OFF:-}SELECT current_setting('disabled_optimizers') AS during; SELECT count(*) FROM ast_select_from('__t', '.func'); ${SELOPT_ON:-}SELECT current_setting('disabled_optimizers') AS after;"
+_run duckdb -noheader -list -c "$_sel"
+gated sitting_duck ok '#160: optimizer rules are off during the call and on again after it' bash -c \
+  '[[ $1 == *join_order* && $1 == *$'"'"'\n'"'"'* ]] && [[ $(printf %s "$1" | tail -n 1) != *join_order* ]] && [[ $(printf %s "$1" | tail -n 1) != *projection_pullup* ]] && [[ $(printf %s "$1" | tail -n 1) != *cte_inlining* ]]' _ "$_out"
+_calls=$(grep -E "FROM ast_select_from\(" "$SCRIPT" | grep -vcE '^\s*#')
+_offs=$(grep -c '\${SELOPT_OFF}' "$SCRIPT"); _ons=$(grep -c '\${SELOPT_ON}' "$SCRIPT")
+ok '#160: every ast_select_from statement sits between SELOPT_OFF and SELOPT_ON' \
+  bash -c '(( $1 > 0 && $1 == $2 && $2 == $3 ))' _ "$_calls" "$_offs" "$_ons"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

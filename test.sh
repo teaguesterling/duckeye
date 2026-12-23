@@ -4280,6 +4280,22 @@ same 'section: a glob has section per file, beside file_path' $'a.md,B\nb.md,W' 
 same 'section: a FILE list gives the same per-file sections' $'a.md,B\nb.md,W' \
     "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/a.md' '$SC/b.md' | tail -n +2 | tr -d '\\r' | sed 's#.*/##'"
 
+# A heading with inline markup has an empty content in HTML; its text is in inline child
+# rows (#144). Section takes the children's text, as -T shows it. Markdown keeps the whole
+# title in the heading row, so it was never affected. An empty heading keeps today's value.
+printf '<h2>One</h2><pre><code class="language-python">f(1)</code></pre><h2>Two <em>b</em></h2><pre><code class="language-python">f(2)</code></pre>\n' >"$SC/i.html"
+printf '<h2>One</h2><p>p1</p><h2>A <em>b <strong>c</strong></em> <a href="x">d</a></h2><p>p2</p>\n' >"$SC/n.html"
+printf '# One\n\npa\n\n## Two *b* and **c**\n\npb\n' >"$SC/m.md"
+printf '<h2>One</h2><p>p1</p><h2></h2><p>p2</p>\n' >"$SC/e.html"
+same 'section: an html heading with inline markup gives its text' $'f(1),One\nf(2),Two b' \
+    "$DUCKEYE -d -t csv -c content,section -w \"element_type='code'\" '$SC/i.html' | tail -n +2 | tr -d '\\r'"
+same 'section: nested inline parts join in document order' 'p2,A b c d' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'p2'\" '$SC/n.html' | tail -n +2 | tr -d '\\r'"
+same 'section: a markdown heading with inline markup is whole already' 'pb,Two b and c' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'pb'\" '$SC/m.md' | tail -n +2 | tr -d '\\r'"
+same 'section: a heading with no text at all keeps the one above' 'p2,One' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'p2'\" '$SC/e.html' | tail -n +2 | tr -d '\\r'"
+
 # Many FILEs, read bugs #118-#122 (suite-usefulness findings on 91a99ca).
 MF=$TMP/mf; mkdir -p "$MF"
 printf '# One\n\nalpha\n\n```py\nx = 1\n```\n' >"$MF/a.md"
@@ -4445,6 +4461,12 @@ sg 'section: a row above the first heading is NULL under -Q' 'lead,NULL' \
     "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r' | grep '^lead'"
 sg 'section: a grafted row takes its block'"'"'s heading' 'tagged_call(1),Setup' \
     "$DUCKEYE -d -t csv -c content,section -Q 'code .call#tagged_call' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r'"
+sg 'section: -Q on an html heading with inline markup gives its text' 'f(2),Two b' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'code .call#f' '$SC/i.html' | tail -n +2 | tr -d '\\r' | grep f.2"
+sg 'section: -Q, nested inline parts join in document order' 'p2,A b c d' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$SC/n.html' | tail -n +2 | tr -d '\\r' | grep '^p2'"
+sg 'section: -Q, a heading with no text at all gives an empty section (as before)' 'p2,' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$SC/e.html' | tail -n +2 | tr -d '\\r' | grep '^p2'"
 gated sitting_duck refuses1 'graft: an untagged block of valid python text grafts nothing (no guess)' $DUCKEYE -Q 'code .call#untagged_call' "$TMP/graft2.md"
 gated sitting_duck refuses1 'graft: an untagged block python cannot parse grafts nothing' $DUCKEYE -Q 'code .call#js_call' "$TMP/graft2.md"
 gated sitting_duck refuses1 'graft: an untagged JS block is not read as python (no false match)' $DUCKEYE -Q 'code .call#wrong_call' "$TMP/graft2.md"

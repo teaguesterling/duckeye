@@ -733,3 +733,37 @@ umount MOUNTPOINT
 With a stock libduckdb, duckeyefs runs `LOAD markdown; LOAD duck_block_utils; LOAD
 sitting_duck; LOAD panduck;` beside the mount, so the extensions must be installed for that DuckDB
 version. The mount is ready at once; the first build waits for the loads.
+
+## Writing (`--write`)
+
+Writes are off unless the server starts with `--write=edit` or `--write=views`. Without one of them
+the mount is read-only:
+
+- `--write=edit`: `.@/FILE/edit/` holds one file for each unit, with its exact source lines.
+- `--write=views`: the `fn/`, `type/` and `sec/` views show the exact source lines.
+
+Write a unit file in place, and close it. The new text replaces the unit in the source file.
+Units: Python, Rust and Go functions, methods, classes and structs, and Markdown sections.
+A refused write fails the `close`, and the source does not change. The log says why.
+
+| Error | Cause |
+|---|---|
+| `EINVAL` | more syntax errors, the unit is gone or changed kind, an open code fence, a changed heading level |
+| `ESTALE` | the source changed after the open |
+| `ELOOP` | the source, or a folder on its path, is a symbolic link |
+| `EACCES` | this view takes no writes |
+| `EROFS` | no `--write`, a real file, or a new or removed name |
+
+The server keeps one copy of the old file in its cache folder. The new file does not keep
+the old owner or extended attributes, and it has a new inode. `sed -i` fails, because it
+needs a new file in a read-only folder.
+
+### Known limits
+
+- A shell redirect (`>`) exits 0 when the mount refuses the write, so a script cannot tell. The source is unchanged. (measured)
+- A grouped redirect can commit its first part. (measured)
+- After a Rust rename, the old unit path gives `ENOENT` although the write landed. (measured)
+- Two writers at once: the later commit is refused (`ESTALE`). Under a redirect it is lost silently. No corruption. (measured)
+- A crash between the temp file and the rename leaves a `.duckeyefs-<pid>-<fh>.tmp` in the folder. (inferred, not run)
+- An external write in the short window before the rename is lost. (inferred)
+- `touch` on a writable view returns success and has no effect. (measured)

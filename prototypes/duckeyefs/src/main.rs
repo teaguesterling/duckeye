@@ -31,9 +31,11 @@
 //! `excel` DuckDB extension; the log reader is the spike's own line parser, not duck_hunt; a
 //! subset of the formats in section 5. Tests: `./test.sh` (T1 to T9).
 
+mod edit;
+
 use duckdb::Connection;
 use fuser::{
-    FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, Request,
+    FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -42,6 +44,14 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// `--write`: which views take writes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Write {
+    Off,
+    Edit,
+    Views,
+}
 
 const TTL: Duration = Duration::from_secs(1);
 const DOT: &str = ".@";
@@ -308,6 +318,8 @@ struct Comp {
     pin: Option<String>,
     /// D16: a database file's ATTACH options (`READ_ONLY` or `TYPE sqlite, READ_ONLY`).
     attach: Option<String>,
+    /// `--write`: the views that take writes.
+    writable: BTreeMap<String, edit::Span>,
 }
 
 impl Comp {
@@ -327,6 +339,7 @@ impl Comp {
             links: BTreeMap::new(),
             pin: None,
             attach: None,
+            writable: BTreeMap::new(),
         }
     }
     fn unit_path(&self, i: usize) -> String {
@@ -2565,6 +2578,7 @@ struct Cfg {
     log_stderr: bool,
     max_file: u64,
     cache: u64,
+    write: Write,
     /// Set once the extensions are loaded; see `load_exts`.
     ext: std::sync::Arc<std::sync::OnceLock<()>>,
 }
@@ -2601,6 +2615,9 @@ struct Core {
     gid: u32,
     /// The targets of the requests in progress; `insert` drops nothing under them.
     holding: Vec<PathBuf>,
+    /// `--write`: the files open for writing, by handle number.
+    handles: HashMap<u64, edit::Handle>,
+    next_fh: u64,
 }
 
 fn stamp_of(md: &fs::Metadata) -> (i64, u64) {
@@ -2836,6 +2853,11 @@ fn build_file(db: &Connection, cfg: &Cfg, root: &Path, rel: &Path, abs: &Path, m
         verbs(&mut c, &cfg.cli, &cfg.duckdb, &[p.clone()], lang);
     }
     top_links(&mut c);
+    if cfg.write != Write::Off {
+        if let Some(lang) = edit::lang_of(model) {
+            edit::editable(&mut c, lang, cfg.write);
+        }
+    }
     log_line(cfg, &format!("built {} views of {} in {:.1} ms", c.files.len() + c.hidden.len(), rel.display(), t.elapsed().as_secs_f64() * 1e3));
     Some(c)
 }
@@ -3362,7 +3384,13 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 let m = fs::metadata(self.abs(rel)).ok()?.modified().ok()?;
                 match self.entry(rel, p)? {
                     Ent::Dir => Some(self.attr_view(ino, true, 0, m, false)),
-                    Ent::File(n, x) => Some(self.attr_view(ino, false, n, m, x)),
+                    Ent::File(n, x) => {
+                        let mut a = self.attr_view(ino, false, n, m, x);
+                        if self.writable(&Node::View(rel.clone(), p.clone())).is_some() {
+                            a.perm = 0o644;
+                        }
+                        Some(a)
+                    }
                     Ent::Link(n) => Some(self.attr_link(ino, n, m)),
                 }
             }
@@ -3436,6 +3464,12 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
 
     fn do_getattr(&mut self, ino: u64) -> Result<FileAttr, i32> {
         let n = self.node(ino).ok_or(libc::ENOENT)?;
+        // An open file has the size of what is written to it, even after a rename in the source.
+        if let Some(len) = self.handles.values().find(|h| h.ino == ino).map(|h| h.buf.len()) {
+            let mut a = self.attr_view(ino, false, len as u64, SystemTime::now(), false);
+            a.perm = 0o644;
+            return Ok(a);
+        }
         self.attr_of(ino, &n).ok_or(libc::ENOENT)
     }
 
@@ -3453,13 +3487,16 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
         }
     }
 
-    fn do_read(&mut self, ino: u64, offset: i64, size: u32) -> Result<Vec<u8>, i32> {
+    fn do_read(&mut self, ino: u64, offset: i64, size: u32, fh: u64) -> Result<Vec<u8>, i32> {
         let n = self.node(ino).ok_or(libc::ENOENT)?;
         let slice = |b: &[u8]| {
             let a = (offset as usize).min(b.len());
             let z = (a + size as usize).min(b.len());
             b[a..z].to_vec()
         };
+        if let Some(h) = self.handles.get(&fh) {
+            return Ok(slice(&h.buf));
+        }
         match n {
             Node::Real(rel) if !self.cfg.serve => {
                 let mut buf = vec![0u8; size as usize];
@@ -3674,6 +3711,8 @@ Run `duckeyefs link SRC` to put a `.@` link in each folder of SRC, then read `SR
 /// the lock, so a long build does not hold up a read of views that are already built.
 struct Fs {
     core: std::sync::Arc<std::sync::Mutex<Core>>,
+    /// How long the kernel keeps names and sizes: not at all when a write can change them.
+    ttl: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -3863,15 +3902,17 @@ impl Fs {
 impl Filesystem for Fs {
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let name = name.to_string_lossy().to_string();
+        let ttl = self.ttl;
         self.run(parent, Op::Child, move |c| match c.do_lookup(parent, &name) {
-            Ok(a) => reply.entry(&TTL, &a, 0),
+            Ok(a) => reply.entry(&ttl, &a, 0),
             Err(e) => reply.error(e),
         });
     }
 
     fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        let ttl = self.ttl;
         self.run(ino, Op::Attr, move |c| match c.do_getattr(ino) {
-            Ok(a) => reply.attr(&TTL, &a),
+            Ok(a) => reply.attr(&ttl, &a),
             Err(e) => reply.error(e),
         });
     }
@@ -3883,11 +3924,83 @@ impl Filesystem for Fs {
         });
     }
 
-    fn read(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, size: u32, _flags: i32, _lock: Option<u64>, reply: ReplyData) {
-        self.run(ino, Op::Attr, move |c| match c.do_read(ino, offset, size) {
+    fn read(&mut self, _req: &Request, ino: u64, fh: u64, offset: i64, size: u32, _flags: i32, _lock: Option<u64>, reply: ReplyData) {
+        self.run(ino, Op::Attr, move |c| match c.do_read(ino, offset, size, fh) {
             Ok(b) => reply.data(&b),
             Err(e) => reply.error(e),
         });
+    }
+
+    // Writes. Without `--write` the mount is read-only and the kernel sends none of these.
+    fn open(&mut self, _req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
+        self.run(ino, Op::Attr, move |c| match c.do_open(ino, flags) {
+            Ok((fh, direct)) => reply.opened(fh, if direct { fuser::consts::FOPEN_DIRECT_IO } else { 0 }),
+            Err(e) => reply.error(e),
+        });
+    }
+
+    fn write(&mut self, _req: &Request, _ino: u64, fh: u64, offset: i64, data: &[u8], _write_flags: u32, _flags: i32, _lock: Option<u64>, reply: ReplyWrite) {
+        let r = self.core.lock().unwrap().do_write(fh, offset, data);
+        match r {
+            Ok(n) => reply.written(n),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn setattr(&mut self, _req: &Request, ino: u64, _mode: Option<u32>, _uid: Option<u32>, _gid: Option<u32>, size: Option<u64>, _atime: Option<TimeOrNow>,
+        _mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, fh: Option<u64>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>,
+        _flags: Option<u32>, reply: ReplyAttr) {
+        let ttl = self.ttl;
+        self.run(ino, Op::Attr, move |c| {
+            // Mode, owner and times are not kept. A real file of the source takes no change.
+            let r = match c.node(ino) {
+                Some(Node::View(..)) => size.map_or(Ok(()), |n| c.do_resize(ino, fh, n)).and_then(|()| c.do_getattr(ino)),
+                _ => Err(libc::EROFS),
+            };
+            match r {
+                Ok(a) => reply.attr(&ttl, &a),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn flush(&mut self, _req: &Request, ino: u64, fh: u64, _lock: u64, reply: ReplyEmpty) {
+        self.run(ino, Op::Attr, move |c| match c.do_flush(fh) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        });
+    }
+
+    fn release(&mut self, _req: &Request, _ino: u64, fh: u64, _flags: i32, _lock: Option<u64>, _flush: bool, reply: ReplyEmpty) {
+        self.core.lock().unwrap().do_release(fh);
+        reply.ok();
+    }
+
+    // No new names and no removed ones: folders are read-only.
+    fn create(&mut self, _req: &Request, _parent: u64, _name: &OsStr, _mode: u32, _umask: u32, _flags: i32, reply: fuser::ReplyCreate) {
+        reply.error(libc::EROFS);
+    }
+    fn mknod(&mut self, _req: &Request, _parent: u64, _name: &OsStr, _mode: u32, _umask: u32, _rdev: u32, reply: ReplyEntry) {
+        reply.error(libc::EROFS);
+    }
+    fn mkdir(&mut self, _req: &Request, _parent: u64, _name: &OsStr, _mode: u32, _umask: u32, reply: ReplyEntry) {
+        reply.error(libc::EROFS);
+    }
+    fn symlink(&mut self, _req: &Request, _parent: u64, _name: &OsStr, _target: &Path, reply: ReplyEntry) {
+        reply.error(libc::EROFS);
+    }
+    fn link(&mut self, _req: &Request, _ino: u64, _parent: u64, _name: &OsStr, reply: ReplyEntry) {
+        reply.error(libc::EROFS);
+    }
+    fn unlink(&mut self, _req: &Request, _parent: u64, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(libc::EROFS);
+    }
+    fn rmdir(&mut self, _req: &Request, _parent: u64, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(libc::EROFS);
+    }
+    fn rename(&mut self, _req: &Request, _parent: u64, _name: &OsStr, _newparent: u64, _newname: &OsStr, _flags: u32, reply: ReplyEmpty) {
+        reply.error(libc::EROFS);
     }
 
     fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
@@ -3922,12 +4035,13 @@ struct Opts {
     hide: bool,
     all: bool,
     git_exclude: bool,
+    write: Write,
     pos: Vec<String>,
 }
 
 const USAGE: &str = "usage:
-  duckeyefs [--hide] [--bin|--no-bin] [--cache-mb N] [--max-file-mb N] [--log FILE] [--foreground] SOURCE MOUNTPOINT
-  duckeyefs serve [--foreground] [--log FILE] [--cache-mb N] [--max-file-mb N] [--bin|--no-bin] [--hide]
+  duckeyefs [--write=edit|views] [--hide] [--bin|--no-bin] [--cache-mb N] [--max-file-mb N] [--log FILE] [--foreground] SOURCE MOUNTPOINT
+  duckeyefs serve [--write=edit|views] [--foreground] [--log FILE] [--cache-mb N] [--max-file-mb N] [--bin|--no-bin] [--hide]
   duckeyefs link [--all] [--no-git-exclude] SRC
   duckeyefs unlink SRC
   duckeyefs mount [--all] [--no-git-exclude] [serve options] [SRC]   serve if needed, then link SRC (default .)
@@ -3942,7 +4056,7 @@ fn fail(msg: &str) -> ! {
 }
 
 fn parse(args: &[String]) -> Opts {
-    let mut o = Opts { foreground: false, log: None, cache_mb: 256, max_file_mb: 64, bin: true, hide: false, all: false, git_exclude: true, pos: Vec::new() };
+    let mut o = Opts { foreground: false, log: None, cache_mb: 256, max_file_mb: 64, bin: true, hide: false, all: false, git_exclude: true, write: Write::Off, pos: Vec::new() };
     let mut it = args.iter();
     let num = |v: Option<&String>, what: &str| -> u64 { v.and_then(|s| s.parse().ok()).unwrap_or_else(|| fail(&format!("{what} needs a number"))) };
     while let Some(a) = it.next() {
@@ -3956,6 +4070,8 @@ fn parse(args: &[String]) -> Opts {
             "--hide" => o.hide = true,
             "--all" => o.all = true,
             "--no-git-exclude" => o.git_exclude = false,
+            "--write=edit" => o.write = Write::Edit,
+            "--write=views" => o.write = Write::Views,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -4074,6 +4190,7 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
         log_stderr: std::env::var_os("DUCKEYEFS_LOG").is_some(),
         max_file: o.max_file_mb << 20,
         cache: o.cache_mb << 20,
+        write: o.write,
         ext: Default::default(),
     };
     let mut core = Core {
@@ -4089,6 +4206,8 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
         tick: 0,
         building: Default::default(),
         holding: Vec::new(),
+        handles: HashMap::new(),
+        next_fh: 0,
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
     };
@@ -4097,12 +4216,20 @@ fn make_core(src: PathBuf, o: &Opts, serve: bool, mnt: PathBuf) -> Core {
 }
 
 fn run_fs(core: Core, mnt: &Path) {
-    let opts = [MountOption::RO, MountOption::FSName("duckeyefs".into()), MountOption::Subtype("duckeyefs".into())];
+    let mut opts = vec![MountOption::FSName("duckeyefs".into()), MountOption::Subtype("duckeyefs".into())];
+    let mut ttl = TTL;
+    if core.cfg.write == Write::Off {
+        opts.push(MountOption::RO);
+    } else {
+        // The kernel enforces the modes: folders 0555, and 0644 only on a writable unit.
+        opts.push(MountOption::DefaultPermissions);
+        ttl = Duration::ZERO;
+    }
     if let Ok(db) = core.db.try_clone() {
         let cfg = core.cfg.clone();
         std::thread::spawn(move || load_exts(&db, &cfg));
     }
-    let fs = Fs { core: std::sync::Arc::new(std::sync::Mutex::new(core)) };
+    let fs = Fs { core: std::sync::Arc::new(std::sync::Mutex::new(core)), ttl };
     if let Err(e) = fuser::mount2(fs, mnt, &opts) {
         fail(&format!("mount at {}: {e}", mnt.display()));
     }
@@ -4342,10 +4469,17 @@ fn cmd_up(mut o: Opts) {
         if let Some(l) = &o.log {
             cmd.arg("--log").arg(l);
         }
+        match o.write {
+            Write::Off => {}
+            Write::Edit => drop(cmd.arg("--write=edit")),
+            Write::Views => drop(cmd.arg("--write=views")),
+        }
         let st = cmd.status().unwrap_or_else(|e| fail(&format!("cannot start the server: {e}")));
         if !st.success() {
             std::process::exit(st.code().unwrap_or(1));
         }
+    } else if o.write != Write::Off {
+        eprintln!("duckeyefs: a server already runs; --write takes effect only when it starts");
     }
     if o.pos.is_empty() {
         o.pos.push(".".into());
@@ -5431,5 +5565,190 @@ mod tests {
         let bad: Vec<String> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
         let _ = fs::remove_dir_all(&dir);
         assert!(bad.is_empty(), "{} partial or failed stand-ins: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const PY: &str = "import os\n\n\ndef one():\n    return 1\n\n\ndef two():\n    return 2\n";
+
+    struct T {
+        root: PathBuf,
+        core: Core,
+    }
+
+    impl Drop for T {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn setup(name: &str, mode: &str, files: &[(&str, &str)]) -> T {
+        let root = std::env::temp_dir().join(format!("dkf-edit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        for (f, body) in files {
+            fs::write(root.join(f), body).unwrap();
+        }
+        let args: Vec<String> = [mode].iter().filter(|a| !a.is_empty()).map(|a| a.to_string()).collect();
+        let core = make_core(root.clone(), &parse(&args), false, PathBuf::new());
+        T { root, core }
+    }
+
+    impl T {
+        fn ino(&mut self, file: &str, view: &str) -> u64 {
+            self.core.ino(Node::View(PathBuf::from(file), view.into()))
+        }
+        fn source(&self, file: &str) -> String {
+            fs::read_to_string(self.root.join(file)).unwrap()
+        }
+        fn read(&mut self, file: &str, view: &str) -> String {
+            let i = self.ino(file, view);
+            String::from_utf8(self.core.do_read(i, 0, 1 << 20, 0).unwrap()).unwrap()
+        }
+        /// As an editor writes: open, truncate, write, close.
+        fn put(&mut self, file: &str, view: &str, body: &str) -> Result<(), i32> {
+            let i = self.ino(file, view);
+            let (fh, _) = self.core.do_open(i, libc::O_WRONLY)?;
+            self.core.do_resize(i, Some(fh), 0)?;
+            self.core.do_write(fh, 0, body.as_bytes())?;
+            let r = self.core.do_flush(fh);
+            self.core.do_release(fh);
+            r
+        }
+    }
+
+    #[test]
+    fn a_body_edit_changes_only_its_unit_and_keeps_the_mode() {
+        let mut t = setup("body", "--write=edit", &[("m.py", PY)]);
+        fs::set_permissions(t.root.join("m.py"), fs::Permissions::from_mode(0o751)).unwrap();
+        assert_eq!(t.read("m.py", "edit/fn/one.py"), "def one():\n    return 1\n");
+        t.put("m.py", "edit/fn/one.py", "def one():\n    x = 10\n    return x\n").unwrap();
+        assert_eq!(t.source("m.py"), PY.replace("    return 1\n", "    x = 10\n    return x\n"));
+        assert_eq!(fs::metadata(t.root.join("m.py")).unwrap().permissions().mode() & 0o777, 0o751);
+        assert_eq!(t.read("m.py", "edit/fn/two.py"), "def two():\n    return 2\n");
+        assert_eq!(fs::read_dir(&t.root).unwrap().count(), 1, "a temporary file was left");
+    }
+
+    #[test]
+    fn a_rename_keeps_the_doc_comment_and_attribute_single() {
+        let src = "use std::fmt;\n\n/// Area.\n#[inline]\nfn area() -> u32 {\n    1\n}\n\nfn other() {}\n";
+        let mut t = setup("rename", "--write=edit", &[("m.rs", src)]);
+        let unit = t.read("m.rs", "edit/fn/area.rs");
+        assert_eq!(unit, "/// Area.\n#[inline]\nfn area() -> u32 {\n    1\n}\n");
+        t.put("m.rs", "edit/fn/area.rs", &unit.replace("fn area", "fn size")).unwrap();
+        assert_eq!(t.source("m.rs"), src.replace("fn area", "fn size"));
+        assert!(t.read("m.rs", "edit/fn/size.rs").contains("fn size"));
+    }
+
+    #[test]
+    fn an_edit_that_breaks_the_syntax_or_loses_the_unit_is_refused() {
+        let mut t = setup("syntax", "--write=edit", &[("m.py", PY)]);
+        assert_eq!(t.put("m.py", "edit/fn/one.py", "def one(:\n    return 1\n"), Err(libc::EINVAL));
+        assert_eq!(t.put("m.py", "edit/fn/one.py", ""), Err(libc::EINVAL));
+        assert_eq!(t.put("m.py", "edit/fn/one.py", "class one:\n    pass\n"), Err(libc::EINVAL));
+        assert_eq!(t.source("m.py"), PY);
+    }
+
+    #[test]
+    fn a_source_changed_between_open_and_close_is_refused() {
+        let mut t = setup("stale", "--write=edit", &[("m.py", PY)]);
+        let i = t.ino("m.py", "edit/fn/one.py");
+        let (fh, _) = t.core.do_open(i, libc::O_RDWR).unwrap();
+        t.core.do_write(fh, 0, b"def uno():\n    return 1\n").unwrap();
+        let other = PY.replace("return 2", "return 3");
+        fs::write(t.root.join("m.py"), &other).unwrap();
+        assert_eq!(t.core.do_flush(fh), Err(libc::ESTALE));
+        assert_eq!(t.source("m.py"), other);
+    }
+
+    /// A shell closes a copy of the descriptor before it writes: an early refused flush must
+    /// not spoil the write, and a later flush after more writes must not see its own commit as
+    /// a change by someone else.
+    #[test]
+    fn several_flushes_of_one_open_file_work() {
+        let mut t = setup("flush", "--write=edit", &[("m.py", PY)]);
+        let i = t.ino("m.py", "edit/fn/one.py");
+        let (fh, _) = t.core.do_open(i, libc::O_WRONLY).unwrap();
+        t.core.do_resize(i, Some(fh), 0).unwrap();
+        assert_eq!(t.core.do_flush(fh), Err(libc::EINVAL));
+        t.core.do_write(fh, 0, b"def one():\n").unwrap();
+        t.core.do_write(fh, 11, b"    return 5\n").unwrap();
+        t.core.do_flush(fh).unwrap();
+        t.core.do_write(fh, 24, b"    # done\n").unwrap();
+        t.core.do_flush(fh).unwrap();
+        assert_eq!(t.source("m.py"), PY.replace("return 1\n", "return 5\n    # done\n"));
+    }
+
+    #[test]
+    fn a_broken_file_takes_an_edit_that_adds_no_error_and_no_other() {
+        let src = "def one():\n    return 1\n\n\nclass Box(:\n    pass\n";
+        let mut t = setup("broken", "--write=edit", &[("m.py", src)]);
+        t.put("m.py", "edit/fn/one.py", "def one():\n    return 7\n").unwrap();
+        let now = src.replace("return 1", "return 7");
+        assert_eq!(t.source("m.py"), now);
+        assert_eq!(t.put("m.py", "edit/fn/one.py", "def one():\n    return )\n"), Err(libc::EINVAL));
+        assert_eq!(t.source("m.py"), now);
+    }
+
+    #[test]
+    fn a_symlinked_source_is_refused() {
+        let mut t = setup("link", "--write=edit", &[("real.py", PY)]);
+        std::os::unix::fs::symlink(t.root.join("real.py"), t.root.join("m.py")).unwrap();
+        assert_eq!(t.put("m.py", "edit/fn/one.py", "def one():\n    return 9\n"), Err(libc::ELOOP));
+        assert_eq!(t.source("real.py"), PY);
+    }
+
+    #[test]
+    fn without_write_nothing_takes_a_write() {
+        let mut t = setup("ro", "", &[("m.py", PY)]);
+        for view in ["edit/fn/one.py", "ast/fn/one", "ast/fn/one.py"] {
+            assert_eq!(t.put("m.py", view, "x = 1\n"), Err(libc::EROFS), "{view}");
+        }
+        assert!(t.read("m.py", "ast/fn/one").starts_with("     4\t"));
+        assert!(!t.core.comps[Path::new("m.py")].files.keys().any(|k| k.starts_with("edit/")));
+    }
+
+    #[test]
+    fn views_mode_shows_exact_bytes_and_takes_writes() {
+        let mut t = setup("views", "--write=views", &[("m.py", PY)]);
+        assert_eq!(t.read("m.py", "ast/fn/one"), "def one():\n    return 1\n");
+        t.put("m.py", "ast/fn/one", "def one():\n    return 4\n").unwrap();
+        t.put("m.py", "ast/fn/two.py", "def two():\n    return 8\n").unwrap();
+        assert_eq!(t.source("m.py"), PY.replace("return 1", "return 4").replace("return 2", "return 8"));
+        assert_eq!(t.put("m.py", "ast/fn/one.json", "{}"), Err(libc::EACCES));
+        assert_eq!(t.put("m.py", "outline.tsv", "x"), Err(libc::EACCES));
+    }
+
+    #[test]
+    fn a_markdown_section_takes_a_write_and_keeps_its_level_and_fences() {
+        let src = "# Title\n\n## Alpha\n\n* one\n\n## Beta\n\ntext\n";
+        for (mode, view) in [("--write=edit", "edit/sec/alpha.md"), ("--write=views", "doc/sec/alpha")] {
+            let mut t = setup("md", mode, &[("d.md", src)]);
+            assert_eq!(t.read("d.md", view), "## Alpha\n\n* one\n");
+            assert_eq!(t.put("d.md", view, "### Alpha\n\n* one\n"), Err(libc::EINVAL));
+            assert_eq!(t.put("d.md", view, "## Alpha\n\n```\n* one\n"), Err(libc::EINVAL));
+            assert_eq!(t.source("d.md"), src);
+            t.put("d.md", view, "## Alpha\n\n* two\n").unwrap();
+            assert_eq!(t.source("d.md"), src.replace("* one", "* two"));
+        }
+    }
+
+    #[test]
+    fn go_methods_and_structs_take_writes_and_other_units_do_not() {
+        let go = "package p\n\n// Box holds.\ntype Box struct {\n\tn int\n}\n\n// Area of it.\nfunc (b Box) Area() int {\n\treturn b.n\n}\n";
+        let mut t = setup("go", "--write=edit", &[("m.go", go), ("m.js", "function f() {\n  return 1\n}\n")]);
+        let m = t.read("m.go", "edit/fn/Box.Area.go");
+        assert!(m.starts_with("// Area of it.\nfunc"), "{m}");
+        t.put("m.go", "edit/fn/Box.Area.go", &m.replace("b.n", "b.n * 2")).unwrap();
+        let s = t.read("m.go", "edit/type/Box.go");
+        assert!(s.starts_with("// Box holds.\ntype Box"), "{s}");
+        t.put("m.go", "edit/type/Box.go", &s.replace("n int", "n, m int")).unwrap();
+        assert_eq!(t.source("m.go"), go.replace("b.n\n", "b.n * 2\n").replace("n int", "n, m int"));
+        assert_eq!(t.put("m.js", "ast/fn/f", "x"), Err(libc::EACCES));
     }
 }

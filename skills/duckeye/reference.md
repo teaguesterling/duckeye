@@ -92,7 +92,7 @@ duckeye -o install.txt -S Install FILE       # -o picks the destination
 Data files (`.parquet`, `.csv`, `.tsv`, `.json`, `.yaml`, `.toml`, `.xlsx`, `.zip`, `.git`) automatically default to raw table mode without needing `-d`!
 
 `-d` on a **document** gives that document's duck_blocks as rows — `kind`, `element_type`,
-`content`, `level`, `encoding`, `attributes`, `element_order` — which is how you query a
+`content`, `level`, `encoding`, `attributes`, `element_order`, `section` (the nearest heading above the row; NULL above the first) — which is how you query a
 page's structure with SQL rather than read it. `-z` and `-Z` read a document the same way,
 so `duckeye -z notes.md` summarizes those columns and `duckeye -Z notes.md` profiles them.
 `.pdf` under `-d` stays pages, not blocks.

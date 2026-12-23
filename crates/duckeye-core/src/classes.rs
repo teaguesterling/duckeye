@@ -39,9 +39,28 @@ details.log-quiet>summary,details.event-fold>summary{cursor:pointer;opacity:.7;l
 #[derive(Clone, Debug, PartialEq)]
 pub struct Definition { pub name: String, pub kind: String, pub signature: String, pub start_line: u32, pub end_line: u32, pub nest: u32 }
 
-/// Doc › Variant (design 9.4).
+/// Code › Variant (Reader is "Definitions") and Log › Variant (Reader is "Sections"); Errors and
+/// Timeline are log-only, Full is code-only. Source and a log's Lines are not drawn from blocks.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Variant { Reader, Full, Outline }
+pub enum Variant { Reader, Full, Outline, Errors, Timeline }
+
+/// The severity chips of a log: which events show in every variant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shown { pub error: bool, pub warning: bool, pub other: bool }
+
+impl Shown {
+    pub const ALL: Shown = Shown { error: true, warning: true, other: true };
+    fn has(&self, severity: &str) -> bool {
+        match severity { "error" => self.error, "warning" => self.warning, _ => self.other }
+    }
+}
+
+/// How many errors, warnings and other events a log has: the chips' counts.
+pub fn severity_counts(events: &[Event]) -> [usize; 3] {
+    let n = |sev: &str| events.iter().filter(|e| e.severity == sev).count();
+    let (err, warn) = (n("error"), n("warning"));
+    [err, warn, events.len() - err - warn]
+}
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
@@ -239,12 +258,23 @@ fn event_html(n: usize, e: &Event) -> String {
         attrs = event_attrs(e), sev = escape(&e.severity), msg = escape(&e.message), chip = chip(e.log_line_start))
 }
 
-/// A log as Doc blocks: sections (by group, else ref_file, else one), one paragraph per event with a line chip.
-/// Reader and Full list every event; Outline lists the sections, each linking to its events.
-pub fn log_html(events: &[Event], variant: Variant) -> String {
+/// A log as blocks: sections (by group, else ref_file, else one), one paragraph per event with a line chip.
+/// Sections folds all but the errors; Errors lists errors and warnings only; Timeline is log order.
+pub fn log_html(events: &[Event], variant: Variant) -> String { log_html_shown(events, variant, Shown::ALL) }
+
+/// log_html with only the severities the chips show. Event numbers stay those of the whole log.
+pub fn log_html_shown(events: &[Event], variant: Variant, shown: Shown) -> String {
     if events.is_empty() { return "<p class=\"log-empty\">No events found in this log.</p>".into(); }
+    let wanted = |e: &Event| shown.has(&e.severity) && (variant != Variant::Errors || e.severity == "error" || e.severity == "warning");
+    let none = "<p class=\"log-empty\">No events match the chips.</p>";
     let mut h = String::new();
-    for (name, evs) in sections(events) {
+    if variant == Variant::Timeline {
+        for (i, e) in events.iter().enumerate().filter(|(_, e)| wanted(e)) { h += &event_html(i + 1, e); }
+        return if h.is_empty() { none.into() } else { format!("<section class=\"log-timeline\">{h}</section>") };
+    }
+    for (name, all) in sections(events) {
+        let evs: Vec<_> = all.into_iter().filter(|(_, e)| wanted(e)).collect();
+        if evs.is_empty() { continue; }
         let count = |sev: &str| evs.iter().filter(|(_, e)| e.severity == sev).count();
         match variant {
             Variant::Outline => {
@@ -252,8 +282,13 @@ pub fn log_html(events: &[Event], variant: Variant) -> String {
                 for (n, e) in evs { h += &format!("<li><a href=\"#e{n}\">{}</a> {}</li>", escape(if e.test_name.is_empty() { &e.severity } else { &e.test_name }), chip(e.log_line_start)); }
                 h += "</ul></section>";
             }
+            Variant::Errors => {
+                h += &format!("<section class=\"log-section\"><h2>{}{}</h2>", escape(name), counts_html(count("error"), count("warning")));
+                for sev in ["error", "warning"] { for (n, e) in evs.iter().filter(|(_, e)| e.severity == sev) { h += &event_html(*n, e); } }
+                h += "</section>";
+            }
             // Problems first: errors open, then the warnings and everything else, each behind a <details>.
-            Variant::Reader | Variant::Full => {
+            _ => {
                 h += &format!("<section class=\"log-section\"><h2>{}</h2>", escape(name));
                 for (n, e) in evs.iter().filter(|(_, e)| e.severity == "error") { h += &event_html(*n, e); }
                 let fold = |h: &mut String, label: String, keep: &dyn Fn(&Event) -> bool| {
@@ -269,7 +304,7 @@ pub fn log_html(events: &[Event], variant: Variant) -> String {
             }
         }
     }
-    h
+    if h.is_empty() { none.into() } else { h }
 }
 
 /// "✗ 3 ⚠ 1" for a section's header; a zero count is left out.
@@ -284,8 +319,17 @@ fn counts_html(errors: usize, warnings: usize) -> String {
 const QUIET_FOLD: usize = 2;
 
 /// A log in full: every line in order, event lines marked with their attributes, quiet runs folded as "… N lines".
-pub fn log_full_html(text: &str, events: &[Event]) -> String {
-    let event_at = |n: u32| events.iter().enumerate().find(|(_, e)| e.log_line_start > 0 && n >= e.log_line_start && n <= e.log_line_end.max(e.log_line_start));
+pub fn log_full_html(text: &str, events: &[Event]) -> String { log_full_html_shown(text, events, Shown::ALL) }
+
+/// log_full_html without the lines of the events the chips hide.
+pub fn log_full_html_shown(text: &str, events: &[Event], shown: Shown) -> String {
+    // Line -> the first event that covers it, built once: a scan per line is lines x events (N1 of #149).
+    let mut index = vec![usize::MAX; text.lines().count() + 1];
+    for (k, e) in events.iter().enumerate().filter(|(_, e)| e.log_line_start > 0) {
+        let end = (e.log_line_end.max(e.log_line_start) as usize).min(index.len() - 1);
+        for slot in index.iter_mut().take(end + 1).skip(e.log_line_start as usize) { if *slot == usize::MAX { *slot = k; } }
+    }
+    let event_at = |n: u32| events.get(index[n as usize]).map(|e| (index[n as usize], e));
     let mut h = String::from("<section class=\"log-full\">");
     let mut quiet: Vec<String> = vec![];
     let flush = |h: &mut String, quiet: &mut Vec<String>| {
@@ -294,9 +338,11 @@ pub fn log_full_html(text: &str, events: &[Event]) -> String {
     };
     for (i, line) in text.lines().enumerate() {
         let n = i as u32 + 1;
-        let body = format!("<span class=\"ln\">{n}</span>{}", escape(line));
+        // Every line is an anchor: Find ":N" goes to any of them.
+        let body = format!("<span class=\"ln\" id=\"L{n}\">{n}</span>{}", escape(line));
         match event_at(n) {
             None => quiet.push(format!("<div class=\"log-line\">{body}</div>")),
+            Some((_, e)) if !shown.has(&e.severity) => {}
             Some((k, e)) => {
                 flush(&mut h, &mut quiet);
                 let id = if n == e.log_line_start { format!(" id=\"e{}\"", k + 1) } else { String::new() };
@@ -310,6 +356,63 @@ pub fn log_full_html(text: &str, events: &[Event]) -> String {
 
 /// The anchors of a log's errors, in order ("e1", "e3"): what the app bar's "next error" steps through.
 /// Reader and Full write each one as an element id (`event_html`, `log_full_html`).
-pub fn error_anchors(events: &[Event]) -> Vec<String> {
+pub fn error_anchors(events: &[Event]) -> Vec<String> { error_anchors_shown(events, Shown::ALL) }
+
+/// error_anchors: none when the chips hide the errors.
+pub fn error_anchors_shown(events: &[Event], shown: Shown) -> Vec<String> {
+    if !shown.error { return vec![]; }
     events.iter().enumerate().filter(|(_, e)| e.severity == "error").map(|(i, _)| format!("e{}", i + 1)).collect()
+}
+
+#[cfg(test)]
+mod modes_tests {
+    use super::*;
+    fn ev(sev: &str, msg: &str, line: u32) -> Event {
+        Event { section: "a.py".into(), severity: sev.into(), message: msg.into(), log_line_start: line, log_line_end: line, ..Default::default() }
+    }
+    fn events() -> Vec<Event> { vec![ev("info", "PASSED-one", 1), ev("warning", "WARN-two", 2), ev("error", "ERR-three", 3)] }
+
+    #[test] fn errors_and_warnings_shows_only_errors_and_warnings() {
+        let h = log_html(&events(), Variant::Errors);
+        assert!(h.contains("ERR-three") && h.contains("WARN-two") && !h.contains("PASSED-one"), "{h}");
+        assert!(!h.contains("<details"), "nothing is folded away: {h}");
+    }
+    #[test] fn timeline_is_every_event_in_log_order() {
+        let h = log_html(&events(), Variant::Timeline);
+        let at = |m: &str| h.find(m).unwrap_or_else(|| panic!("no {m}: {h}"));
+        assert!(at("PASSED-one") < at("WARN-two") && at("WARN-two") < at("ERR-three"), "{h}");
+    }
+    #[test] fn a_hidden_severity_leaves_every_variant_and_keeps_the_event_numbers() {
+        let shown = Shown { error: true, warning: false, other: false };
+        for v in [Variant::Reader, Variant::Errors, Variant::Timeline] {
+            let h = log_html_shown(&events(), v, shown);
+            assert!(h.contains("id=\"e3\"") && !h.contains("WARN-two") && !h.contains("PASSED-one"), "{v:?}: {h}");
+        }
+        let full = log_full_html_shown("pass\nwarn\nboom\n", &events(), shown);
+        assert!(full.contains("boom") && !full.contains(">warn<") && !full.contains("</span>warn"), "{full}");
+        assert_eq!(error_anchors_shown(&events(), Shown { error: false, ..shown }), Vec::<String>::new());
+    }
+    #[test] fn raw_log_lines_have_a_line_anchor() {
+        assert!(log_full_html("pass\nwarn\nboom\n", &events()).contains("id=\"L3\""));
+    }
+    /// Find ":N" needs line N's anchor whether or not the line is an event (review F1 of #149).
+    #[test] fn every_log_line_has_a_line_anchor() {
+        let h = log_full_html("head\nnoise\nnoise\nnoise\nwarn\nboom\n", &[ev("warning", "w", 5), ev("error", "e", 6)]);
+        for n in 1..=6 { assert!(h.contains(&format!("id=\"L{n}\"")), "no L{n}: {h}"); }
+    }
+    /// The whole Lines page, so that a faster line lookup cannot change what is drawn (N1 of #149):
+    /// overlapping events (the first wins), no line, an end before the start, an end past the log,
+    /// a hidden severity and a folded quiet run.
+    #[test] fn the_lines_page_is_the_same_whatever_finds_each_line_its_event() {
+        let span = |sev: &str, start: u32, end: u32| Event { log_line_end: end, ..ev(sev, "m", start) };
+        let events = [span("info", 4, 5), span("error", 5, 6), span("info", 0, 9), span("warning", 7, 0), span("error", 9, 99)];
+        let h = log_full_html_shown("a\nb\nc\nd\ne\nf\ng\nh<\ni\n", &events, Shown { error: true, warning: false, other: true });
+        let body = |n: u32, t: &str| format!("<span class=\"ln\" id=\"L{n}\">{n}</span>{t}");
+        let quiet = |n, t| format!("<div class=\"log-line\">{}</div>", body(n, t));
+        let row = |k: usize, id: &str, n, t| format!("<div class=\"log-line event\"{id} {}>{}</div>", event_attrs(&events[k]), body(n, t));
+        let want = format!("<section class=\"log-full\"><details class=\"log-quiet\"><summary>… 3 lines</summary>{}{}{}</details>{}{}{}{}{}</section>",
+            quiet(1, "a"), quiet(2, "b"), quiet(3, "c"), row(0, " id=\"e1\"", 4, "d"), row(0, "", 5, "e"), row(1, "", 6, "f"),
+            quiet(8, "h&lt;"), row(4, " id=\"e5\"", 9, "i"));
+        assert_eq!(h, want);
+    }
 }

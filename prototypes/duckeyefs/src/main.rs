@@ -1587,11 +1587,11 @@ fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-/// D16 step 1 (spec 4.11): a `.duckdb` or `.sqlite` file, attached read-only with no
-/// extension autoloaded, so listing it runs nothing and reaches no network. Each table and
-/// view is a folder `data/SCHEMA/OBJECT/` with the views of a data file; `data/overview.md`
-/// lists the catalog. Table macros are listed only (executables come with catalog files).
-/// The server turns `autoload_known_extensions` off once, in `open_db`, so no build changes it.
+/// D16 step 1 (spec 4.11): a `.duckdb` or `.sqlite` file, attached read-only. Listing runs
+/// its views: a view can load an installed extension by name, and then reach the network.
+/// Each table and view is a folder `data/SCHEMA/OBJECT/` with the views of a data file;
+/// `data/overview.md` lists the catalog. Table macros are listed only (executables come with catalog files).
+/// `open_db` turns extension autoload and autoinstall off once, so no build downloads one.
 fn build_db(db: &Connection, d: Data, path: &str) -> Result<Comp, String> {
     let mut c = Comp::new("data", path);
     let opts = if d == Data::Sqlite { "TYPE sqlite, READ_ONLY" } else { "READ_ONLY" };
@@ -3825,6 +3825,9 @@ fn failed_comp(root: &Path, rel: &Path, abs: &Path, md: &fs::Metadata, why: &str
 /// `rel` stays on `holding` until the caller takes it off, after it has used the views.
 fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
     core.lock().unwrap().holding.push(rel.to_path_buf());
+    // Passes that start builds: the second takes a file that changed during the first. A folder
+    // larger than the cache is never all fresh, so more passes cannot help; `ensure` finishes.
+    let mut passes = 0;
     loop {
         let (todo, dbs, cfg, src, one) = {
             let c = core.lock().unwrap();
@@ -3837,6 +3840,10 @@ fn prebuild(core: &std::sync::Arc<std::sync::Mutex<Core>>, rel: &Path) {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
+            if passes == 2 {
+                return;
+            }
+            passes += 1;
             let dbs: Vec<Option<Connection>> = (0..stale.len().min(build_limit())).map(|_| c.db.try_clone().ok()).collect();
             let one = !c.abs(rel).is_dir();
             (stale, dbs, c.cfg.clone(), c.src.clone(), one)
@@ -4149,11 +4156,13 @@ fn load_exts(db: &Connection, cfg: &Cfg) {
     });
 }
 
-/// The server's connection: autoload off before any file is read, so no read of a file or a
-/// database loads an extension or reaches the network. `load_exts` loads them by name.
+/// The server's connection: autoload and autoinstall off before any file is read, so no read
+/// downloads an extension; `load_exts` loads them by name. A database view can still load an
+/// installed one and reach the network.
 fn open_db() -> Connection {
     let db = Connection::open_in_memory().unwrap_or_else(|e| fail(&format!("duckdb: {e}")));
     db.execute_batch("SET autoload_known_extensions = false").unwrap_or_else(|e| fail(&format!("duckdb: autoload could not be turned off: {e}")));
+    db.execute_batch("SET autoinstall_known_extensions = false").unwrap_or_else(|e| fail(&format!("duckdb: autoinstall could not be turned off: {e}")));
     db
 }
 
@@ -5069,6 +5078,24 @@ mod tests {
         assert_eq!(after, "false", "listing a database loaded the excel extension");
     }
 
+    /// A view can ask for an extension by name, past the autoload setting. With autoinstall
+    /// off, that call cannot download one while the server lists the view.
+    #[test]
+    fn listing_a_database_installs_no_extension() {
+        let dir = private_tmp("no-install");
+        let db = open_db();
+        let one = |sql: &str| query(&db, sql).unwrap().1[0][0].clone().unwrap();
+        assert_eq!(one("SELECT current_setting('autoinstall_known_extensions')::VARCHAR"), "false");
+        let installed = "SELECT installed::VARCHAR FROM duckdb_extensions() WHERE extension_name = 'inet'";
+        let f = dir.join("v.duckdb");
+        Connection::open(&f).unwrap().execute_batch("LOAD panduck; LOAD duck_block_utils; CREATE VIEW v AS SELECT panduck_ensure_extension('inet'); CREATE VIEW w AS SELECT duck_block_ensure_extension('inet');").unwrap();
+        let before = one(installed);
+        let _ = build_db(&db, Data::Duckdb, &f.to_string_lossy());
+        let after = one(installed);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(after, before, "listing a database installed an extension");
+    }
+
     // ---- Folder builds (items 2 to 4 of the folder-parallel task) ----
 
     /// The build places are global, so a test that builds takes this lock for its whole run:
@@ -5224,6 +5251,35 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
         assert!(done.is_ok(), "a folder build did not end under one-file reads");
+    }
+
+    /// A folder whose companions are larger than the cache never has every file fresh at
+    /// once. Its build still ends, or one read keeps the server building for good.
+    #[test]
+    fn a_folder_larger_than_the_cache_ends_its_build() {
+        let root = private_tmp("over-cache");
+        fs::create_dir_all(root.join("d")).unwrap();
+        for i in 0..3 {
+            let body = "some words in one line\n\n".repeat(25_000);
+            fs::write(root.join("d").join(format!("probe-{i}.md")), format!("# T{i}\n\n{body}")).unwrap();
+        }
+        let core = test_core(&root);
+        core.lock().unwrap().cfg.cache = 1 << 20; // --cache-mb 1; the three files alone are larger
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = core.clone();
+        std::thread::spawn(move || {
+            prebuild(&c, Path::new("d"));
+            let _ = tx.send(());
+        });
+        // Far above the time of a few builds: only a loop without end runs into it.
+        assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok(), "the folder build did not end");
+        let mut c = core.lock().unwrap();
+        assert!(c.ensure(Path::new("d")), "the request did not finish");
+        let o = String::from_utf8(c.comps[Path::new("d")].files["outline.tsv"].clone()).unwrap();
+        for i in 0..3 {
+            assert!(o.contains(&format!("probe-{i}.md")), "a file is missing from the folder outline: {o}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A build that panics leaves no `building` mark and gives an `error.txt`; other files build.

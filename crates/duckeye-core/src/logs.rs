@@ -50,6 +50,17 @@ pub fn summary_html(s: &Summary) -> String {
     h + "</section>"
 }
 
+/// The summary without links to lines that `page` does not draw (a severity chip hid them):
+/// "line n" stays as text, so the failure is still listed and the chip still means hide.
+pub fn unlink_hidden(summary: &str, page: &str) -> String {
+    let mut h = summary.to_string();
+    for part in summary.split("<a href=\"#L").skip(1) {
+        let Some((n, _)) = part.split_once('"') else { continue };
+        if !page.contains(&format!("id=\"L{n}\"")) { h = h.replace(&format!("<a href=\"#L{n}\">line {n}</a>"), &format!("line {n}")); }
+    }
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

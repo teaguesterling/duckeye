@@ -12,14 +12,14 @@ use duckeye_core::{
     share::{classify, Share, Source},
     view::{page, text_fragment, Theme},
 };
-use std::{path::PathBuf, sync::{atomic::{AtomicU64, Ordering}, Mutex}, time::Instant};
+use std::{collections::HashMap, path::PathBuf, sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex}, time::Instant};
 
 /// The Wikipedia "Python" page saved 2026-11-10 (882,401 B), the page phase 1 tested.
 const SELFTEST_PAGE: &[u8] = include_bytes!("../selftest/wiki_large.html");
-/// sha256 of duckeye's `-t html` SQL on that page, run by an x86 build of the same engine recipe
-/// (engine/p4.cmake, same extension commits) on a build host, 2026-11-11. The registry still serves
-/// older webbed and markdown, so a stock duckeye install gives the p2 hash, 5511d4e5….
-const SELFTEST_SHA256: &str = "6612deff982c7e2f1e0612cbbad04eeba1f25d9e48df254237fb81712dc15413";
+/// sha256 of the app's own conversion of that page (duckeye's `-t html` SQL), as engine p13 (DuckDB 2.0.1)
+/// gives it, x86 and arm64 alike. Engine p9 (DuckDB 2.0.0) gives 451a4f1b…, which differs by two trailing
+/// spaces; p4 gave 6612deff…, a stock duckeye install on old webbed and markdown 5511d4e5….
+const SELFTEST_SHA256: &str = "947a1332a2df9618849636881f19279433f0249a6147c4827e70652b1ea49090";
 
 /// What was opened last, so a switch of output, style or theme re-renders without a fetch.
 #[derive(Clone)]
@@ -45,6 +45,9 @@ pub struct AppState {
     /// label for what is on screen ("trips", or "query"): None when the page is not from it.
     db: Mutex<Option<Db>>,
     db_table: Mutex<Option<String>>,
+    /// duck_hunt's summary (the log guess: seconds on a large log) per file, with the size and time
+    /// it was read at, so a redraw does not guess again (#149 review F7).
+    guesses: Mutex<HashMap<PathBuf, (u64, std::time::SystemTime, Option<Arc<duckeye_core::logs::Summary>>)>>,
     /// Where fetched pages, typed-SQL results and the self-test page go; or the app's error for
     /// why it has none, given when a command needs it (as Tauri's app_cache_dir() did).
     cache_dir: Result<PathBuf, String>,
@@ -55,7 +58,7 @@ impl AppState {
     /// Android app writes them to its cache; None leaves httpfs's default.
     pub fn new(cache_dir: Result<PathBuf, String>, ca_file: Option<String>) -> AppState {
         AppState { conn: Mutex::new(None), last: Mutex::new(None), generation: AtomicU64::new(0), loaded: Mutex::new(None),
-            ca_file: Mutex::new(ca_file), encoding: Mutex::new(None), db: Mutex::new(None), db_table: Mutex::new(None), cache_dir }
+            ca_file: Mutex::new(ca_file), encoding: Mutex::new(None), db: Mutex::new(None), db_table: Mutex::new(None), guesses: Mutex::new(HashMap::new()), cache_dir }
     }
     fn cache(&self) -> Result<PathBuf, String> { self.cache_dir.clone() }
 }
@@ -160,8 +163,10 @@ pub struct View {
     original: bool,
     /// The database the page is a table of (sources, phase A); None otherwise.
     source: Option<SourceView>,
-    /// The class view on screen ("ast" or "log"), so the toolbar offers Lines beside the variants; None otherwise.
+    /// The class view a code or log file can show ("ast" or "log"); None when only its plain lines can.
     class: Option<&'static str>,
+    /// A log's errors, warnings and other events: the counts on the severity chips. None otherwise.
+    severities: Option<[usize; 3]>,
     /// A log view's error anchors ("e1"...): the app bar's next-error button steps through them.
     errors: Vec<String>,
 }
@@ -208,16 +213,16 @@ fn parse_reader(s: &str) -> Result<Option<Reader>, String> {
 #[derive(Clone, Copy, PartialEq)]
 enum DataOutput { View, Csv, Json, Yaml, Markdown, Raw }
 #[derive(Clone, Copy, PartialEq)]
-enum DataVariant { Table, Columns, Cards, Summary }
+enum DataVariant { Table, Columns, Cards, Summary, Chart }
 fn parse_data_variant(s: &str) -> Result<DataVariant, String> {
     match s {
         "table" => Ok(DataVariant::Table), "columns" => Ok(DataVariant::Columns), "cards" => Ok(DataVariant::Cards),
-        "summary" => Ok(DataVariant::Summary), _ => Err(format!("unknown data variant '{s}'")),
+        "summary" => Ok(DataVariant::Summary), "chart" => Ok(DataVariant::Chart), _ => Err(format!("unknown data variant '{s}'")),
     }
 }
 
 fn parse_mode(s: &str) -> Result<Mode, String> {
-    match s { "doc" => Ok(Mode::Doc), "data" => Ok(Mode::Data), "viz" => Ok(Mode::Viz), _ => Err(format!("unknown mode '{s}'")) }
+    match s { "doc" => Ok(Mode::Doc), "code" => Ok(Mode::Code), "log" => Ok(Mode::Log), "data" => Ok(Mode::Data), _ => Err(format!("unknown mode '{s}'")) }
 }
 fn parse_data_output(s: &str) -> Result<DataOutput, String> {
     match s {
@@ -225,7 +230,7 @@ fn parse_data_output(s: &str) -> Result<DataOutput, String> {
         "yaml" => Ok(DataOutput::Yaml), "markdown" => Ok(DataOutput::Markdown), "raw" => Ok(DataOutput::Raw), _ => Err(format!("unknown data format '{s}'")),
     }
 }
-fn mode_name(m: Mode) -> &'static str { match m { Mode::Doc => "doc", Mode::Data => "data", Mode::Viz => "viz" } }
+fn mode_name(m: Mode) -> &'static str { match m { Mode::Doc => "doc", Mode::Code => "code", Mode::Log => "log", Mode::Data => "data" } }
 
 /// Viz's formats (design 2026-11-12): the chart, its SVG as code, its Vega-Lite spec.
 #[derive(Clone, Copy, PartialEq)]
@@ -331,6 +336,18 @@ fn with_conn<T>(state: &AppState, f: impl FnOnce(&duckdb::Connection) -> Result<
     f(guard.as_ref().unwrap())
 }
 
+/// duck_hunt's summary of the file, guessed once per content version. None for text that is no log.
+fn log_guess(state: &AppState, path: &PathBuf) -> Option<Arc<duckeye_core::logs::Summary>> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (len, at) = (meta.len(), meta.modified().ok()?);
+    if let Some((l, t, s)) = state.guesses.lock().unwrap().get(path) {
+        if (*l, *t) == (len, at) { return s.clone(); }
+    }
+    let s = with_conn(state, |c| Ok(engine::log_summary(c, &path.display().to_string()))).ok()?.map(Arc::new);
+    state.guesses.lock().unwrap().insert(path.clone(), (len, at, s.clone()));
+    s
+}
+
 fn host_of(url: &str) -> String {
     duckeye_core::share::url_host(url)
 }
@@ -345,8 +362,12 @@ struct Choice<'a> { output: Output, code: bool, mode: Mode, data_output: DataOut
     row_limit: usize,
     /// No limit's ⋮ (Teague, 2026-11-12): rows added to the 2,000 at the head; usize::MAX is All.
     more: usize, style: &'a str, origin: &'a str, theme: Theme, reading: bool,
-    /// Doc's variant by name (reader, full, outline, or lines): a code tree or a log shows a class view for the first three (design 9).
-    doc_variant: &'a str,
+    /// Code › Format and Log › Format: `output` and `code` for a code or log file.
+    code_output: (Output, bool), log_output: (Output, bool),
+    /// Code › Variant (definitions, full, source, outline) and Log › Variant (sections, errors, timeline, lines).
+    code_variant: &'a str, log_variant: &'a str,
+    /// The severity chips that are off: "error", "warning", "other", comma-separated.
+    log_hide: &'a str,
     /// The reader's query ("" for none) and the reader chosen in ☰ ("Parsed as").
     query: &'a str, parse_as: Option<Reader>, 
     /// "Parsed as" Log (#110): the lined reader, read as a log whatever the file is named.
@@ -354,13 +375,38 @@ struct Choice<'a> { output: Output, code: bool, mode: Mode, data_output: DataOut
     /// 🦆 off: show the original, bypassing mode, variant and format.
     original: bool }
 
-/// The modes a file allows: a data file has no document view; plain text has no table.
-fn modes_for(opened: &Opened) -> Vec<Mode> {
-    match opened {
-        Opened::File { reader, .. } if reader.is_data() => vec![Mode::Data, Mode::Viz],
-        // Source code: the Lines view, and its lines as rows (read_lines).
-        Opened::File { reader: Reader::Lines, .. } => vec![Mode::Doc, Mode::Data],
-        Opened::File { reader, .. } if reader.is_document() => vec![Mode::Doc, Mode::Data, Mode::Viz],
+/// A code or log file's family, known before its modes are listed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Family { Code, Log }
+
+/// A source file's language by its URL's path, else its name; "log" for a .log.
+fn language_for(title: &str, base_url: Option<&str>) -> &'static str {
+    match base_url {
+        Some(u) if u.starts_with("http") => duckeye_core::reader::language_of_url(u),
+        _ => duckeye_core::reader::language_of(title),
+    }
+}
+
+/// The family of the lined and plain-text readers. A name or "Parsed as Log" decides it at no cost;
+/// else duck_hunt guesses, under log_guess_ok (#138), and only when `guess` asks. The same guess ran
+/// on every such open before the modes, to draw the log view.
+fn family_of(state: &AppState, path: &PathBuf, reader: Reader, language: &str, text: &str, as_log: bool, guess: bool) -> Option<Family> {
+    if !matches!(reader, Reader::Lines | Reader::Text) { return None; }
+    if as_log || language == "log" { return Some(Family::Log); }
+    if language.is_empty() && guess && text.lines().all(|l| l.len() <= LOG_GUESS_MAX_LINE)
+        && log_guess(state, path).is_some() {
+        return Some(Family::Log);
+    }
+    (reader == Reader::Lines).then_some(Family::Code)
+}
+
+/// The modes a file offers: its family's own, plus Data. A data file has Data only.
+fn modes_for(opened: &Opened, family: Option<Family>) -> Vec<Mode> {
+    match (opened, family) {
+        (_, Some(Family::Code)) => vec![Mode::Code, Mode::Data],
+        (_, Some(Family::Log)) => vec![Mode::Log, Mode::Data],
+        (Opened::File { reader, .. }, _) if reader.is_data() => vec![Mode::Data],
+        (Opened::File { reader, .. }, _) if reader.is_document() => vec![Mode::Doc, Mode::Data],
         _ => vec![Mode::Doc],
     }
 }
@@ -410,29 +456,44 @@ fn viz_view(c: &duckdb::Connection, table: &str, ch: &Choice) -> Result<(String,
 const LOG_GUESS_MAX_LINE: usize = 2_000;
 fn log_guess_ok(text: &str, ch: &Choice) -> bool { ch.as_log || text.lines().all(|l| l.len() <= LOG_GUESS_MAX_LINE) }
 
-/// Class views (design 9): a code tree or a log as Doc blocks, for Doc's Reader, Full and Outline in
-/// the View format; "Lines" (and every other format) keeps the numbered lines. None when the file is
-/// neither (no grammar for its language, or text duck_hunt does not read as a log).
-fn class_view(state: &AppState, path: &PathBuf, text: &str, language: &str, ch: &Choice) -> Option<(&'static str, Option<String>, Vec<String>)> {
-    use duckeye_core::classes::{ast_html, log_html, Variant, CLASS_CSS};
+/// What a code or log file's class view drew: its name ("ast" or "log"), the HTML (None when the
+/// lines or another format show), the error anchors and the chips' counts.
+struct Classed { name: &'static str, html: Option<String>, errors: Vec<String>, severities: Option<[usize; 3]> }
+
+/// Class views (design 9): a code tree or a log as blocks, in the View format. Source, Lines of an
+/// unread log and every other format keep the lines. None when the file has no class (no grammar for
+/// its language, or text duck_hunt does not read as a log).
+fn class_view(state: &AppState, path: &PathBuf, text: &str, language: &str, family: Family, summary: &str, ch: &Choice) -> Option<Classed> {
+    use duckeye_core::classes::{ast_html, error_anchors_shown, log_full_html_shown, log_html_shown, severity_counts, Shown, Variant, CLASS_CSS};
     let p = path.display().to_string();
-    // The class is known whatever the variant or format, so the toolbar keeps offering Lines.
-    let is_log = matches!(language, "" | "log");
-    if is_log && !log_guess_ok(text, ch) { return None; }
-    let (class, parsed) = if is_log {
-        let events = with_conn(state, |c| Ok(engine::events(c, &p))).ok().flatten()?;
-        ("log", (Some(events), None))
-    } else {
+    let styled = |body: String| Some(format!("<style>{CLASS_CSS}</style>{body}"));
+    if family == Family::Code {
         let defs = with_conn(state, |c| Ok(engine::definitions(c, &p, language))).ok().flatten()?;
-        ("ast", (None, Some(defs)))
+        let variant = match ch.code_variant { "full" => Some(Variant::Full), "outline" => Some(Variant::Outline), "source" => None, _ => Some(Variant::Reader) };
+        let view = ch.code_output == (Output::Html, false);
+        let html = variant.filter(|_| view).and_then(|v| styled(ast_html(text, &defs, v)));
+        return Some(Classed { name: "ast", html, errors: vec![], severities: None });
+    }
+    if !log_guess_ok(text, ch) { return None; }
+    log_guess(state, path)?;
+    let events = with_conn(state, |c| Ok(engine::events(c, &p))).ok().flatten()?;
+    let off: Vec<&str> = ch.log_hide.split(',').collect();
+    let shown = Shown { error: !off.contains(&"error"), warning: !off.contains(&"warning"), other: !off.contains(&"other") };
+    let variant = match ch.log_variant { "errors" => Some(Variant::Errors), "timeline" => Some(Variant::Timeline), "lines" => None, _ => Some(Variant::Reader) };
+    let body = match variant {
+        Some(v) => log_html_shown(&events, v, shown),
+        None => { let full = log_full_html_shown(text, &events, shown); duckeye_core::logs::unlink_hidden(summary, &full) + &full }
     };
-    let variant = match ch.doc_variant { "reader" => Variant::Reader, "full" => Variant::Full, "outline" => Variant::Outline, _ => return Some((class, None, vec![])) };
-    if ch.output != Output::Html || ch.code { return Some((class, None, vec![])); }
-    let body = match &parsed { (Some(e), _) if variant == Variant::Full => duckeye_core::classes::log_full_html(text, e),
-        (Some(e), _) => log_html(e, variant), (_, Some(d)) => ast_html(text, d, variant), _ => unreachable!() };
-    // The app bar's "next error": the log's error anchors, in Reader and Full (an outline has no anchors).
-    let anchors = match &parsed { (Some(e), _) if variant != Variant::Outline => duckeye_core::classes::error_anchors(e), _ => vec![] };
-    Some((class, Some(format!("<style>{CLASS_CSS}</style>{body}")), anchors))
+    let view = ch.log_output == (Output::Html, false);
+    // The app bar's "next error" steps through the ids on screen.
+    let errors = if view { error_anchors_shown(&events, shown) } else { vec![] };
+    Some(Classed { name: "log", html: if view { styled(body) } else { None }, errors, severities: Some(severity_counts(&events)) })
+}
+
+/// A code or log file as one duck_block of code (Format › Blocks).
+fn code_block_json(text: &str, language: &str) -> String {
+    serde_json::json!([{ "kind": "block", "element_type": "code", "content": text, "level": null, "encoding": "text",
+        "attributes": { "language": language }, "element_order": 0 }]).to_string()
 }
 
 /// A markdown file's front matter, made visible (as the CLI's plain view does). duckeye's HTML
@@ -494,7 +555,16 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
     const BLOCK_COLUMNS: [&str; 7] = ["kind", "element_type", "content", "level", "encoding", "attributes", "element_order"];
     let block_columns = || BLOCK_COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     let query = ch.query.trim();
-    let modes = modes_for(opened);
+    // The family comes before the modes. The original view runs no engine, so it guesses nothing.
+    let (family, language) = match opened {
+        Opened::File { path, reader, base_url, title } if matches!(reader, Reader::Lines | Reader::Text) => {
+            let language = if ch.as_log { "log" } else { language_for(title, base_url.as_deref()) };
+            let text = String::from_utf8_lossy(&std::fs::read(path).map_err(|e| e.to_string())?).into_owned();
+            (family_of(state, path, *reader, language, &text, ch.as_log, !ch.original), language)
+        }
+        _ => (None, ""),
+    };
+    let modes = modes_for(opened, family);
     // 🦆 off: the original as-is. A web page renders with its own markup (scripts stay off);
     // anything else shows its text.
     if ch.original {
@@ -514,10 +584,12 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
             }
         };
         return Ok(View { document, title, markdown: text.clone(), shown: text, ms: t0.elapsed().as_millis(), target, mime, toc: vec![],
-            reading: None, mode: mode_name(modes[0]), modes: modes.iter().map(|m| mode_name(*m)).collect(), about: about(None, None, None, vec![], vec![]), original: true, source: None, class: None, errors: vec![] });
+            reading: None, mode: mode_name(modes[0]), modes: modes.iter().map(|m| mode_name(*m)).collect(), about: about(None, None, None, vec![], vec![]), original: true, source: None, class: None, severities: None, errors: vec![] });
     }
-    let mode = if modes.contains(&ch.mode) { ch.mode } else { modes[0] };
-    let (output, style, origin, theme, reading) = (ch.output, ch.style, ch.origin, ch.theme, ch.reading);
+    // Data when asked for and offered; any other saved mode means the file's own.
+    let mode = if ch.mode == Mode::Data && modes.contains(&Mode::Data) { Mode::Data } else { modes[0] };
+    let (output, as_code) = match mode { Mode::Code => ch.code_output, Mode::Log => ch.log_output, _ => (ch.output, ch.code) };
+    let (style, origin, theme, reading) = (ch.style, ch.origin, ch.theme, ch.reading);
     // Reading mode is for web pages only (Teague, 2026-11-11): a file stays whole.
     let applies = matches!(opened, Opened::File { base_url: Some(_), reader: Reader::Html, .. });
     let reading_on = applies && reading;
@@ -527,11 +599,11 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
         Ok(String::from_utf8_lossy(&std::fs::read(path).map_err(|e| e.to_string())?).into_owned())
     };
     let mode_info = (mode_name(mode), modes.iter().map(|m| mode_name(*m)).collect::<Vec<_>>());
-    if mode != Mode::Doc {
+    if mode == Mode::Data {
         let Opened::File { path, reader, base_url, title } = opened else { unreachable!("text has only Doc") };
         let p = path.display().to_string();
         let (fragment, markdown, shown, counts) = with_conn(state, |c| {
-            ensure_loaded(state, c, path, *reader, reading_on)?;
+            ensure_loaded(state, c, path, *reader, reading_on, ch.as_log)?;
             // A query narrows every view to its result, duckeye_rows (Teague: "Narrow the view").
             let table = engine::apply_query(c, query)?;
             let all = engine::count(c, "duckeye_data")?;
@@ -540,7 +612,7 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
             // No limit on a big table (Teague, 2026-11-12): the first and the last rows, with a gap
             // between that ⋮ fills. Every format reads the window, so ⧉, Share and Save hold what is
             // loaded. Summary and Viz read the whole table: they count it, they do not list it.
-            let window = if ch.row_limit == data::NO_LIMIT && mode != Mode::Viz { data::window(total, ch.more) } else { None };
+            let window = if ch.row_limit == data::NO_LIMIT && ch.data_variant != DataVariant::Chart { data::window(total, ch.more) } else { None };
             if let Some((h, t)) = window { c.execute_batch(&data::window_sql(table, h, t, total)).map_err(|e| e.to_string())?; }
             let full = table;
             let table = if window.is_some() { "duckeye_window" } else { table };
@@ -561,16 +633,17 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
             let csv = engine::text(c, &data::csv_sql(table, &cols, ch.row_limit))?;
             // Share sends markdown: a data file's table, or a document's own markdown.
             let gapped = |md: String| match gap { Some((h, skipped)) => data::markdown_gap(&md, h, skipped, cols.len()), None => md };
-            let markdown = if reader.is_data() || matches!(*reader, Reader::Blocks | Reader::Lines) {
+            let markdown = if reader.is_data() || matches!(*reader, Reader::Blocks | Reader::Lines | Reader::Text) {
                 gapped(engine::text(c, &data::markdown_sql(table, &cols, ch.row_limit))?)
             } else {
                 engine::markdown(c, *reader, &p, reading_on)?
             };
-            let (fragment, shown) = if mode == Mode::Viz { viz_view(c, full, ch)? } else { match (ch.data_output, ch.data_variant) {
+            let (fragment, shown) = if ch.data_variant == DataVariant::Chart { viz_view(c, full, ch)? } else { match (ch.data_output, ch.data_variant) {
                 (DataOutput::View, DataVariant::Summary) => { let (n, profiles) = engine::profiles(c, full)?; (vis::vis_html(n, &profiles), csv) }
                 (DataOutput::View, DataVariant::Table) => (data::table_html(&rows()?), csv),
                 (DataOutput::View, DataVariant::Columns) => (data::columns_html(&rows()?), csv),
                 (DataOutput::View, DataVariant::Cards) => (data::cards_html(&rows()?), csv),
+                (DataOutput::View, DataVariant::Chart) => unreachable!("drawn above"),
                 (DataOutput::Csv, _) => (capped(&csv), csv),
                 (DataOutput::Json, _) => { let j = engine::text(c, &data::json_sql(table, ch.row_limit))?; (capped(&j), j) }
                 (DataOutput::Yaml, _) => {
@@ -601,7 +674,7 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
         let (target, mime) = target_of(opened);
         let about = about(Some(counts.0), (!query.is_empty()).then_some(counts.1), Some(counts.2.len() as u64), counts.2, counts.3);
         return Ok(View { document: page(&fragment, base_url.as_deref(), css, theme), title: title.clone(), markdown, shown,
-            ms: t0.elapsed().as_millis(), target, mime, toc: vec![], reading: applies.then_some(reading_on), mode: mode_info.0, modes: mode_info.1, about, original: false, source: None, class: None, errors: vec![] });
+            ms: t0.elapsed().as_millis(), target, mime, toc: vec![], reading: applies.then_some(reading_on), mode: mode_info.0, modes: mode_info.1, about, original: false, source: None, class: None, severities: None, errors: vec![] });
     }
     // A query needs a table; plain text has none (review: the chip showed a query that did nothing).
     if !query.is_empty() && matches!(in_force, Reader::Text | Reader::Lines) {
@@ -609,47 +682,41 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
     }
     let mut counts = None;
     let mut class_name: Option<&'static str> = None;
+    let mut severities = None;
     let mut error_anchors: Vec<String> = vec![];
     let (document, title, markdown, shown) = match opened {
         Opened::Text { text, title } => (page(&text_fragment(text), None, css, theme), title.clone(), text.clone(), text.clone()),
-        // The lined reader (Teague, 2026-11-12): View is the numbered, ruled, unwrapped lines; MD
-        // a fenced block naming the language; HTML the view's code; Text and Pandoc the source.
-        Opened::File { path, reader: Reader::Lines, title, base_url } => {
+        // A code or log file (the lined and plain readers). View is the class view, or the numbered,
+        // ruled lines (Teague, 2026-11-12); MD a fenced block naming the language; Text the source;
+        // Blocks one code block.
+        Opened::File { path, reader: Reader::Lines | Reader::Text, title, .. } if family.is_some() => {
+            let family = family.expect("guarded");
             let text = read_text(path)?;
-            let md = duckeye_core::view::lines_markdown(&text, if ch.as_log { "log" } else { duckeye_core::reader::language_of(title) });
-            let lines = duckeye_core::view::lines_html(&text);
-            // #24: a log (not code) shows duck_hunt's counts above its lines, failures linked.
-            let lines = if log_guess_ok(&text, ch) && (ch.as_log || matches!(duckeye_core::reader::language_of(title), "" | "log")) {
-                match with_conn(state, |c| Ok(engine::log_summary(c, &path.display().to_string()))).ok().flatten() {
-                    Some(s) => duckeye_core::logs::summary_html(&s) + &lines,
-                    None => lines,
-                }
-            } else { lines };
+            let language = if family == Family::Log { "log" } else { language };
+            let md = duckeye_core::view::lines_markdown(&text, language);
+            // #24: a log shows duck_hunt's counts above its lines, unread by class or not.
+            let summary = log_guess_ok(&text, ch).then_some(family).filter(|f| *f == Family::Log)
+                .and_then(|_| log_guess(state, path))
+                .map(|s| duckeye_core::logs::summary_html(&s)).unwrap_or_default();
+            let lines = summary.clone() + &duckeye_core::view::lines_html(&text);
             // #23: ☰ Contents lists the file's classes and functions; a tap goes to the line.
-            let language = match base_url.as_deref() { _ if ch.as_log => "log", Some(u) if u.starts_with("http") => duckeye_core::reader::language_of_url(u), _ => duckeye_core::reader::language_of(title) };
             toc = with_conn(state, |c| Ok(engine::code_toc(c, &path.display().to_string(), language))).unwrap_or_default();
-            let classed = class_view(state, path, &text, language, ch);
-            class_name = classed.as_ref().map(|c| c.0);
-            error_anchors = classed.as_ref().map(|c| c.2.clone()).unwrap_or_default();
-            let (fragment, shown) = if let Some(f) = classed.as_ref().and_then(|c| c.1.clone()) { (f.clone(), f) } else { match (output, ch.code) {
+            let classed = class_view(state, path, &text, if family == Family::Log { "log" } else { language }, family, &summary, ch);
+            class_name = classed.as_ref().map(|c| c.name);
+            severities = classed.as_ref().and_then(|c| c.severities);
+            error_anchors = classed.as_ref().map(|c| c.errors.clone()).unwrap_or_default();
+            let (fragment, shown) = if let Some(f) = classed.and_then(|c| c.html) { (f.clone(), f) } else { match (output, as_code) {
                 (Output::Html, false) => (lines.clone(), lines),
                 (Output::Html, true) => (text_fragment(&lines), lines),
                 (Output::Markdown | Output::RenderedMarkdown, _) => (text_fragment(&md), md.clone()),
+                (Output::Blocks, _) => { let b = code_block_json(&text, language); (text_fragment(&b), b) }
                 _ => (text_fragment(&text), text.clone()),
             } };
             (page(&fragment, None, css, theme), title.clone(), md, shown)
         }
-        Opened::File { path, reader: Reader::Text, title, .. } => {
+        Opened::File { path, reader: Reader::Lines | Reader::Text, title, .. } => {
             let text = read_text(path)?;
-            // #24: CI logs often download as .txt. One duck_hunt knows reads as numbered lines with
-            // its summary, in View; other text, and the other formats, stay as they were.
-            let log = if output == Output::Html && !ch.code && log_guess_ok(&text, ch) { with_conn(state, |c| Ok(engine::log_summary(c, &path.display().to_string()))).ok().flatten() } else { None };
-            let fragment = match &log { Some(s) => duckeye_core::logs::summary_html(s) + &duckeye_core::view::lines_html(&text), None => text_fragment(&text) };
-            let classed = class_view(state, path, &text, "", ch);
-            class_name = classed.as_ref().map(|c| c.0);
-            error_anchors = classed.as_ref().map(|c| c.2.clone()).unwrap_or_default();
-            let fragment = classed.and_then(|c| c.1).unwrap_or(fragment);
-            (page(&fragment, None, css, theme), title.clone(), text.clone(), text)
+            (page(&text_fragment(&text), None, css, theme), title.clone(), text.clone(), text)
         }
         Opened::File { path, reader, base_url, title } => {
             let p = path.display().to_string();
@@ -657,7 +724,7 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
             let (body, md, t) = with_conn(state, |c| {
                 if *reader == Reader::Blocks {
                     // A typed expression's blocks: Doc renders its rows (all, or the query's).
-                    ensure_loaded(state, c, path, *reader, reading_on)?;
+                    ensure_loaded(state, c, path, *reader, reading_on, ch.as_log)?;
                     let table = engine::apply_query(c, if query.is_empty() { "SELECT * FROM doc" } else { query })?;
                     if !query.is_empty() { counts = Some((engine::count(c, "duckeye_data")?, engine::count(c, table)?)); }
                     let body = engine::text(c, &duckeye_core::reader::doc_query_sql(output).ok_or("no SQL for this format")?)
@@ -667,7 +734,7 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
                 }
                 let body = if output == Output::Source { read_text(path)? }
                     else if !query.is_empty() {
-                        ensure_loaded(state, c, path, *reader, reading_on)?;
+                        ensure_loaded(state, c, path, *reader, reading_on, ch.as_log)?;
                         let table = engine::apply_query(c, query)?;
                         counts = Some((engine::count(c, "duckeye_data")?, engine::count(c, table)?));
                         let sql = duckeye_core::reader::doc_query_sql(output).ok_or("no query for this format")?;
@@ -702,18 +769,40 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
     let names = if in_force.is_document() { block_columns() } else { vec![] };
     let about = about(counts.map(|c| c.0), counts.map(|c| c.1), None, names, vec![]);
     Ok(View { document, title, markdown, shown, ms: t0.elapsed().as_millis(), target, mime, toc, reading: applies.then_some(reading_on),
-        mode: mode_info.0, modes: mode_info.1, about, original: false, source: None, class: class_name, errors: error_anchors })
+        mode: mode_info.0, modes: mode_info.1, about, original: false, source: None, class: class_name, severities, errors: error_anchors })
 }
 
 /// Loads the file into duckeye_data unless it already holds this file, reader and reading mode
 /// (with its size and mtime): a tap does not re-read the file (review of 809019d).
-fn ensure_loaded(state: &AppState, c: &duckdb::Connection, path: &PathBuf, reader: Reader, reading_on: bool) -> Result<(), String> {
+/// The SQL behind a code or log file's Data table: its definitions, or its log events. None keeps the
+/// reader's own table (no grammar, not a log, or nothing found).
+fn class_table(c: &duckdb::Connection, path: &PathBuf, reader: Reader, as_log: bool) -> Option<String> {
+    if !matches!(reader, Reader::Lines | Reader::Text) { return None; }
+    let p = path.display().to_string();
+    let language = if as_log { "log" } else { duckeye_core::reader::language_of(&p) };
+    let sql = if matches!(language, "" | "log") {
+        let text = std::fs::read(path).ok()?;
+        if !as_log && String::from_utf8_lossy(&text).lines().any(|l| l.len() > LOG_GUESS_MAX_LINE) { return None; }
+        engine::log_summary(c, &p)?;
+        engine::events(c, &p).filter(|e| !e.is_empty())?;
+        duckeye_core::classes::events_sql()
+    } else {
+        engine::definitions(c, &p, language).filter(|d| !d.is_empty())?;
+        duckeye_core::classes::definitions_sql(language)?
+    };
+    Some(format!("CREATE OR REPLACE TEMP TABLE duckeye_data AS {}", sql.replace('?', &data::lit(&p))))
+}
+
+fn ensure_loaded(state: &AppState, c: &duckdb::Connection, path: &PathBuf, reader: Reader, reading_on: bool, as_log: bool) -> Result<(), String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    let key = (path.clone(), reader_name(reader), reading_on, meta.len(), meta.modified().map_err(|e| e.to_string())?);
+    let key = (path.clone(), if as_log { "log" } else { reader_name(reader) }, reading_on, meta.len(), meta.modified().map_err(|e| e.to_string())?);
     let mut loaded = state.loaded.lock().unwrap();
     if loaded.as_ref() != Some(&key) {
         *loaded = None;
-        *state.encoding.lock().unwrap() = engine::load(c, reader, &path.display().to_string(), reading_on)?;
+        *state.encoding.lock().unwrap() = match class_table(c, path, reader, as_log) {
+            Some(sql) => { c.execute_batch(&format!("{sql}; {}", data::VIEWS_SQL)).map_err(|e| e.to_string())?; None }
+            None => engine::load(c, reader, &path.display().to_string(), reading_on)?,
+        };
         *loaded = Some(key);
     }
     Ok(())
@@ -983,11 +1072,11 @@ fn target_of(opened: &Opened) -> (Option<String>, Option<String>) {
 
 /// Opens a share: fetch a URL, or read a file Bridge.kt copied to the cache, then render it.
 #[allow(clippy::too_many_arguments)]
-pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String, data_output: String, data_variant: String, viz_output: String, viz_chart: String, viz_x: String, viz_y: String, viz_s: String, viz_by: String, row_limit: usize, more: usize, style: String, theme: String, reading: bool, doc_variant: String, asset_origin: String, query: String, parse_as: String, original: bool, local_network: bool, held: Vec<String>) -> Result<View, String> {
+pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String, data_output: String, data_variant: String, viz_output: String, viz_chart: String, viz_x: String, viz_y: String, viz_s: String, viz_by: String, row_limit: usize, more: usize, style: String, theme: String, reading: bool, code_format: String, log_format: String, code_variant: String, log_variant: String, log_hide: String, asset_origin: String, query: String, parse_as: String, original: bool, local_network: bool, held: Vec<String>) -> Result<View, String> {
     let t0 = Instant::now();
     let ch = Choice { output: parse_output(&output)?.0, code: parse_output(&output)?.1, mode: parse_mode(&mode)?,
         data_output: parse_data_output(&data_output)?, data_variant: parse_data_variant(&data_variant)?, viz_output: parse_viz_output(&viz_output)?, viz_chart: parse_viz_chart(&viz_chart)?,
-        viz_x: &viz_x, viz_y: &viz_y, viz_s: &viz_s, viz_by: viz::By::named(&viz_by), row_limit: data::row_limit(row_limit)?, more, style: &style, origin: &asset_origin, theme: parse_theme(&theme)?, reading, doc_variant: &doc_variant, query: &query, parse_as: parse_reader(&parse_as)?, as_log: parse_as == "log", fetch_ms: 0, original };
+        viz_x: &viz_x, viz_y: &viz_y, viz_s: &viz_s, viz_by: viz::By::named(&viz_by), row_limit: data::row_limit(row_limit)?, more, style: &style, origin: &asset_origin, theme: parse_theme(&theme)?, reading, code_output: parse_output(&code_format)?, log_output: parse_output(&log_format)?, code_variant: &code_variant, log_variant: &log_variant, log_hide: &log_hide, query: &query, parse_as: parse_reader(&parse_as)?, as_log: parse_as == "log", fetch_ms: 0, original };
     let cache = state.cache()?;
     let gen = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let mut ch = ch;
@@ -1142,12 +1231,12 @@ pub fn close_source(state: &AppState) -> Result<(), String> {
 
 /// Re-renders the last share in another output, style or theme. No new fetch.
 #[allow(clippy::too_many_arguments)]
-pub fn render(state: &AppState, output: String, mode: String, data_output: String, data_variant: String, viz_output: String, viz_chart: String, viz_x: String, viz_y: String, viz_s: String, viz_by: String, row_limit: usize, more: usize, style: String, theme: String, reading: bool, doc_variant: String, asset_origin: String, query: String, parse_as: String, original: bool) -> Result<View, String> {
+pub fn render(state: &AppState, output: String, mode: String, data_output: String, data_variant: String, viz_output: String, viz_chart: String, viz_x: String, viz_y: String, viz_s: String, viz_by: String, row_limit: usize, more: usize, style: String, theme: String, reading: bool, code_format: String, log_format: String, code_variant: String, log_variant: String, log_hide: String, asset_origin: String, query: String, parse_as: String, original: bool) -> Result<View, String> {
     let t0 = Instant::now();
     let opened = state.last.lock().unwrap().clone().ok_or("nothing is open")?;
     let ch = Choice { output: parse_output(&output)?.0, code: parse_output(&output)?.1, mode: parse_mode(&mode)?,
         data_output: parse_data_output(&data_output)?, data_variant: parse_data_variant(&data_variant)?, viz_output: parse_viz_output(&viz_output)?, viz_chart: parse_viz_chart(&viz_chart)?,
-        viz_x: &viz_x, viz_y: &viz_y, viz_s: &viz_s, viz_by: viz::By::named(&viz_by), row_limit: data::row_limit(row_limit)?, more, style: &style, origin: &asset_origin, theme: parse_theme(&theme)?, reading, doc_variant: &doc_variant, query: &query, parse_as: parse_reader(&parse_as)?, as_log: parse_as == "log", fetch_ms: 0, original };
+        viz_x: &viz_x, viz_y: &viz_y, viz_s: &viz_s, viz_by: viz::By::named(&viz_by), row_limit: data::row_limit(row_limit)?, more, style: &style, origin: &asset_origin, theme: parse_theme(&theme)?, reading, code_output: parse_output(&code_format)?, log_output: parse_output(&log_format)?, code_variant: &code_variant, log_variant: &log_variant, log_hide: &log_hide, query: &query, parse_as: parse_reader(&parse_as)?, as_log: parse_as == "log", fetch_ms: 0, original };
     let mut view = build(&state, &opened, &ch, t0)?;
     view.source = source_view(&state);
     Ok(view)
@@ -1162,7 +1251,7 @@ pub fn ai_prompt(state: &AppState, goal: String, parse_as: String, reading: bool
     let reader = parse_reader(&parse_as)?.unwrap_or(*reader);
     let reading_on = base_url.is_some() && reader == Reader::Html && reading;
     with_conn(&state, |c| {
-        ensure_loaded(&state, c, path, reader, reading_on)?;
+        ensure_loaded(&state, c, path, reader, reading_on, parse_as == "log")?;
         let table = "duckeye_data";
         let typed = engine::columns(c, table)?;
         let total = engine::count(c, table)?;
@@ -1187,7 +1276,7 @@ pub fn columns(state: &AppState, query: String, parse_as: String, reading: bool)
     let reader = parse_reader(&parse_as)?.unwrap_or(*reader);
     let reading_on = base_url.is_some() && reader == Reader::Html && reading;
     with_conn(state, |c| {
-        ensure_loaded(state, c, path, reader, reading_on)?;
+        ensure_loaded(state, c, path, reader, reading_on, parse_as == "log")?;
         let table = engine::apply_query(c, &query)?;
         let (_, profiles) = engine::profiles(c, table)?;
         profiles.into_iter().map(|p| {
@@ -1281,7 +1370,7 @@ pub fn complete(state: &AppState, sql: String, parse_as: String, reading: bool) 
             let reader = parse_reader(&parse_as)?.unwrap_or(*reader);
             if reader != Reader::Text {
                 let reading_on = base_url.is_some() && reader == Reader::Html && reading;
-                ensure_loaded(&state, c, path, reader, reading_on)?;
+                ensure_loaded(&state, c, path, reader, reading_on, parse_as == "log")?;
             }
         }
         let mut st = c.prepare(data::COMPLETE_SQL).map_err(|e| e.to_string())?;
@@ -1329,8 +1418,8 @@ pub fn dispatch(state: &AppState, cmd: &str, args: serde_json::Value) -> Result<
         }};
     }
     match cmd {
-        "open_share" => call!(open_share(share: ShareIn, output: String, mode: String, data_output: String, data_variant: String, viz_output: String, viz_chart: String, viz_x: String, viz_y: String, viz_s: String, viz_by: String, row_limit: usize, more: usize, style: String, theme: String, reading: bool, doc_variant: String, asset_origin: String, query: String, parse_as: String, original: bool, local_network: bool, held: Vec<String>)),
-        "render" => call!(render(output: String, mode: String, data_output: String, data_variant: String, viz_output: String, viz_chart: String, viz_x: String, viz_y: String, viz_s: String, viz_by: String, row_limit: usize, more: usize, style: String, theme: String, reading: bool, doc_variant: String, asset_origin: String, query: String, parse_as: String, original: bool)),
+        "open_share" => call!(open_share(share: ShareIn, output: String, mode: String, data_output: String, data_variant: String, viz_output: String, viz_chart: String, viz_x: String, viz_y: String, viz_s: String, viz_by: String, row_limit: usize, more: usize, style: String, theme: String, reading: bool, code_format: String, log_format: String, code_variant: String, log_variant: String, log_hide: String, asset_origin: String, query: String, parse_as: String, original: bool, local_network: bool, held: Vec<String>)),
+        "render" => call!(render(output: String, mode: String, data_output: String, data_variant: String, viz_output: String, viz_chart: String, viz_x: String, viz_y: String, viz_s: String, viz_by: String, row_limit: usize, more: usize, style: String, theme: String, reading: bool, code_format: String, log_format: String, code_variant: String, log_variant: String, log_hide: String, asset_origin: String, query: String, parse_as: String, original: bool)),
         "close_source" => call!(close_source()),
         "columns" => call!(columns(query: String, parse_as: String, reading: bool)),
         "complete" => call!(complete(sql: String, parse_as: String, reading: bool)),
@@ -1377,9 +1466,12 @@ mod locked_flows {
     fn databases_workbooks_and_typed_sql_work_in_the_cache() {
         let cache = std::env::temp_dir().join(format!("duckeye-flows-{}", std::process::id()));
         std::fs::create_dir_all(&cache).unwrap();
-        let fixture = |n: &str| { let to = cache.join(n); std::fs::copy(format!("{}/../duckeye-core/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR")), &to).unwrap(); to.display().to_string() };
+        // The cache's copy folders are all SQL may read (#137): the files go in shared/.
+        let shared = cache.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let fixture = |n: &str| { let to = shared.join(n); std::fs::copy(format!("{}/../duckeye-core/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR")), &to).unwrap(); to.display().to_string() };
         let state = AppState::new(Ok(cache.clone()), None);
-        let lite = cache.join("l.sqlite").display().to_string();
+        let lite = shared.join("l.sqlite").display().to_string();
         with_conn(&state, |c| c.execute_batch(&format!("ATTACH '{lite}' AS w (TYPE sqlite); CREATE TABLE w.t AS SELECT 7 AS x; DETACH w")).map_err(|e| e.to_string())).unwrap();
         let dir = cache.join("sql");
         for (path, kind) in [(fixture("storage-v2.duckdb"), source::DbKind::DuckDb), (fixture("storage-v1.duckdb"), source::DbKind::DuckDb),
@@ -1453,7 +1545,9 @@ mod typed_urls {
     #[test]
     fn stored_sql_never_asks() {
         let t = T::new("stored");
-        let db = t.cache.join("v.duckdb").display().to_string();
+        // In shared/: the lock reads only the cache's copy folders (#137).
+        std::fs::create_dir_all(t.cache.join("shared")).unwrap();
+        let db = t.cache.join("shared").join("v.duckdb").display().to_string();
         duckdb::Connection::open_in_memory().unwrap().execute_batch(&format!(
             "ATTACH '{db}' AS w; CREATE MACRO w.main.m() AS TABLE SELECT * FROM read_text('{URL}')")).unwrap();
         with_conn(&t.state, |c| c.execute_batch(&format!("ATTACH '{db}' AS d (READ_ONLY)")).map_err(|e| e.to_string())).unwrap();
@@ -1544,7 +1638,7 @@ mod data_of_source {
     fn choice(mode: Mode) -> Choice<'static> {
         Choice { output: Output::Html, code: false, mode, data_output: DataOutput::View, data_variant: DataVariant::Table, viz_output: VizOutput::View,
             viz_chart: viz::Chart::Auto, viz_x: "", viz_y: "", viz_s: "", viz_by: viz::By::named(""), row_limit: data::row_limit(1000).unwrap(), more: 0,
-            style: "system", origin: "http://app.test", theme: Theme::Auto, reading: false, doc_variant: "reader", query: "", parse_as: None, as_log: false, fetch_ms: 0, original: false }
+            style: "system", origin: "http://app.test", theme: Theme::Auto, reading: false, code_output: (Output::Html, false), log_output: (Output::Html, false), code_variant: "definitions", log_variant: "sections", log_hide: "", query: "", parse_as: None, as_log: false, fetch_ms: 0, original: false }
     }
 
     /// #128: Data mode on a source or log file is its lines as rows. Share and Copy send those rows as markdown.
@@ -1697,11 +1791,147 @@ mod parse_as {
         let opened = Opened::File { path: path.clone(), reader: Reader::Html, base_url: None, title: "guard".into() };
         let ch = Choice { output: Output::Html, code: false, mode: Mode::Doc, data_output: DataOutput::View, data_variant: DataVariant::Table,
             viz_output: VizOutput::View, viz_chart: viz::Chart::named("auto"), viz_x: "", viz_y: "", viz_s: "", viz_by: viz::By::named("auto"),
-            row_limit: 1000, more: 0, style: "deepfield", origin: "http://app.test", theme: Theme::Auto, reading: false, doc_variant: "reader",
+            row_limit: 1000, more: 0, style: "deepfield", origin: "http://app.test", theme: Theme::Auto, reading: false, 
+            code_output: (Output::Html, false), log_output: (Output::Html, false), code_variant: "definitions", log_variant: "sections", log_hide: "",
             query: "", parse_as: Some(Reader::Markdown), as_log: false, fetch_ms: 0, original: false };
         let view = build(&state, &opened, &ch, Instant::now());
         let _ = std::fs::remove_dir_all(&cache);
         let view = view.unwrap_or_else(|e| panic!("Parse as Markdown failed on the saved .html copy: {e}"));
         assert!(view.document.contains("Alpha heading") && view.document.contains("Beta heading"), "{}", view.document);
+    }
+}
+
+#[cfg(test)]
+mod modes_tests {
+    use super::*;
+
+    fn open_in(tag: &str, name: &str, body: &str, reader: Reader, f: impl FnOnce(&AppState, &Opened)) {
+        let cache = std::env::temp_dir().join(format!("duckeye-modes-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let state = AppState::new(Ok(cache.clone()), None);
+        // SQL reads only the cache's copy folders (copy_folders), so the file goes in one.
+        std::fs::create_dir_all(cache.join("shared")).unwrap();
+        let path = cache.join("shared").join(name);
+        std::fs::write(&path, body).unwrap();
+        f(&state, &Opened::File { path, reader, base_url: None, title: name.into() });
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+    fn ch(mode: &str) -> Choice<'static> {
+        Choice { output: Output::Html, code: false, mode: parse_mode(mode).unwrap(), data_output: DataOutput::View, data_variant: DataVariant::Table, viz_output: VizOutput::View,
+            viz_chart: viz::Chart::Auto, viz_x: "", viz_y: "", viz_s: "", viz_by: viz::By::named(""), row_limit: 1000, more: 0,
+            style: "system", origin: "http://app.test", theme: Theme::Auto, reading: false, 
+            code_output: (Output::Html, false), log_output: (Output::Html, false), code_variant: "definitions", log_variant: "sections", log_hide: "",
+            query: "", parse_as: None, as_log: false, fetch_ms: 0, original: false }
+    }
+    const PY: &str = "import os\n\ndef alpha():\n    return 1\n\nTOP = 2\n";
+    const LOG: &str = "src/pond.c:12:5: error: expected ; before brace\nsrc/pond.c:20:1: warning: unused variable x\nmake: done\n";
+
+    #[test] fn each_family_lists_its_mode_and_data() {
+        for (name, body, reader, modes) in [("a.md", "# A\n", Reader::Markdown, vec!["doc", "data"]), ("a.py", PY, Reader::Lines, vec!["code", "data"]),
+            ("a.log", LOG, Reader::Lines, vec!["log", "data"]), ("ci.txt", LOG, Reader::Text, vec!["log", "data"]),
+            ("a.txt", "just some words\n", Reader::Text, vec!["doc"]), ("a.csv", "a,b\n1,2\n", Reader::Csv, vec!["data"])] {
+            open_in("family", name, body, reader, |state, opened| {
+                // The saved mode "doc" means the file's own mode.
+                let v = build(state, opened, &ch("doc"), Instant::now()).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!((v.modes.clone(), v.mode), (modes.clone(), modes[0]), "{name}");
+            });
+        }
+    }
+    #[test] fn code_variants_render() {
+        open_in("code", "a.py", PY, Reader::Lines, |state, opened| {
+            for (variant, has, lacks) in [("definitions", "class=\"ast-def\"", "class=\"ast-between\""), ("full", "class=\"ast-between\"", "class=\"lines\""),
+                ("source", "class=\"lines\"", "class=\"ast-def\""), ("outline", "class=\"ast-outline\"", "class=\"ast-def\"")] {
+                let mut c = ch("code"); c.code_variant = variant;
+                let v = build(state, opened, &c, Instant::now()).unwrap();
+                assert!(v.document.contains(has) && !v.shown.contains(lacks), "{variant}: {}", v.shown);
+                assert_eq!(v.class, Some("ast"), "{variant}");
+            }
+            let mut c = ch("code"); c.code_output = (Output::Blocks, false);
+            let v = build(state, opened, &c, Instant::now()).unwrap();
+            assert!(v.shown.contains("\"element_type\":\"code\"") && v.shown.contains("python"), "{}", v.shown);
+        });
+    }
+    #[test] fn log_variants_render_and_the_chips_filter() {
+        open_in("log", "gcc.log", LOG, Reader::Lines, |state, opened| {
+            for (variant, has, lacks) in [("sections", "class=\"log-section\"", "class=\"log-full\""), ("errors", "unused variable", "make: done"),
+                ("timeline", "class=\"log-timeline\"", "class=\"log-section\""), ("lines", "class=\"log-full\"", "class=\"log-section\"")] {
+                let mut c = ch("log"); c.log_variant = variant;
+                let v = build(state, opened, &c, Instant::now()).unwrap();
+                assert!(v.shown.contains(has) && !v.shown.contains(lacks), "{variant}: {}", v.shown);
+                assert_eq!(v.severities, Some([1, 1, 0]), "{variant}");
+            }
+            let mut c = ch("log"); c.log_hide = "warning,other";
+            let v = build(state, opened, &c, Instant::now()).unwrap();
+            assert!(v.shown.contains("expected") && !v.shown.contains("unused variable"), "{}", v.shown);
+        });
+    }
+    /// Review F1 of #149: Lines keeps every line's anchor and #24's failure summary, linked to the line.
+    #[test] fn log_lines_keep_every_anchor_and_the_failure_summary() {
+        const PYTEST: &str = "============ test session starts ============\ncollected 2 items\n\ntest_pond.py::test_count PASSED  [ 50%]\ntest_pond.py::test_visit FAILED  [100%]\n";
+        open_in("log-lines", "pytest.log", PYTEST, Reader::Lines, |state, opened| {
+            let mut c = ch("log"); c.log_variant = "lines";
+            let v = build(state, opened, &c, Instant::now()).unwrap();
+            for n in 1..=5 { assert!(v.shown.contains(&format!("id=\"L{n}\"")), "no L{n}: {}", v.shown); }
+            assert!(v.shown.contains("class=\"log-summary\"") && v.shown.contains("href=\"#L5\""), "{}", v.shown);
+            // N3 of #149: with the error chip off line 5 is not drawn, so the summary does not link to it.
+            c.log_hide = "error";
+            let v = build(state, opened, &c, Instant::now()).unwrap();
+            assert!(!v.shown.contains("id=\"L5\""), "line 5 is hidden: {}", v.shown);
+            assert!(!v.shown.contains("href=\"#L5\"") && v.shown.contains("line 5"), "{}", v.shown);
+        });
+    }
+    /// Review F7 of #149: the log guess (seconds on a large log) is kept per file and content version.
+    #[test] fn a_redraw_does_not_guess_again() {
+        open_in("guess", "ci.txt", LOG, Reader::Text, |state, opened| {
+            let Opened::File { path, .. } = opened else { unreachable!() };
+            let modes = || build(state, opened, &ch("doc"), Instant::now()).unwrap().modes;
+            assert_eq!(modes(), ["log", "data"]);
+            // Same size and time: the same version, so no second guess reads the new words.
+            let time = std::fs::metadata(path).unwrap().modified().unwrap();
+            let prose = "a duck ".repeat(LOG.len())[..LOG.len()].to_string();
+            std::fs::write(path, &prose).unwrap();
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+            assert_eq!(modes(), ["log", "data"]);
+            // Another size is another version: it is guessed again.
+            std::fs::write(path, prose + "\n").unwrap();
+            assert_eq!(modes(), ["doc"]);
+        });
+    }
+    #[test] fn data_on_code_is_definitions_and_on_a_log_is_events() {
+        open_in("data-code", "a.py", PY, Reader::Lines, |state, opened| {
+            let v = build(state, opened, &ch("data"), Instant::now()).unwrap();
+            assert!(v.markdown.contains("alpha") && v.markdown.contains("start_line"), "{}", v.markdown);
+        });
+        open_in("data-log", "gcc.log", LOG, Reader::Lines, |state, opened| {
+            let v = build(state, opened, &ch("data"), Instant::now()).unwrap();
+            assert!(v.markdown.contains("severity") && v.markdown.contains("warning"), "{}", v.markdown);
+        });
+    }
+    #[test] fn chart_is_a_data_view() {
+        open_in("chart", "a.csv", "a,b\n1,2\n2,4\n", Reader::Csv, |state, opened| {
+            let mut c = ch("data"); c.data_variant = parse_data_variant("chart").unwrap();
+            let v = build(state, opened, &c, Instant::now()).unwrap();
+            assert!(v.document.contains("<svg"), "{}", v.document);
+            assert!(parse_mode("viz").is_err(), "Viz is not a mode any more");
+        });
+    }
+}
+
+#[cfg(test)]
+mod selftest_hash {
+    use super::*;
+
+    /// Help > Self-test compares the app's own page conversion with SELFTEST_SHA256, which is
+    /// engine p13's (DuckDB 2.0.1). Needs that engine: on another one the hash differs by design.
+    #[test]
+    fn self_test_matches_on_engine_p13() {
+        let cache = std::env::temp_dir().join(format!("duckeye-selftest-{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let state = AppState::new(Ok(cache.clone()), None);
+        let version = with_conn(&state, |c| c.query_row("SELECT version()", [], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())).unwrap();
+        assert!(version.starts_with("v2.0.1"), "this test needs engine p13 (DuckDB 2.0.1); this engine is {version}");
+        let t = self_test(&state).unwrap();
+        assert!(t.matches, "self-test DIFFERS FROM NATIVE on {version}: got {}, expected {}", t.sha256, t.expected);
+        std::fs::remove_dir_all(&cache).ok();
     }
 }

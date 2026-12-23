@@ -4409,8 +4409,8 @@ gated sitting_duck refuses1 'graft: a block with no language matches nothing' $D
 # A plain selector keeps its meaning: no step into code, the six blocks come out whole.
 nlines 'graft: -Q code alone still returns the blocks' 6 $DUCKEYE -d -Q 'code' "$TMP/graft.md"
 # #135 (fixture of #112): a document -Q -d row has a section column, and an untagged code
-# block is read as python when python parses it with no error node. A block that does not
-# parse grafts nothing, so a block of another language gives no match instead of a false one.
+# block (no language) grafts nothing and matches nothing, whatever its text: no guess of a
+# language, so no false match on other-language text that is valid python.
 cat >"$TMP/graft2.md" <<'EOF'
 lead
 
@@ -4445,9 +4445,7 @@ sg 'section: a row above the first heading is NULL under -Q' 'lead,NULL' \
     "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r' | grep '^lead'"
 sg 'section: a grafted row takes its block'"'"'s heading' 'tagged_call(1),Setup' \
     "$DUCKEYE -d -t csv -c content,section -Q 'code .call#tagged_call' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r'"
-sg 'graft: an untagged block that parses as python is grafted' 'untagged_call(2),Setup' \
-    "$DUCKEYE -d -t csv -c content,section -Q 'code .call#untagged_call' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r'"
-gated sitting_duck has 'graft: a guessed block carries language python' '"language":"python"' $DUCKEYE -d -Q 'code .call#untagged_call' "$TMP/graft2.md"
+gated sitting_duck refuses1 'graft: an untagged block of valid python text grafts nothing (no guess)' $DUCKEYE -Q 'code .call#untagged_call' "$TMP/graft2.md"
 gated sitting_duck refuses1 'graft: an untagged block python cannot parse grafts nothing' $DUCKEYE -Q 'code .call#js_call' "$TMP/graft2.md"
 gated sitting_duck refuses1 'graft: an untagged JS block is not read as python (no false match)' $DUCKEYE -Q 'code .call#wrong_call' "$TMP/graft2.md"
 # -Q heading must not parse code. 150 python blocks of 80 functions each cost seconds to

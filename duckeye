@@ -613,13 +613,11 @@ EOF
 # The code ASTs of a document's code blocks, grafted under their blocks (#112). One macro, so it
 # can move to duck_block_utils if a second user asks. `nodes` is the duckeye_doc_nodes table
 # (node_id 1..N in document order, spans in descendant_count) and `blocks` is __qb. A block
-# with a `language` that sitting_duck reads gets its AST one level below it; a block with no
-# language is read as that language. A block with NO language (a docx code block has only
-# class=source-code) is tried as python, the one guess: it grafts when python parses it with
-# no ERROR node, else nothing. No detector in sitting_duck or panduck reads content
-# (detect_language reads a file extension). A block whose language sitting_duck does not know
-# (parse_ast_list gives NULL) grafts nothing. Text that is valid python in another language
-# (a Go `x := f(1)`) still reads as python; most of it shares the call syntax.
+# with a `language` that sitting_duck reads gets its AST one level below it. A block with no
+# language (a docx code block has only class=source-code) grafts nothing and matches nothing:
+# no detector in sitting_duck or panduck reads content (detect_language reads a file
+# extension), and a guessed language gave false matches on other-language text (#135). A block
+# whose language sitting_duck does not know (parse_ast_list gives NULL) grafts nothing too.
 # sitting_duck finds a descendant by the node_id span, so the table is renumbered in document
 # order, each block's nodes right after the block, and every span is widened to match. The
 # result carries old_id (the document node it was, NULL for a grafted one) and owner (the
@@ -628,12 +626,10 @@ EOF
 # nodes group does not.
 IFS= read -r -d '' DUCKEYE_SQL_GRAFT <<'EOF' || :
 CREATE OR REPLACE MACRO duckeye_graft_code(nodes, blocks) AS TABLE
-WITH c AS (SELECT b.ord + 1 AS bid, b.nm AS src,
-                  coalesce(nullif(lower(b.atr['language']), ''), 'python') AS lang,
-                  coalesce(b.atr['language'], '') = '' AS guess
-           FROM query_table(blocks) b WHERE b.ty = 'code' AND b.knd = 'block'),
-g0 AS (SELECT c.bid, c.lang, c.guess, u.* FROM c, LATERAL (SELECT unnest(parse_ast_list(c.src, c.lang)) AS u)),
-g AS (SELECT * FROM g0 WHERE NOT EXISTS (SELECT 1 FROM g0 e WHERE e.bid = g0.bid AND e.guess AND e.type = 'ERROR')),
+WITH c AS (SELECT b.ord + 1 AS bid, b.nm AS src, lower(b.atr['language']) AS lang
+           FROM query_table(blocks) b
+           WHERE b.ty = 'code' AND b.knd = 'block' AND coalesce(b.atr['language'], '') <> ''),
+g AS (SELECT c.bid, c.lang, u.* FROM c, LATERAL (SELECT unnest(parse_ast_list(c.src, c.lang)) AS u)),
 gs AS (SELECT bid, count(*) AS sz FROM g GROUP BY bid),
 d AS (SELECT n.*, coalesce(gs.sz, 0) AS sz FROM query_table(nodes) n LEFT JOIN gs ON gs.bid = n.node_id),
 cs AS (SELECT node_id, sum(sz) OVER (ORDER BY node_id) AS cum FROM d),

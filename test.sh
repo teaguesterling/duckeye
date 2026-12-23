@@ -4408,6 +4408,48 @@ gated sitting_duck refuses1 'graft: a block with an unknown language matches not
 gated sitting_duck refuses1 'graft: a block with no language matches nothing' $DUCKEYE -Q 'code .call#plain' "$TMP/graft.md"
 # A plain selector keeps its meaning: no step into code, the six blocks come out whole.
 nlines 'graft: -Q code alone still returns the blocks' 6 $DUCKEYE -d -Q 'code' "$TMP/graft.md"
+# #135 (fixture of #112): a document -Q -d row has a section column, and an untagged code
+# block is read as python when python parses it with no error node. A block that does not
+# parse grafts nothing, so a block of another language gives no match instead of a false one.
+cat >"$TMP/graft2.md" <<'EOF'
+lead
+
+# Top
+
+intro
+
+## Setup
+
+```python
+tagged_call(1)
+```
+
+```
+untagged_call(2)
+```
+
+```
+const v = wrong_call(3);
+```
+
+```
+if (x) { js_call(4); }
+```
+EOF
+sg() { local n=$1 want=$2; shift 2; gated sitting_duck same "$n" "$want" "$@"; }
+sg 'section: a plain -Q code row carries the heading above it' $'code,Setup\ncode,Setup\ncode,Setup\ncode,Setup' \
+    "$DUCKEYE -d -t csv -c element_type,section -Q 'code' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r'"
+sg 'section: a paragraph row carries its own heading' 'intro,Top' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r' | grep '^intro'"
+sg 'section: a row above the first heading is NULL under -Q' 'lead,NULL' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r' | grep '^lead'"
+sg 'section: a grafted row takes its block'"'"'s heading' 'tagged_call(1),Setup' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'code .call#tagged_call' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r'"
+sg 'graft: an untagged block that parses as python is grafted' 'untagged_call(2),Setup' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'code .call#untagged_call' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r'"
+gated sitting_duck has 'graft: a guessed block carries language python' '"language":"python"' $DUCKEYE -d -Q 'code .call#untagged_call' "$TMP/graft2.md"
+gated sitting_duck refuses1 'graft: an untagged block python cannot parse grafts nothing' $DUCKEYE -Q 'code .call#js_call' "$TMP/graft2.md"
+gated sitting_duck refuses1 'graft: an untagged JS block is not read as python (no false match)' $DUCKEYE -Q 'code .call#wrong_call' "$TMP/graft2.md"
 # -Q heading must not parse code. 150 python blocks of 80 functions each cost seconds to
 # parse; the heading query is timed against the code query on the same file, and the code
 # query must find all 12000 functions (so the comparison is not against an empty answer).

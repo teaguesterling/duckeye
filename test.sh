@@ -4353,6 +4353,121 @@ _run $DUCKEYE -E table:1 -t csv "$MF/q1.md" "$MF/q2.md"; _out=${_out//$'\r'/}
   { fail=$((fail+1)); printf '  FAIL #140: -E over a quoted column name (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:200}" "${_err:0:120}"; }
 no_leak '#122: -E on one FILE adds no file_path' 'file_path' $DUCKEYE -E table:1 -t csv "$MF/t1.md"
 
+# --- -Q from a code block into its code (#112, "Part of") ----------------------------
+# A descendant step from `code` continues into the block's code AST. Each grafted match is
+# one row (-d): a `code` block holding the matched node's text, with the language and the
+# node type as attributes. Not here: a context attribute (`code[language=bash] .call`)
+# waits for sitting_duck#117, and a transcript has no `code` row to graft (installed
+# quackie_stack 0.1.0: a Bash call is a list_item, role=definition), so -Q stays refused there.
+# nlines NAME WANT CMD... -- stdout has exactly WANT non-empty lines. Skips without sitting_duck.
+nlines() { local n=$1 want=$2 got; shift 2
+  if [[ " $unavailable " == *" sitting_duck "* ]]; then skipping "$n" 'sitting_duck unavailable'; return; fi
+  _run "$@"; got=$(printf '%s' "$_out" | grep -c .)
+  if (( got == want )); then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (want %s rows, got %s; rc %s; stderr %q)\n' "$n" "$want" "$got" "$_rc" "${_err:0:160}"; fi; }
+cat >"$TMP/graft.md" <<'EOF'
+# Doc
+
+```bash
+gh pr list
+ls
+gh issue view 1
+```
+
+```python
+def f():
+    return 1
+
+def g():
+    return 2
+```
+
+```rust
+fn h() {}
+```
+
+```bash
+ls
+gh api x
+```
+
+```nolang
+gh nothing
+```
+
+```
+gh plain
+```
+EOF
+nlines 'graft: code .call#gh finds every gh call in bash blocks' 3 $DUCKEYE -d -Q 'code .call#gh' "$TMP/graft.md"
+nlines 'graft: code .func finds functions in python and rust blocks' 3 $DUCKEYE -d -Q 'code .func' "$TMP/graft.md"
+gated sitting_duck has 'graft: a python function carries its language' '"language":"python"' $DUCKEYE -d -Q 'code .func' "$TMP/graft.md"
+gated sitting_duck has 'graft: a rust function carries its language' '"language":"rust"' $DUCKEYE -d -Q 'code .func' "$TMP/graft.md"
+nlines 'graft: two blocks with ls give two distinct matches' 2 $DUCKEYE -d -Q 'code .call#ls' "$TMP/graft.md"
+gated sitting_duck refuses1 'graft: a block with an unknown language matches nothing' $DUCKEYE -Q 'code .call#nothing' "$TMP/graft.md"
+gated sitting_duck refuses1 'graft: a block with no language matches nothing' $DUCKEYE -Q 'code .call#plain' "$TMP/graft.md"
+# A plain selector keeps its meaning: no step into code, the six blocks come out whole.
+nlines 'graft: -Q code alone still returns the blocks' 6 $DUCKEYE -d -Q 'code' "$TMP/graft.md"
+# #135 (fixture of #112): a document -Q -d row has a section column, and an untagged code
+# block (no language) grafts nothing and matches nothing, whatever its text: no guess of a
+# language, so no false match on other-language text that is valid python.
+cat >"$TMP/graft2.md" <<'EOF'
+lead
+
+# Top
+
+intro
+
+## Setup
+
+```python
+tagged_call(1)
+```
+
+```
+untagged_call(2)
+```
+
+```
+const v = wrong_call(3);
+```
+
+```
+if (x) { js_call(4); }
+```
+EOF
+sg() { local n=$1 want=$2; shift 2; gated sitting_duck same "$n" "$want" "$@"; }
+sg 'section: a plain -Q code row carries the heading above it' $'code,Setup\ncode,Setup\ncode,Setup\ncode,Setup' \
+    "$DUCKEYE -d -t csv -c element_type,section -Q 'code' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r'"
+sg 'section: a paragraph row carries its own heading' 'intro,Top' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r' | grep '^intro'"
+sg 'section: a row above the first heading is NULL under -Q' 'lead,NULL' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r' | grep '^lead'"
+sg 'section: a grafted row takes its block'"'"'s heading' 'tagged_call(1),Setup' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'code .call#tagged_call' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r'"
+gated sitting_duck refuses1 'graft: an untagged block of valid python text grafts nothing (no guess)' $DUCKEYE -Q 'code .call#untagged_call' "$TMP/graft2.md"
+gated sitting_duck refuses1 'graft: an untagged block python cannot parse grafts nothing' $DUCKEYE -Q 'code .call#js_call' "$TMP/graft2.md"
+gated sitting_duck refuses1 'graft: an untagged JS block is not read as python (no false match)' $DUCKEYE -Q 'code .call#wrong_call' "$TMP/graft2.md"
+# -Q heading must not parse code. 150 python blocks of 80 functions each cost seconds to
+# parse; the heading query is timed against the code query on the same file, and the code
+# query must find all 12000 functions (so the comparison is not against an empty answer).
+# Measured with 40 functions: heading 4.0 s, code .func 10.7 s.
+python3 - "$TMP/many.md" <<'PY'
+import sys
+b = "\n".join("def f%d(x):\n    return x + %d\n" % (i, i) for i in range(80))
+open(sys.argv[1], "w").write("# T\n\n" + "\n".join("```python\n%s```\n" % b for _ in range(150)))
+PY
+t_of() { local a b; a=$(date +%s%N); "$@" >/dev/null 2>&1; b=$(date +%s%N); echo $(( (b - a) / 1000000 )); }
+if [[ " $unavailable " == *" sitting_duck "* ]]; then skipping 'graft: -Q heading parses no code block' 'sitting_duck unavailable'
+else
+  t_head=$(t_of $DUCKEYE -d -Q heading "$TMP/many.md"); t_code=$(t_of $DUCKEYE -d -Q 'code .func' "$TMP/many.md")
+  n_code=$($DUCKEYE -d -Q 'code .func' "$TMP/many.md" 2>/dev/null | grep -c .)
+  if (( n_code == 12000 && t_head * 2 < t_code )); then pass=$((pass+1)); printf '  ok   graft: -Q heading parses no code block\n'
+  else fail=$((fail+1)); printf '  FAIL graft: -Q heading parses no code block (heading %s ms, code .func %s ms, %s rows)\n' "$t_head" "$t_code" "$n_code"; fi
+fi
+# The guard stays: a context attribute is refused until sitting_duck#117.
+gated sitting_duck refuses64 'graft: a context attribute is still refused' 'sitting_duck#117' $DUCKEYE -Q 'code[language=bash] .call' "$TMP/graft.md"
+
 # #126: -Q over several code FILEs names each match's file; one FILE prints as before.
 printf 'def a():\n    print(1)\n' >"$MF/x.py"; printf 'def b():\n    print(2)\n' >"$MF/y.py"
 for _sp in "$MF/x.py $MF/y.py" "'$MF/*.py'"; do

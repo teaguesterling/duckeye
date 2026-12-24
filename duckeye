@@ -3263,10 +3263,9 @@ doc_select() {
     INSERT INTO __qg BY NAME SELECT * FROM duckeye_graft_code('__qa', '__qb');
     ${SELOPT_OFF}CREATE OR REPLACE TEMP TABLE __qgm AS
       SELECT row_number() OVER (ORDER BY g.node_id) + (SELECT max(ord) FROM __qb) AS ord, g.*
-      FROM (SELECT node_id FROM ast_select_from('__qg',
-              regexp_replace('$qsel', '\\[[^\\]]*\\]', '', 'g'))) m
+      FROM (SELECT node_id FROM ast_select_from('__qg', '$qsel')) m
       JOIN __qg g ON g.node_id = m.node_id
-      WHERE g.old_id IS NULL AND NOT EXISTS (SELECT 1 FROM __qc);
+      WHERE g.old_id IS NULL;
     ${SELOPT_ON}
     INSERT INTO __qb
       SELECT ord, 1, 'code', 'block', coalesce(peek, ''),

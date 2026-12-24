@@ -788,7 +788,8 @@ Options:
                          Under -d they give the event table, which -w filters
   -w, --where EXPR      SQL WHERE clause for data modes (-d, -z, -Z); implies -d
   -c, --columns A,B      keep only these columns, in this order, after -w and -l. Names
-                         are quoted for you: -c 'Name,Model ID'. Implies -d
+                         are quoted for you: -c 'Name,Model ID'. Implies -d. -Q on source code
+                         keeps file_path,name,type,start_line,end_line; -c '*' keeps all columns
   -x, --as-data          read a selection as data. A lone table block, or a code block
                          fenced as csv/tsv/json/jsonl, becomes its rows; other blocks stay
                          one row each. With no -Q/-E it reads the document's only table
@@ -3672,9 +3673,15 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
   target_query="SELECT *${ast_safe} FROM $from"
   [[ -n $where ]] && target_query+=" WHERE $where"
   [[ -n $limit ]] && target_query+=" LIMIT $limit"
+  # An AST selection (-Q, -F) on source code defaults to five columns: the full 28 are
+  # mostly nested structs and always-NULL fields. `-c '*'` keeps them all.
+  [[ -z $columns && $mode != summary && $mode != profile && $from == ast_select\(* ]] &&
+    columns=file_path,name,type,start_line,end_line
   # -c projects AFTER -w and -l, so a filter can test a column the output leaves out.
   # Each name is quoted as an identifier: `-c 'Name,Model ID'` needs no SQL quoting.
-  if [[ -n $columns ]]; then
+  if [[ $columns == '*' ]]; then
+    :
+  elif [[ -n $columns ]]; then
     cols_sql=
     IFS=, read -ra col_list <<<"$columns"
     for c in "${col_list[@]}"; do

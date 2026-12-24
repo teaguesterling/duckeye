@@ -113,7 +113,7 @@ duckeye -Z -w "category = 'tools'" products.parquet  # profile filtered subset
 der app.js                          # force raw AST table mode
 duckeye -d notes.md                 # a document's duck_blocks, one row per block
 duckeye -d -w "element_type = 'heading'" notes.md  # just its headings
-duckeye -d -Q '.call#eval' app.js   # query code AST nodes as table with line numbers & peek text
+duckeye -d -Q '.call#eval' app.js   # query code AST nodes: file_path, name, type, start_line, end_line (-c '*' for all 28 columns)
 duckeye config.yaml                 # YAML as data table
 duckeye spreadsheet.xlsx            # Excel spreadsheet
 duckeye -d report.pdf               # inspect PDF pages as data table

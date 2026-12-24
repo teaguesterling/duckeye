@@ -4152,7 +4152,7 @@ struct Opts {
 }
 
 const USAGE: &str = "usage:
-  duckeyefs [--write=edit|views] [--layout a|b|c] [--hide] [--bin|--no-bin] [--cache-mb N] [--max-file-mb N] [--log FILE] [--foreground] SOURCE MOUNTPOINT
+  duckeyefs [--write=edit|views] [--layout ab|a|b|c] [--hide] [--bin|--no-bin] [--cache-mb N] [--max-file-mb N] [--log FILE] [--foreground] SOURCE MOUNTPOINT
   duckeyefs serve [--write=edit|views] [--foreground] [--log FILE] [--cache-mb N] [--max-file-mb N] [--bin|--no-bin] [--hide]
   duckeyefs link [--all] [--no-git-exclude] SRC
   duckeyefs unlink SRC
@@ -4168,7 +4168,7 @@ fn fail(msg: &str) -> ! {
 }
 
 fn parse(args: &[String]) -> Opts {
-    let mut o = Opts { foreground: false, log: None, cache_mb: 256, max_file_mb: 64, bin: true, hide: false, all: false, git_exclude: true, write: Write::Off, layout: layout::Layout::A, pos: Vec::new() };
+    let mut o = Opts { foreground: false, log: None, cache_mb: 256, max_file_mb: 64, bin: true, hide: false, all: false, git_exclude: true, write: Write::Off, layout: layout::Layout::AB, pos: Vec::new() };
     let mut it = args.iter();
     let num = |v: Option<&String>, what: &str| -> u64 { v.and_then(|s| s.parse().ok()).unwrap_or_else(|| fail(&format!("{what} needs a number"))) };
     while let Some(a) = it.next() {
@@ -4186,10 +4186,11 @@ fn parse(args: &[String]) -> Opts {
             "--write=views" => o.write = Write::Views,
             "--layout" => {
                 o.layout = match it.next().map(String::as_str) {
+                    Some("ab") => layout::Layout::AB,
                     Some("a") => layout::Layout::A,
                     Some("b") => layout::Layout::B,
                     Some("c") => layout::Layout::C,
-                    _ => fail("--layout needs a, b or c"),
+                    _ => fail("--layout needs ab, a, b or c"),
                 }
             }
             "-h" | "--help" => {

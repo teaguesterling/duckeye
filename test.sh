@@ -4422,6 +4422,20 @@ nlines 'graft: code .call#gh finds every gh call in bash blocks' 3 $DUCKEYE -d -
 nlines 'graft: code .func finds functions in python and rust blocks' 3 $DUCKEYE -d -Q 'code .func' "$TMP/graft.md"
 gated sitting_duck has 'graft: a python function carries its language' '"language":"python"' $DUCKEYE -d -Q 'code .func' "$TMP/graft.md"
 gated sitting_duck has 'graft: a rust function carries its language' '"language":"rust"' $DUCKEYE -d -Q 'code .func' "$TMP/graft.md"
+# -d -Q on source code defaults to five columns; the full 28 are `-c '*'` away. A -c the
+# caller gives wins. Rows grafted from a markdown fence keep their own shape. Each case
+# reads the key list of the first JSON row, not a substring, so a dropped column is seen.
+_keys() { python3 -c 'import sys,json; print(",".join(json.loads(sys.stdin.readline()).keys()))'; }
+export -f _keys
+gated sitting_duck ok 'q-columns: -d -Q on code defaults to five columns' bash -c \
+  '[[ $("$@" | _keys) == file_path,name,type,start_line,end_line ]]' _ $DUCKEYE -d -Q '.func' "$TMP/test_code.py"
+gated sitting_duck ok "q-columns: -c '*' keeps every column (28)" bash -c \
+  '[[ $("$@" | _keys | tr , "\n" | wc -l) == 28 ]]' _ $DUCKEYE -d -Q '.func' -c '*' "$TMP/test_code.py"
+gated sitting_duck ok 'q-columns: a -c the caller gives wins' bash -c \
+  '[[ $("$@" | _keys) == name ]]' _ $DUCKEYE -d -Q '.func' -c name "$TMP/test_code.py"
+gated sitting_duck ok 'q-columns: -d -F on code defaults to five columns' bash -c \
+  '[[ $("$@" | _keys) == file_path,name,type,start_line,end_line ]]' _ env DUCKEYE_MOCK_ASTCSS='.func#execute' $DUCKEYE -d -F 'the execute method' "$TMP/test_code.py"
+gated sitting_duck has 'q-columns: a grafted markdown row keeps its own columns' 'element_order' $DUCKEYE -d -Q 'code .func' "$TMP/graft.md"
 nlines 'graft: two blocks with ls give two distinct matches' 2 $DUCKEYE -d -Q 'code .call#ls' "$TMP/graft.md"
 gated sitting_duck refuses1 'graft: a block with an unknown language matches nothing' $DUCKEYE -Q 'code .call#nothing' "$TMP/graft.md"
 gated sitting_duck refuses1 'graft: a block with no language matches nothing' $DUCKEYE -Q 'code .call#plain' "$TMP/graft.md"

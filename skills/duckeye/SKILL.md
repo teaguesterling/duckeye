@@ -25,6 +25,7 @@ duckeye -Q '.func#parse' FILE    # code by selector: .func .class#Name .func[nam
 duckeye -n -Q '.func#parse' FILE # same, with file line numbers
 duckeye -d -c file_path,name -Q '.func:calls(NAME)' 'src/*.go'  # functions that call NAME, many files
 duckeye -d -c file_path,name -Q '.func:has(.call#NAME)' 'src/*.go'  # same, and the outer function of a closure
+# -d -Q on code already keeps file_path,name,type,start_line,end_line; -c '*' keeps all 28 columns
 duckeye -t md -S 'Usage' FILE    # a section as markdown (-t: md html text pandoc blocks)
 duckeye -d FILE                  # data files and a document's blocks as rows
 ```

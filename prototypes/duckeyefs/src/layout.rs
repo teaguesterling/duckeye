@@ -12,6 +12,17 @@ pub enum Layout {
     C,
 }
 
+/// Layout ab: the visible name of the same companions as `.@`, and the guide at the root.
+pub const PARSED: &str = "@parsed";
+pub const GUIDE_NAME: &str = "AGENTS.md";
+pub const GUIDE: &str = "# Parsed copies of files\n\n\
+Every folder here has an `@parsed/` entry. For each raw file it holds a folder of parsed copies, for example \
+`@parsed/FILE/`. The parts of the file are plain text: sections of a document, sheets of a workbook, levels of a \
+log, functions of a source file. Read `@parsed/FILE/outline.tsv` first.\n\n\
+The raw file may be hard to read, or read-only. Read the parsed copy instead. To change a file, edit its parsed \
+copy, not the raw file. The change is applied to the raw file for you. If the mount is read-only, the write is refused.\n\n\
+`.@/` is a short name for the same folders.\n";
+
 impl Layout {
     /// The companion entry of a source folder; in c also the suffix of each file's entry.
     pub fn entry(self) -> &'static str {

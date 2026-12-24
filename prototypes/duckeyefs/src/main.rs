@@ -2572,6 +2572,8 @@ enum Node {
     View(PathBuf, String),
     /// The server root's `README.md`.
     Readme,
+    /// Layout ab: the generated `AGENTS.md` at the mount root.
+    Guide,
     /// D12: `DIR/.@/.duckeye/` and below ("" is the folder itself): `bin/set-format` and `config`.
     Meta(PathBuf, String),
 }
@@ -2916,6 +2918,16 @@ impl Core {
         !self.off && fs::symlink_metadata(self.abs(&dir.join(self.cfg.layout.entry()))).is_err()
     }
 
+    /// Layout ab: `name` is the generated `@parsed` of `dir`. A real entry of that name wins.
+    fn parsed_here(&self, dir: &Path, name: &str) -> bool {
+        self.cfg.layout == layout::Layout::AB && name == layout::PARSED && fs::symlink_metadata(self.abs(&dir.join(name))).is_err()
+    }
+
+    /// Layout ab: the generated `AGENTS.md` of the mount root. A real one wins.
+    fn guide_here(&self, dir: &Path, name: &str) -> bool {
+        self.cfg.layout == layout::Layout::AB && !self.off && dir.as_os_str().is_empty() && name == layout::GUIDE_NAME && fs::symlink_metadata(self.abs(&dir.join(name))).is_err()
+    }
+
     /// What the generated link `dir/name` shows: a folder, or in layout c also a file.
     fn link_of(&self, dir: &Path, name: &str) -> Option<PathBuf> {
         if !self.dot_here(dir) || !self.real_dir(dir) {
@@ -2923,7 +2935,7 @@ impl Core {
         }
         let entry = self.cfg.layout.entry();
         // Layout b also answers to `.@` (not listed), so layout a's paths work as a fallback (#161).
-        if name == entry || (self.cfg.layout == layout::Layout::B && name == DOT) {
+        if name == entry || (self.cfg.layout == layout::Layout::B && name == DOT) || self.parsed_here(dir, name) {
             return Some(dir.to_path_buf());
         }
         let file = name.strip_suffix(entry).filter(|f| self.cfg.layout == layout::Layout::C && !f.starts_with('.'))?;
@@ -3440,6 +3452,7 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 Some(self.attr_view(ino, true, 0, m, false))
             }
             Node::Readme => Some(self.attr_view(ino, false, SERVE_README.len() as u64, UNIX_EPOCH, false)),
+            Node::Guide => Some(self.attr_view(ino, false, layout::GUIDE.len() as u64, UNIX_EPOCH, false)),
             Node::Meta(dir, p) => {
                 let m = fs::metadata(self.abs(dir)).ok()?.modified().ok()?;
                 if Core::meta_dir(p) {
@@ -3491,6 +3504,8 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                     }
                 } else if let Some(t) = self.link_of(&dir, name) {
                     Node::Link(t)
+                } else if self.guide_here(&dir, name) {
+                    Node::Guide
                 } else if name == STORE && dir.as_os_str().is_empty() && !self.off {
                     Node::Store
                 } else {
@@ -3543,7 +3558,7 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 Node::View(rel, p)
             }
             Node::Meta(dir, p) => Node::Meta(dir, if p.is_empty() { name.to_string() } else { format!("{p}/{name}") }),
-            Node::Link(_) | Node::Readme => return Err(libc::ENOTDIR),
+            Node::Link(_) | Node::Readme | Node::Guide => return Err(libc::ENOTDIR),
         };
         let ino = self.ino(child.clone());
         self.attr_of(ino, &child).ok_or(libc::ENOENT)
@@ -3593,6 +3608,7 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 }
             }
             Node::Readme => Ok(slice(SERVE_README.as_bytes())),
+            Node::Guide => Ok(slice(layout::GUIDE.as_bytes())),
             Node::Meta(dir, p) => self.meta_file(&dir, &p).map(|b| slice(&b)).ok_or(libc::EISDIR),
             Node::View(rel, p) => {
                 if !matches!(self.entry(&rel, &p), Some(Ent::File(..))) {
@@ -3664,6 +3680,9 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 if self.dot_here(dir) {
                     let entry = self.cfg.layout.entry();
                     entries.push((Node::Link(dir.clone()), FileType::Symlink, entry.into()));
+                    if self.parsed_here(dir, layout::PARSED) {
+                        entries.push((Node::Link(dir.clone()), FileType::Symlink, layout::PARSED.into()));
+                    }
                     if self.cfg.layout == layout::Layout::C {
                         for (n, _) in &names {
                             let shown = format!("{n}{entry}");
@@ -3673,11 +3692,14 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                         }
                     }
                 }
+                if self.guide_here(dir, layout::GUIDE_NAME) {
+                    entries.push((Node::Guide, FileType::RegularFile, layout::GUIDE_NAME.into()));
+                }
                 for (name, kind) in names {
                     entries.push((Node::Real(dir.join(&name)), kind, name));
                 }
             }
-            Node::Store | Node::Link(_) | Node::Readme => {}
+            Node::Store | Node::Link(_) | Node::Readme | Node::Guide => {}
             Node::Meta(dir, p) => match p.as_str() {
                 "" => {
                     entries.push((Node::Meta(dir.clone(), "bin".into()), FileType::Directory, "bin".into()));
@@ -4372,14 +4394,18 @@ fn cmd_mount(o: Opts) {
 }
 
 /// The server and `link` know layout a only.
-fn only_a(o: &Opts) {
+fn only_a(o: &mut Opts) {
+    // The default, ab, is a direct mount's: here it is a.
+    if o.layout == layout::Layout::AB {
+        o.layout = layout::Layout::A;
+    }
     if o.layout.plain() {
         fail("--layout b and c work with a direct mount only: duckeyefs --layout b SOURCE MOUNTPOINT");
     }
 }
 
-fn cmd_serve(o: Opts) {
-    only_a(&o);
+fn cmd_serve(mut o: Opts) {
+    only_a(&mut o);
     if !o.pos.is_empty() {
         fail(USAGE);
     }
@@ -4464,8 +4490,8 @@ fn our_link(dir: &Path, mnt: &Path) -> bool {
     fs::symlink_metadata(dir.join(DOT)).is_ok_and(|m| m.file_type().is_symlink()) && fs::read_link(dir.join(DOT)).is_ok_and(|t| t.starts_with(mnt))
 }
 
-fn cmd_link(o: Opts) {
-    only_a(&o);
+fn cmd_link(mut o: Opts) {
+    only_a(&mut o);
     if o.pos.len() != 1 {
         fail(USAGE);
     }
@@ -4580,7 +4606,7 @@ fn cmd_status() {
 /// `mount [SRC]`: start the server if it is not running, then link SRC (default `.`).
 /// The server is started as `serve` with the serve options given here, so it detaches as usual.
 fn cmd_up(mut o: Opts) {
-    only_a(&o);
+    only_a(&mut o);
     if o.pos.len() > 1 {
         fail(USAGE);
     }

@@ -3188,8 +3188,10 @@ doc_select() {
   local qsec=''
   if [[ $qdom == doc ]]; then
     m_section=1    qsec="ALTER TABLE __qb ADD COLUMN sec VARCHAR;
-    UPDATE __qb SET sec = s.sec FROM (SELECT ord, last_value(CASE WHEN ty = 'heading' THEN nm END IGNORE NULLS)
-      OVER (ORDER BY ord) AS sec FROM __qb) s WHERE s.ord = __qb.ord;
+    UPDATE __qb SET sec = s.sec FROM (SELECT ord, last_value(CASE WHEN ty = 'heading' THEN ht END IGNORE NULLS)
+      OVER (ORDER BY ord) AS sec FROM (SELECT ord, ty, CASE WHEN ty = 'heading' THEN coalesce(nullif(nm, ''),
+        string_agg(CASE WHEN knd = 'inline' THEN nm END, '') OVER (PARTITION BY g ORDER BY ord ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), '') END AS ht
+        FROM (SELECT *, last_value(CASE WHEN knd <> 'inline' THEN ord END IGNORE NULLS) OVER (ORDER BY ord) AS g FROM __qb)) ) s WHERE s.ord = __qb.ord;
     "
   fi
   premacro+="$DUCKEYE_SQL_NODES
@@ -3502,7 +3504,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
         # The inner ORDER BY is needed: without it the reader under this window returns no rows
         # at all for one file (measured on duckdb 2.0.1, markdown extension).
         # The outer ORDER BY keeps the rows in file and block order: the window alone does not.
-        from="(SELECT * FROM (SELECT *, last_value(CASE WHEN element_type = 'heading' THEN content END IGNORE NULLS) OVER (${_part}ORDER BY element_order) AS section FROM (SELECT * FROM $from ORDER BY ${_part:+file_path, }element_order)) ORDER BY ${_part:+file_path, }element_order)" ;;
+        from="(SELECT * FROM (SELECT * EXCLUDE (_ht, _g), last_value(_ht IGNORE NULLS) OVER (${_part}ORDER BY element_order) AS section FROM (SELECT *, CASE WHEN element_type = 'heading' THEN coalesce(nullif(content, ''), string_agg(CASE WHEN kind = 'inline' THEN content END, '') OVER (PARTITION BY ${_part:+file_path, }_g ORDER BY element_order ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) END AS _ht FROM (SELECT *, last_value(CASE WHEN kind <> 'inline' THEN element_order END IGNORE NULLS) OVER (${_part}ORDER BY element_order) AS _g FROM (SELECT * FROM $from ORDER BY ${_part:+file_path, }element_order)))) ORDER BY ${_part:+file_path, }element_order)" ;;
     esac
   fi
 

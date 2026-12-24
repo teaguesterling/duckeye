@@ -4427,6 +4427,33 @@ gated sitting_duck refuses1 'graft: a block with an unknown language matches not
 gated sitting_duck refuses1 'graft: a block with no language matches nothing' $DUCKEYE -Q 'code .call#plain' "$TMP/graft.md"
 # A plain selector keeps its meaning: no step into code, the six blocks come out whole.
 nlines 'graft: -Q code alone still returns the blocks' 6 $DUCKEYE -d -Q 'code' "$TMP/graft.md"
+# #147: an attribute predicate on the code part of a `code ...` selector filters the grafted
+# rows as it does on a source file; before, any [...] dropped every grafted match.
+cat >"$TMP/graft147.md" <<'EOF2'
+---
+title: Pin Title
+---
+
+# Doc
+
+```python
+def alpha_load():
+    return 1
+
+def alpha_save():
+    return 2
+
+def beta_run():
+    return 3
+```
+EOF2
+nlines 'graft #147: code .func#NAME is one row'               1 $DUCKEYE -d -Q 'code .func#alpha_load' "$TMP/graft147.md"
+nlines 'graft #147: code .func[name=NAME] is one row'         1 $DUCKEYE -d -Q 'code .func[name=alpha_load]' "$TMP/graft147.md"
+nlines 'graft #147: code .func[name^=PREFIX] is both'         2 $DUCKEYE -d -Q 'code .func[name^=alpha]' "$TMP/graft147.md"
+nlines 'graft #147: code .func[name*=PART] is one row'        1 $DUCKEYE -d -Q 'code .func[name*=_sa]' "$TMP/graft147.md"
+nlines 'graft #147: code .func[name$=SUFFIX] is one row'      1 $DUCKEYE -d -Q 'code .func[name$=_run]' "$TMP/graft147.md"
+# A document-block predicate (no code part) is unchanged.
+has 'graft #147: a document-block predicate is unchanged' 'title: Pin Title' $DUCKEYE -Q 'metadata[role=frontmatter]' "$TMP/graft147.md"
 # #135 (fixture of #112): a document -Q -d row has a section column, and an untagged code
 # block (no language) grafts nothing and matches nothing, whatever its text: no guess of a
 # language, so no false match on other-language text that is valid python.

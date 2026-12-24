@@ -3834,7 +3834,10 @@ families has     '-t md: the fact line'                      "$_fact" $DUCKEYE -
 # fact line shows. Panduck's auto guess (removed in panduck #228) would not print it.
 families has     'a bare .log with no -f uses duckeye'"'"'s log route' "$_fact" $DUCKEYE -t md "$TMP/build.log"
 families has     '-t md: a warning keeps its severity'       '**warning** `src/lib.rs:7:9` — unused variable' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
-families has     '-t md: the raw line under the fact'        '```text {log_line_start="2" log_line_end="3"}'$'\n''error[E0425]: cannot find value' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+# Intent: the fact is followed by duck_hunt's own text, fenced with its source line range.
+# duck_hunt v1.15.0 (#93) makes cargo_build rows cover the whole diagnostic, to the next
+# blank line, so the range is 2-6 (it was 2-3 with v1.14.0 and earlier).
+families has     '-t md: the raw line under the fact'        '```text {log_line_start="2" log_line_end="6"}'$'\n''error[E0425]: cannot find value' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     '-t md: an event with no file stays under the tool' '# cargo {tool_name="cargo"}'$'\n' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     'log view: severity, code and place'        'src/main.rs:3:13' $DUCKEYE -f log:cargo_build "$TMP/build.log"
 families has     'log -t text: severity, code and place'     'E0425' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"

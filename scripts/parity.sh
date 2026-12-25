@@ -4,7 +4,8 @@
 #   - the -S/-s/-Q/-T cases below: byte-identical stdout, stderr and exit code;
 #   - every tracked .md and .html file with -t md, text, html and blocks, no other flag,
 #     stdout to a pipe: the renders duckeye-rs does itself. Same stdout and exit code.
-# It counts duckeye-rs's route lines (DUCKEYE_RS_TRACE) and fails if no case was native.
+# It counts duckeye-rs's route lines (DUCKEYE_RS_TRACE) and fails if fewer than NATIVE_FLOOR cases
+# were native, so a route change that sends native cases to the script cannot pass.
 # For two bash scripts, which print none, set PARITY_SCRIPTS_ONLY=1.
 #
 # Written for the SQL-core refactor (docs/superpowers/specs/2026-11-10-duckeye-sql-core-design.md).
@@ -16,6 +17,8 @@
 #
 # Exit 0, "native N, script M" and "PASS <n> cases"; or exit 1 at the first difference
 # with a diff.
+# The fewest native cases a run may have. Measured at 01b4554. Raise it when native cases are added.
+NATIVE_FLOOR=200
 set -u
 (( $# == 2 )) || { echo "usage: $0 BASE NEW" >&2; exit 64; }
 base=$(realpath "$1") new=$(realpath "$2")
@@ -155,8 +158,9 @@ while IFS= read -r -d '' f; do
 done <"$T/files"
 
 echo "native $native, script $scripted"
-if (( native == 0 )) && [[ ${PARITY_SCRIPTS_ONLY:-} != 1 ]]; then
-  echo "FAIL: no case ran natively, so the native renders were not compared"
+echo "native floor $NATIVE_FLOOR"
+if (( native < NATIVE_FLOOR )) && [[ ${PARITY_SCRIPTS_ONLY:-} != 1 ]]; then
+  echo "FAIL: $native cases ran natively, below the floor of $NATIVE_FLOOR, so the native renders were not compared"
   exit 1
 fi
 echo "PASS $n cases"

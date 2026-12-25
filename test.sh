@@ -3720,7 +3720,7 @@ dies_with '-d -F on a data file is refused'        '-F finds document blocks or 
 dies_with '-F -x applies the selection first'      '2 blocks matched' env DUCKEYE_MOCK_ASTCSS='table' $DUCKEYE -F 'the tables' -x "$TMP/tbl.md"
 
 # --- -f families: ast:X, log[:X], transcript[:X], doc:X, data:X ---------------------
-# The design is chief-of-staff's panduck multiformat-readers-design.md, Layer 2 (round-2
+# The design is the panduck multiformat-readers families design, Layer 2 (round-2
 # names). Decision b5194cf9: the families leave panduck. log reads duck_hunt's
 # read_duck_hunt_log through duckeye's own macro, transcript reads quackie_stack's
 # read_session, so no case here depends on panduck_reader_families() and none skips

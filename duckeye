@@ -2040,7 +2040,7 @@ if [[ -z $fmt && $# -eq 1 && -z ${DUCKEYE_NO_PINS:-} && -f $1 && $1 != *://* ]];
   fmt=$(pin_for "$1") || fmt=
 fi
 
-# -f FAMILY:SUB (chief-of-staff panduck/multiformat-readers-design.md, Layer 2). Split on
+# -f FAMILY:SUB (the families design, Layer 2). Split on
 # the FIRST ':' only and lower-case only the family: a sub such as log:regexp:^ERR or a
 # config:<path> is case-sensitive, and panduck receives it unchanged. A value with no ':'
 # is lower-cased as it always was, except that bare log and transcript are families.

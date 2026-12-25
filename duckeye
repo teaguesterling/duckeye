@@ -539,10 +539,17 @@ c AS (SELECT k.parent_id, count(*) AS n FROM e k JOIN e p ON p.node_id = k.paren
       WHERE k.lvl = p.lvl + 1 GROUP BY k.parent_id),
 -- Headings are flat in the block tree: their nesting is heading_level. `md` is the first line
 -- of the heading as duck_blocks_to_md writes it, where duckeyefs looks for an explicit {#id}.
-h0 AS (SELECT ord, coalesce(try_cast(atr['heading_level'] AS INTEGER), lvl) AS hl, nm,
-         regexp_extract(duck_blocks_to_md([{kind: knd, element_type: ty, content: nm, level: lvl,
-           encoding: 'text', attributes: atr, element_order: 0}])::VARCHAR, '[^\n]*\S[^\n]*') AS md
-       FROM b WHERE ty = 'heading' AND knd = 'block'),
+-- The heading is rendered WITH its inline children (`code`, links), as duckeyefs renders a
+-- section: duck_block_utils writes a {#id} only when the id differs from the one it makes from
+-- what it renders, and the heading block alone renders from its raw content.
+g AS (SELECT ord, lvl, ty, knd, nm, atr,
+        max(CASE WHEN knd = 'block' THEN ord END) OVER (ORDER BY ord) AS hid FROM b),
+hg AS (SELECT hid, list({kind: knd, element_type: ty, content: nm, level: lvl,
+           encoding: 'text', attributes: atr, element_order: ord::INTEGER} ORDER BY ord) AS bl
+       FROM g WHERE hid IN (SELECT ord FROM b WHERE ty = 'heading' AND knd = 'block') GROUP BY hid),
+h0 AS (SELECT b.ord, coalesce(try_cast(b.atr['heading_level'] AS INTEGER), b.lvl) AS hl, b.nm,
+         regexp_extract(duck_blocks_to_md(hg.bl)::VARCHAR, '[^\n]*\S[^\n]*') AS md
+       FROM b JOIN hg ON hg.hid = b.ord WHERE b.ty = 'heading' AND b.knd = 'block'),
 h AS (SELECT ord, hl, replace(replace(coalesce(
         nullif(regexp_extract(md, '\{#([^}\s\p{Z}]*)', 1), ''),
         -- duckeyefs's slug. The first class is the marks that are not letters to Rust.

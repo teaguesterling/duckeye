@@ -18,6 +18,8 @@ jobs:
       DUCKDB_LIB_DIR: /opt/libduckdb
       DUCKDB_INCLUDE_DIR: /opt/libduckdb
       LD_LIBRARY_PATH: /opt/libduckdb
+      # A release duckeye-rs does not look in its build checkout for the script.
+      DUCKEYE_SCRIPT: ${{ github.workspace }}/duckeye
     steps:
       # fetch-depth: 0 for the tags test.sh checks (see test.yml).
       - uses: actions/checkout@v4

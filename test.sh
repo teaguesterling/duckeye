@@ -2600,6 +2600,28 @@ _kQ 'a ?query does not make the host local' 'x.invalid (http://' '*.home.arpa' '
 _kQ 'a bare ?query does not make the host local' 'x.invalid (http://' '*.home.arpa' 'http://x.invalid?nas.home.arpa'
 kg 'R1b: unset, a ?query with no path leaves the host name clean' keywarn 'other.invalid (http://' 'POST /' \
     DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT='http://other.invalid?q=1' "${_kgF[@]}"
+# #56: the API path goes before the ?query; a #fragment is dropped (curl drops it too); the
+# query stays after the path. exactreq asserts the whole first request line, not a prefix.
+exactreq() { local n=$1 want=$2 got; shift 2; : >"$TMP/kg.log"; _run "${_kg_env[@]}" "$@"; got=$(head -n 1 "$TMP/kg.log")
+  if [[ $got == "$want auth=none host=other.invalid" ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (want %q, got %q)\n' "$n" "$want" "$got"; fi; }
+_eF() { kg "#56: -F $1" exactreq "$2" DUCKEYE_LLM_ENDPOINT="$1" "${_kgF[@]}"; }
+_eR() { kg "#56: -R $1" exactreq "$2" DUCKEYE_RERANK_ENDPOINT="$1" "${_kgR[@]}"; }
+_eF 'http://other.invalid' 'POST /api/generate'
+_eF 'http://other.invalid/' 'POST //api/generate'
+_eF 'http://other.invalid?a=1' 'POST /api/generate?a=1'
+_eF 'http://other.invalid#f' 'POST /api/generate'
+_eF 'http://other.invalid?a=1#f' 'POST /api/generate?a=1'
+_eF 'http://other.invalid?next=/v1' 'POST /api/generate?next=/v1'
+_eF 'http://other.invalid/v1' 'POST /v1/chat/completions'
+_eF 'http://other.invalid/v1?a=1' 'POST /v1/chat/completions?a=1'
+_eF 'http://other.invalid/v1/?a=1#f' 'POST /v1/chat/completions?a=1'
+_eR 'http://other.invalid' 'POST /v1/rerank'
+_eR 'http://other.invalid?a=1' 'POST /v1/rerank?a=1'
+_eR 'http://other.invalid?a=1#f' 'POST /v1/rerank?a=1'
+_eR 'http://other.invalid#f' 'POST /v1/rerank'
+_eR 'http://other.invalid/v1' 'POST /v1/embeddings'
+_eR 'http://other.invalid/v1?a=1' 'POST /v1/embeddings?a=1'
 # F1: a duckdb wrapper first on PATH logs the environment of every duckdb that duckeye
 # starts, then runs the real one. The requests still go to the TCP stub.
 mkdir -p "$TMP/keybin"

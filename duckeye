@@ -1315,6 +1315,12 @@ key_preflight() { local +x k=$1 ep=$2 h
   done
   printf 'duckeye: warning: the key goes unencrypted to %s (http://); use https:// to protect it\n' "$h" >&2; }
 
+# ep_split ENDPOINT -- set ep_base (the endpoint up to its first ? or #) and ep_query (its
+# ?query, with no #fragment). The API path goes between them: ep_base/api/generate?query. A
+# fragment is dropped, as curl drops it. An endpoint with neither is ep_base unchanged.
+ep_split() { ep_base=${1%%[?#]*}; ep_query=${1#"$ep_base"}
+  [[ $ep_query == \?* ]] && ep_query=${ep_query%%#*} || ep_query=; }
+
 compile_astcss() {
   local query=$1 dialect=${2:-auto} attempt=${3:-1} bad_sel=${4:-} bad_err=${5:-}
   local endpoint=${DUCKEYE_LLM_ENDPOINT:-}
@@ -1349,19 +1355,20 @@ compile_astcss() {
 
   key_preflight "$key" "$endpoint"
   # A URL with /v1 is OpenAI-shaped; anything else is Ollama-shaped.
-  if [[ $endpoint == *"/v1"* ]]; then
+  local ep_base ep_query; ep_split "$endpoint"
+  if [[ $ep_base == *"/v1"* ]]; then
     payload=$(printf '{"model":"%s","messages":[{"role":"system","content":"You are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs or document blocks (e.g. .func#name, .class#name, h2, p, li, blockquote). Emit ONLY the bare CSS selector, with no quotes, markdown, or explanation.\\nLanguage: %s"},{"role":"user","content":"%s"}%s],"max_tokens":50,"chat_template_kwargs":{"enable_thinking":false}}' "${model:-default}" "$dialect" "$query" "$fb_chat")
-    local ep_clean="${endpoint%/}"
+    local ep_clean="${ep_base%/}"
     [[ $ep_clean != */v1 ]] && ep_clean+="/v1"
     printf '%s' "$payload" >"$tmp/find_payload.json"
-    resp=$(post_json "$key" "$ep_clean/chat/completions" "$tmp/find_payload.json" 2>/dev/null || true)
+    resp=$(post_json "$key" "$ep_clean/chat/completions$ep_query" "$tmp/find_payload.json" 2>/dev/null || true)
     if [[ -n $resp ]]; then
       compiled=$(printf '%s' "$resp" | sed -n 's/.*"content":[[:space:]]*"\([^"]*\)".*/\1/p' | tr -d '\n\r' | sed -E 's/^[[:space:]`]+|[[:space:]`]+$//g; s/\\n//g')
     fi
   else
     payload=$(printf '{"model":"%s","prompt":"<|im_start|>system\\nYou are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs. Emit only the selector.\\nLanguage: %s\\n<|im_end|>\\n<|im_start|>user\\n%s\\n<|im_end|>\\n<|im_start|>assistant\\n%s","stream":false}' "${model:-qwen3.5-0.8b-astcss}" "$dialect" "$query" "$fb_prompt")
     printf '%s' "$payload" >"$tmp/find_payload.json"
-    resp=$(post_json "$key" "$endpoint/api/generate" "$tmp/find_payload.json" 2>/dev/null || true)
+    resp=$(post_json "$key" "$ep_base/api/generate$ep_query" "$tmp/find_payload.json" 2>/dev/null || true)
     if [[ -n "$resp" ]]; then
       compiled=$(printf '%s' "$resp" | sed -n 's/.*"response":"\([^"]*\)".*/\1/p' | tr -d '\n\r' | sed -E 's/^[[:space:]`]+|[[:space:]`]+$//g; s/\\n//g')
     fi
@@ -1423,15 +1430,16 @@ rerank_candidates() {
 
   key_preflight "$key" "$endpoint"
 
-  if [[ $endpoint == *"/v1"* ]]; then
-    local ep_clean="${endpoint%/}"
+  local ep_base ep_query; ep_split "$endpoint"
+  if [[ $ep_base == *"/v1"* ]]; then
+    local ep_clean="${ep_base%/}"
     [[ $ep_clean != */v1 ]] && ep_clean+="/v1"
 
     duckdb -dark-mode -noheader -list -c "
       SELECT to_json(struct_pack(model := '${model:-Qwen/Qwen3-Embedding-0.6B}', input := list_prepend('$(q "$query")', (SELECT list(text) FROM read_json('$cand_file', columns={'text': 'VARCHAR'})))))
     " >"$payload_file" 2>/dev/null || true
 
-    post_json "$key" "$ep_clean/embeddings" "$payload_file" >"$tmp/embed_resp.json" 2>/dev/null || true
+    post_json "$key" "$ep_clean/embeddings$ep_query" "$payload_file" >"$tmp/embed_resp.json" 2>/dev/null || true
 
     if [[ -s "$tmp/embed_resp.json" ]] && grep -q '"embedding"' "$tmp/embed_resp.json"; then
       duckdb -dark-mode -noheader -list -c "
@@ -1449,7 +1457,7 @@ rerank_candidates() {
     cat "$cand_file" >>"$payload_file"
     printf '}' >>"$payload_file"
 
-    post_json "$key" "$endpoint/v1/rerank" "$payload_file" >"$resp_file" 2>/dev/null || true
+    post_json "$key" "$ep_base/v1/rerank$ep_query" "$payload_file" >"$resp_file" 2>/dev/null || true
   fi
 
   if [[ ! -s "$resp_file" ]]; then

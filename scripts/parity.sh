@@ -17,8 +17,6 @@
 #
 # Exit 0, "native N, script M" and "PASS <n> cases"; or exit 1 at the first difference
 # with a diff.
-# The fewest native cases a run may have. Measured at 01b4554. Raise it when native cases are added.
-NATIVE_FLOOR=200
 set -u
 (( $# == 2 )) || { echo "usage: $0 BASE NEW" >&2; exit 64; }
 base=$(realpath "$1") new=$(realpath "$2")
@@ -147,6 +145,8 @@ done
 # Native renders. stderr is shown on a failure, not compared.
 cd "$repo" || exit 1
 git ls-files -z -- '*.md' '*.html' >"$T/files" || exit 1
+# The fewest native cases a run may have: 4 renders (md, text, html, blocks) for each file in the list.
+NATIVE_FLOOR=$(( 4 * $(tr -cd '\0' <"$T/files" | wc -c) ))
 while IFS= read -r -d '' f; do
   for to in md text html blocks; do
     "$base" -t "$to" "$f" 2>"$T/b.err" </dev/null | cat >"$T/b.out"; brc=${PIPESTATUS[0]}

@@ -4339,6 +4339,13 @@ _run $DUCKEYE -d -t csv -c file_path -Q code "$MF/a.md" "$MF/b.md"
 _run bash -c "cd '$MF' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path -Q code '*.md'"
 [[ $_rc == 0 && $_out == *a.md* && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #121: -d -Q over a quoted glob has file_path'; } ||
   { fail=$((fail+1)); printf '  FAIL #121: -d -Q over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:120}"; }
+# #139: -d -t json over several FILEs, mixed formats too, is one JSON array holding every row.
+printf '<h1>C</h1><p>hi</p>' >"$MF/c.html"
+_run $DUCKEYE -d -t json "$MF/a.md" "$MF/b.md" "$MF/c.html"
+_n=$(printf '%s' "$_out" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))' 2>/dev/null)
+_w=$(for _f in a.md b.md c.html; do $DUCKEYE -d -t jsonl "$MF/$_f"; done | grep -c .)
+[[ $_rc == 0 && -n $_n && $_n == "$_w" && $_n -gt 3 ]] && { pass=$((pass+1)); echo '  ok   #139: -d -t json over mixed FILEs is one JSON array with every row'; } ||
+  { fail=$((fail+1)); printf '  FAIL #139: -d -t json over mixed FILEs (rc %s, rows %q of %q, err %q)\n' "$_rc" "$_n" "$_w" "${_err:0:120}"; }
 # #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"

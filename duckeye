@@ -2286,6 +2286,10 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
   _hdr=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
     [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == csv || ${keep[_j+1]} == tsv ]] && _hdr=1
   done
+  # json prints one array per run: the runs are joined into one array, "[" first, "," between, "]" last (#139).
+  _jsn=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
+    [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == json ]] && _jsn=1
+  done
   _first=1; many_fail=; _ef=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX")
   # -E and -x over several FILEs: each FILE's rows are read as JSONL (it keeps every column
   # of every table) and held until the last FILE is read. They are then written as ONE table
@@ -2298,6 +2302,11 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
     fi
     if [[ -n $_tab ]]; then
       DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" -t jsonl "$_a" 2>"$_ef" >>"$_acc"; _r=$?
+    elif [[ -n $_jsn && -z $_tab ]]; then
+      _o=$(DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"); _r=$?
+      if [[ $_o == \[*\] && $_o != '[]' ]]; then
+        printf '%s' "${_jfirst:-[}"; _jfirst=$',\n'; _o=${_o#\[}; printf '%s' "${_o%\]}"
+      fi
     elif [[ -n $_hdr && -z $_first ]]; then
       DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef" | tail -n +2; _r=${PIPESTATUS[0]}
     else
@@ -2330,6 +2339,7 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
         { many_fail=1; }
     fi
   fi
+  [[ -n $_jsn ]] && { [[ -n ${_jfirst:-} ]] && printf ']\n' || printf '[]\n'; }
   rm -f "$_ef" "${_acc:-}"
   [[ -n $many_fail ]] && many_rc=70
   exit "$many_rc"

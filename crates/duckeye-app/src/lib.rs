@@ -330,7 +330,7 @@ fn with_conn<T>(state: &AppState, f: impl FnOnce(&duckdb::Connection) -> Result<
     let mut guard = state.conn.lock().unwrap();
     if guard.is_none() {
         // The cache only: every file DuckDB reads is a copy there. No cache: SQL reads no file.
-        let allowed: Vec<String> = state.cache().ok().map(|d| copy_folders(&d)).unwrap_or_default();
+        let allowed = allowed_folders(state);
         *guard = Some(engine::open(state.ca_file.lock().unwrap().as_deref(), &allowed)?);
     }
     f(guard.as_ref().unwrap())
@@ -463,20 +463,27 @@ struct Classed { name: &'static str, html: Option<String>, errors: Vec<String>, 
 /// Class views (design 9): a code tree or a log as blocks, in the View format. Source, Lines of an
 /// unread log and every other format keep the lines. None when the file has no class (no grammar for
 /// its language, or text duck_hunt does not read as a log).
-fn class_view(state: &AppState, path: &PathBuf, text: &str, language: &str, family: Family, summary: &str, ch: &Choice) -> Option<Classed> {
+/// An engine read for a class view: a lock refusal is the Err, any other failure (the engine will
+/// not open, no grammar, no rows) stays None.
+fn engine_call<T>(state: &AppState, f: impl FnOnce(&duckdb::Connection) -> Result<Option<T>, String>) -> Result<Option<T>, String> {
+    with_conn(state, |c| Ok(f(c))).unwrap_or(Ok(None))
+}
+
+/// A lock refusal is an Err, not an empty view (#78).
+fn class_view(state: &AppState, path: &PathBuf, text: &str, language: &str, family: Family, summary: &str, ch: &Choice) -> Result<Option<Classed>, String> {
     use duckeye_core::classes::{ast_html, error_anchors_shown, log_full_html_shown, log_html_shown, severity_counts, Shown, Variant, CLASS_CSS};
     let p = path.display().to_string();
     let styled = |body: String| Some(format!("<style>{CLASS_CSS}</style>{body}"));
     if family == Family::Code {
-        let defs = with_conn(state, |c| Ok(engine::definitions(c, &p, language))).ok().flatten()?;
+        let Some(defs) = engine_call(state, |c| engine::definitions(c, &p, language))? else { return Ok(None) };
         let variant = match ch.code_variant { "full" => Some(Variant::Full), "outline" => Some(Variant::Outline), "source" => None, _ => Some(Variant::Reader) };
         let view = ch.code_output == (Output::Html, false);
         let html = variant.filter(|_| view).and_then(|v| styled(ast_html(text, &defs, v)));
-        return Some(Classed { name: "ast", html, errors: vec![], severities: None });
+        return Ok(Some(Classed { name: "ast", html, errors: vec![], severities: None }));
     }
-    if !log_guess_ok(text, ch) { return None; }
-    log_guess(state, path)?;
-    let events = with_conn(state, |c| Ok(engine::events(c, &p))).ok().flatten()?;
+    if !log_guess_ok(text, ch) { return Ok(None); }
+    if log_guess(state, path).is_none() { return Ok(None); }
+    let Some(events) = engine_call(state, |c| engine::events(c, &p))? else { return Ok(None) };
     let off: Vec<&str> = ch.log_hide.split(',').collect();
     let shown = Shown { error: !off.contains(&"error"), warning: !off.contains(&"warning"), other: !off.contains(&"other") };
     let variant = match ch.log_variant { "errors" => Some(Variant::Errors), "timeline" => Some(Variant::Timeline), "lines" => None, _ => Some(Variant::Reader) };
@@ -487,7 +494,7 @@ fn class_view(state: &AppState, path: &PathBuf, text: &str, language: &str, fami
     let view = ch.log_output == (Output::Html, false);
     // The app bar's "next error" steps through the ids on screen.
     let errors = if view { error_anchors_shown(&events, shown) } else { vec![] };
-    Some(Classed { name: "log", html: if view { styled(body) } else { None }, errors, severities: Some(severity_counts(&events)) })
+    Ok(Some(Classed { name: "log", html: if view { styled(body) } else { None }, errors, severities: Some(severity_counts(&events)) }))
 }
 
 /// A code or log file as one duck_block of code (Format › Blocks).
@@ -559,7 +566,7 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
     let (family, language) = match opened {
         Opened::File { path, reader, base_url, title } if matches!(reader, Reader::Lines | Reader::Text) => {
             let language = if ch.as_log { "log" } else { language_for(title, base_url.as_deref()) };
-            let text = String::from_utf8_lossy(&std::fs::read(path).map_err(|e| e.to_string())?).into_owned();
+            let text = String::from_utf8_lossy(&read_locked(state, path)?).into_owned();
             (family_of(state, path, *reader, language, &text, ch.as_log, !ch.original), language)
         }
         _ => (None, ""),
@@ -576,7 +583,7 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
                 let text = if reader.is_binary() {
                     format!("A .{} file is binary ({bytes} bytes): choose duckeye (🦆) to read it.", reader.info().1)
                 } else {
-                    String::from_utf8_lossy(&std::fs::read(path).map_err(|e| e.to_string())?).into_owned()
+                    String::from_utf8_lossy(&read_locked(state, path)?).into_owned()
                 };
                 // Grey 🦆 is the source text, for every reader, HTML too (Teague, 2026-11-12: "Raw in
                 // no duck mode is still showing html"). The rendered page is white 🦆 (Source).
@@ -596,7 +603,7 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
     let mut toc = vec![];
     let css = &css(style, origin)?;
     let read_text = |path: &PathBuf| -> Result<String, String> {
-        Ok(String::from_utf8_lossy(&std::fs::read(path).map_err(|e| e.to_string())?).into_owned())
+        Ok(String::from_utf8_lossy(&read_locked(state, path)?).into_owned())
     };
     let mode_info = (mode_name(mode), modes.iter().map(|m| mode_name(*m)).collect::<Vec<_>>());
     if mode == Mode::Data {
@@ -701,7 +708,7 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
             let lines = summary.clone() + &duckeye_core::view::lines_html(&text);
             // #23: ☰ Contents lists the file's classes and functions; a tap goes to the line.
             toc = with_conn(state, |c| Ok(engine::code_toc(c, &path.display().to_string(), language))).unwrap_or_default();
-            let classed = class_view(state, path, &text, if family == Family::Log { "log" } else { language }, family, &summary, ch);
+            let classed = class_view(state, path, &text, if family == Family::Log { "log" } else { language }, family, &summary, ch)?;
             class_name = classed.as_ref().map(|c| c.name);
             severities = classed.as_ref().and_then(|c| c.severities);
             error_anchors = classed.as_ref().map(|c| c.errors.clone()).unwrap_or_default();
@@ -784,16 +791,18 @@ fn class_table(c: &duckdb::Connection, path: &PathBuf, reader: Reader, as_log: b
         let text = std::fs::read(path).ok()?;
         if !as_log && String::from_utf8_lossy(&text).lines().any(|l| l.len() > LOG_GUESS_MAX_LINE) { return None; }
         engine::log_summary(c, &p)?;
-        engine::events(c, &p).filter(|e| !e.is_empty())?;
+        engine::events(c, &p).ok().flatten().filter(|e| !e.is_empty())?;
         duckeye_core::classes::events_sql()
     } else {
-        engine::definitions(c, &p, language).filter(|d| !d.is_empty())?;
+        engine::definitions(c, &p, language).ok().flatten().filter(|d| !d.is_empty())?;
         duckeye_core::classes::definitions_sql(language)?
     };
     Some(format!("CREATE OR REPLACE TEMP TABLE duckeye_data AS {}", sql.replace('?', &data::lit(&p))))
 }
 
 fn ensure_loaded(state: &AppState, c: &duckdb::Connection, path: &PathBuf, reader: Reader, reading_on: bool, as_log: bool) -> Result<(), String> {
+    // class_table reads the file itself: check it first (#78).
+    check_read(path, Some(&allowed_folders(state)))?;
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     let key = (path.clone(), if as_log { "log" } else { reader_name(reader) }, reading_on, meta.len(), meta.modified().map_err(|e| e.to_string())?);
     let mut loaded = state.loaded.lock().unwrap();
@@ -824,7 +833,7 @@ fn attach_db(state: &AppState, path: &str, kind: source::DbKind, name: &str) -> 
     // are read BEFORE the open database is let go, so a damaged workbook leaves it as it was
     // (code review of 0c34c2b). A database must detach first: both use the alias duckeye_src.
     if kind == source::DbKind::Workbook {
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let bytes = read_locked(state, std::path::Path::new(path))?;
         let tables: Vec<source::Table> = source::xlsx_sheets(&bytes).map_err(|e| format!("{name}: {e}"))?
             .iter().map(|n| source::Table::sheet(path, n)).collect();
         detach_db(state)?;
@@ -1434,6 +1443,27 @@ pub fn dispatch(state: &AppState, cmd: &str, args: serde_json::Value) -> Result<
     }
 }
 
+/// #78: the engine lock covers DuckDB's reads, not the core's own. Every Rust-side read of a user
+/// path goes through here first, against the folders the engine is opened with. `None`: no lock.
+/// Returns the resolved path (`..` and symlinks followed): read that one, so the path cannot change
+/// between the check and the read.
+fn check_read(path: &std::path::Path, allowed: Option<&[String]>) -> Result<PathBuf, String> {
+    let Some(allowed) = allowed else { return Ok(path.to_path_buf()) };
+    let real = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
+    if allowed.iter().filter_map(|d| std::path::Path::new(d).canonicalize().ok()).any(|d| real.starts_with(d)) { return Ok(real); }
+    Err(format!("file lock: {} is outside the folders the app may read", path.display()))
+}
+
+/// The folders the engine is opened with (none without a cache: every file is refused).
+fn allowed_folders(state: &AppState) -> Vec<String> {
+    state.cache().ok().map(|d| copy_folders(&d)).unwrap_or_default()
+}
+
+/// A user path's bytes, read under the same lock as the engine's reads (#78).
+fn read_locked(state: &AppState, path: &std::path::Path) -> Result<Vec<u8>, String> {
+    std::fs::read(check_read(path, Some(&allowed_folders(state)))?).map_err(|e| e.to_string())
+}
+
 /// The folders SQL may use (#137): the ones the app puts copies in, not the cache root, where the
 /// WebView keeps its own HTTP cache. `spill` is first: DuckDB's spill folder goes inside it.
 /// Shared and fetched copies, SQL results, the self test page, and the browser view's pages and snapshots.
@@ -1933,5 +1963,55 @@ mod selftest_hash {
         let t = self_test(&state).unwrap();
         assert!(t.matches, "self-test DIFFERS FROM NATIVE on {version}: got {}, expected {}", t.sha256, t.expected);
         std::fs::remove_dir_all(&cache).ok();
+    }
+}
+
+#[cfg(test)]
+mod lock_reads {
+    use super::*;
+
+    /// A cache with one allowed folder and a canary outside it (#78).
+    fn setup(tag: &str) -> (PathBuf, Vec<String>) {
+        let root = std::env::temp_dir().join(format!("duckeye-lockreads-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(root.join("shared/in.py"), "x = 1\n").unwrap();
+        std::fs::write(root.join("outside/out.py"), "CANARY = 1\n").unwrap();
+        let allowed = vec![root.join("shared").display().to_string()];
+        (root, allowed)
+    }
+
+    #[test] fn a_path_inside_an_allowed_folder_reads() {
+        let (root, allowed) = setup("in");
+        assert!(check_read(&root.join("shared/in.py"), Some(&allowed)).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test] fn a_path_outside_every_allowed_folder_is_an_error() {
+        let (root, allowed) = setup("out");
+        let e = check_read(&root.join("outside/out.py"), Some(&allowed)).unwrap_err();
+        assert!(e.contains("outside"), "{e}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test] fn dot_dot_cannot_leave_an_allowed_folder() {
+        let (root, allowed) = setup("dots");
+        assert!(check_read(&root.join("shared/../outside/out.py"), Some(&allowed)).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test] fn a_symlink_cannot_leave_an_allowed_folder() {
+        let (root, allowed) = setup("link");
+        std::os::unix::fs::symlink(root.join("outside/out.py"), root.join("shared/link.py")).unwrap();
+        assert!(check_read(&root.join("shared/link.py"), Some(&allowed)).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test] fn only_the_lock_refusal_is_an_error() {
+        assert!(engine::is_refusal("Permission Error: Cannot access file \"/x\" - file system operations are disabled by configuration"));
+        assert!(engine::is_refusal("Invalid Input Error: Cannot change configuration option while the configuration is locked"));
+        assert!(!engine::is_refusal("Binder Error: no such function read_ast"));
+    }
+    #[test] fn with_the_lock_off_any_path_reads() {
+        let (root, _) = setup("off");
+        assert!(check_read(&root.join("outside/out.py"), None).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

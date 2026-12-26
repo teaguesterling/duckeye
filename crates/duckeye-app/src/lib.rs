@@ -517,12 +517,16 @@ fn show_front_matter(html: &str) -> String {
 /// A copy of `path` named for reader `r`, when its name is not already (#99): fetch names a copy after
 /// the reader chosen then (`page-1.html`), and a reader picks its input by name (duckdb_markdown takes
 /// only .md). The copy sits beside it, in the cache, and goes with the next open's pruning.
-fn named_for(path: &PathBuf, r: Reader) -> Result<PathBuf, String> {
+fn named_for(path: &PathBuf, r: Reader, allowed: Option<&[String]>) -> Result<PathBuf, String> {
     let ext = duckeye_core::reader::cache_ext(r, &path.display().to_string());
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     if name.to_ascii_lowercase().ends_with(&format!(".{ext}")) { return Ok(path.clone()); }
     let copy = path.with_file_name(format!("{name}.{ext}"));
-    std::fs::copy(path, &copy).map_err(|e| format!("could not read {name} as {ext}: {e}"))?;
+    // #78: the source is read and the copy is written, both under the lock. The copy's folder is
+    // checked, not the copy: it does not exist yet.
+    let source = check_read(path, allowed)?;
+    check_read(copy.parent().unwrap_or(std::path::Path::new(".")), allowed)?;
+    std::fs::copy(&source, &copy).map_err(|e| format!("could not read {name} as {ext}: {e}"))?;
     Ok(copy)
 }
 
@@ -543,7 +547,7 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
     let reparsed;
     let opened = match (opened, ch.parse_as) {
         (Opened::File { path, reader, base_url, title }, Some(r)) => {
-            let path = if r == *reader { path.clone() } else { named_for(path, r)? };
+            let path = if r == *reader { path.clone() } else { named_for(path, r, Some(&allowed_folders(state)))? };
             reparsed = Opened::File { path, reader: r, base_url: base_url.clone(), title: title.clone() };
             &reparsed
         }
@@ -552,7 +556,7 @@ fn build_on_this_thread(state: &AppState, opened: &Opened, ch: &Choice, t0: Inst
     let in_force = match opened { Opened::File { reader, .. } => *reader, Opened::Text { .. } => Reader::Text };
     // A docx, odt or epub is a zip: refuse one whose parts unpack past MAX_BYTES before panduck
     // reads it (security review, 2026-11-12; a 1 GB bomb took panduck to 2.1 GB, measured).
-    if let Opened::File { path, reader, .. } = opened { duckeye_core::reader::check_archive(*reader, &path.display().to_string())?; }
+    if let Opened::File { path, reader, .. } = opened { check_archive_locked(*reader, path, Some(&allowed_folders(state)))?; }
     let bytes = match opened { Opened::File { path, .. } => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0), Opened::Text { text, .. } => text.len() as u64 };
     let about = |rows: Option<u64>, matching: Option<u64>, columns: Option<u64>, column_names: Vec<String>, column_types: Vec<String>| About {
         parsed_as: if ch.as_log { "log" } else { reader_name(in_force) }, detected: reader_name(detected), parser: parser_of(in_force), bytes,
@@ -820,7 +824,7 @@ fn ensure_loaded(state: &AppState, c: &duckdb::Connection, path: &PathBuf, reade
 /// A table share (history, Recent) attaches the database copy it points at.
 fn attach_table_share(state: &AppState, path: &str, name: &str) -> Result<Db, String> {
     open_saved_copy(path, name)?;   // a copy the cap or the pruning removed says "gone:" (#143 review F1)
-    let kind = std::fs::File::open(path).ok().and_then(|mut f| { let mut h = [0u8; 16]; let n = std::io::Read::read(&mut f, &mut h).ok()?; source::sniff(&h[..n]) })
+    let kind = sniff_locked(path, Some(&allowed_folders(state)))?
         .or_else(|| source::by_name(None, Some(name))).ok_or("this file is not a database")?;
     attach_db(state, path, kind, name)
 }
@@ -1104,7 +1108,7 @@ pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String
         // #63: a document's table that is not the current source (Recent, after a restart): the
         // document is read again from its saved copy, listed, and then the table picked.
         ShareIn::Table { path, name, table, .. } if source::by_name(None, Some(name)).is_none()
-            && std::fs::File::open(path).ok().and_then(|mut f| { let mut h = [0u8; 16]; let n = std::io::Read::read(&mut f, &mut h).ok()?; source::sniff(&h[..n]) }).is_none() => {
+            && sniff_locked(path, Some(&allowed_folders(&st))).map_or(true, |k| k.is_none()) => {
             // A web page's saved copy is gone after a restart, and its name has no suffix: open the
             // page again (final review, finding 6).
             // By the copy's own name, not the page's host (Teague, 2026-11-18: www.wikipedia.org was Org).
@@ -1452,6 +1456,19 @@ fn check_read(path: &std::path::Path, allowed: Option<&[String]>) -> Result<Path
     let real = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
     if allowed.iter().filter_map(|d| std::path::Path::new(d).canonicalize().ok()).any(|d| real.starts_with(d)) { return Ok(real); }
     Err(format!("file lock: {} is outside the folders the app may read", path.display()))
+}
+
+/// The core's whole-file archive read (docx, odt, epub), after the lock check (#78).
+fn check_archive_locked(reader: Reader, path: &std::path::Path, allowed: Option<&[String]>) -> Result<(), String> {
+    if !matches!(reader, Reader::Docx | Reader::Odt | Reader::Epub) { return Ok(()); }
+    let real = check_read(path, allowed)?;
+    duckeye_core::reader::check_archive(reader, &real.display().to_string())
+}
+
+/// The 16-byte header sniff for a database file, after the lock check (#78). A refusal is an error.
+fn sniff_locked(path: &str, allowed: Option<&[String]>) -> Result<Option<source::DbKind>, String> {
+    let real = check_read(std::path::Path::new(path), allowed)?;
+    Ok(std::fs::File::open(real).ok().and_then(|mut f| { let mut h = [0u8; 16]; let n = std::io::Read::read(&mut f, &mut h).ok()?; source::sniff(&h[..n]) }))
 }
 
 /// The folders the engine is opened with (none without a cache: every file is refused).
@@ -2008,6 +2025,50 @@ mod lock_reads {
         assert!(engine::is_refusal("Permission Error: Cannot access file \"/x\" - file system operations are disabled by configuration"));
         assert!(engine::is_refusal("Invalid Input Error: Cannot change configuration option while the configuration is locked"));
         assert!(!engine::is_refusal("Binder Error: no such function read_ast"));
+    }
+    #[test] fn named_for_refuses_a_path_outside_and_makes_no_copy() {
+        let (root, allowed) = setup("named-out");
+        let src = root.join("outside/out.py");
+        let e = named_for(&src, Reader::Markdown, Some(&allowed)).unwrap_err();
+        assert!(e.contains("outside"), "{e}");
+        let left: Vec<_> = std::fs::read_dir(root.join("outside")).unwrap().map(|f| f.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 1, "a sibling copy was made: {left:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test] fn named_for_refuses_a_copy_target_outside_the_folders() {
+        let (root, allowed) = setup("named-link");
+        // The source resolves inside; its link sits outside, so the copy would land outside.
+        std::os::unix::fs::symlink(root.join("shared/in.py"), root.join("outside/link.py")).unwrap();
+        assert!(named_for(&root.join("outside/link.py"), Reader::Markdown, Some(&allowed)).is_err());
+        assert!(!root.join("outside/link.py.md").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test] fn named_for_copies_inside_an_allowed_folder() {
+        let (root, allowed) = setup("named-in");
+        let copy = named_for(&root.join("shared/in.py"), Reader::Markdown, Some(&allowed)).unwrap();
+        assert!(copy.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test] fn the_archive_read_is_refused_outside_the_folders() {
+        let (root, allowed) = setup("zip-out");
+        let p = root.join("outside/x.docx");
+        std::fs::write(&p, "not a zip").unwrap();
+        let e = check_archive_locked(Reader::Docx, &p, Some(&allowed)).unwrap_err();
+        assert!(e.contains("outside"), "{e}");
+        // Inside, the read happens (and fails on the bad zip, not on the lock).
+        std::fs::write(root.join("shared/y.docx"), "not a zip").unwrap();
+        let e = check_archive_locked(Reader::Docx, &root.join("shared/y.docx"), Some(&allowed)).err().unwrap_or_default();
+        assert!(!e.contains("file lock"), "{e}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test] fn the_header_sniff_is_refused_outside_the_folders() {
+        let (root, allowed) = setup("sniff");
+        let out = root.join("outside/out.py");
+        let e = sniff_locked(&out.display().to_string(), Some(&allowed)).unwrap_err();
+        assert!(e.contains("outside"), "{e}");
+        std::fs::write(root.join("shared/db"), b"SQLite format 3\0").unwrap();
+        assert!(matches!(sniff_locked(&root.join("shared/db").display().to_string(), Some(&allowed)), Ok(Some(source::DbKind::Sqlite))));
+        std::fs::remove_dir_all(&root).unwrap();
     }
     #[test] fn with_the_lock_off_any_path_reads() {
         let (root, _) = setup("off");

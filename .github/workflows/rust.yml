@@ -125,3 +125,5 @@ jobs:
           grep -q 'test result: ok. 4 passed' /tmp/dispatch-tests.txt
           cargo test -p duckeye-app --lib -- front_matter:: | tee /tmp/frontmatter-test.txt
           grep -q 'test result: ok. 1 passed' /tmp/frontmatter-test.txt
+          cargo test -p duckeye-app --lib -- lock_reads:: | tee /tmp/lockreads-test.txt
+          grep -q 'test result: ok. 11 passed' /tmp/lockreads-test.txt

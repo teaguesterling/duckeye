@@ -182,8 +182,8 @@ $ duckeye -f data:json events.json          # the same as -d -f json
 `ast:LANG` is duckeye's own sitting_duck route and needs no panduck. `log` reads
 through duck_hunt, with no panduck call. `duckeye --init` and `duckeye --update`
 install duck_hunt; without it `-f log` exits 2. `transcript` needs no panduck: duckeye
-calls quackie_stack directly. quackie_stack is not on the community registry, so build
-it from its repository and install it by hand.
+calls quackie_stack directly. quackie_stack is on the community registry, but duckeye does not install it:
+run `INSTALL quackie_stack FROM community`.
 `-Q` works on `ast` and `log`, not yet on `transcript`. On a log it selects `tool`, `file` and
 `event` nodes (`-Q 'event[level=error]'`); see [docs/formats.md](docs/formats.md#-q-on-a-log).
 An unknown family exits 64 and lists the five.

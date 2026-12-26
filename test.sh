@@ -3730,7 +3730,7 @@ dies_with '-F -x applies the selection first'      '2 blocks matched' env DUCKEY
 dh_on=
 duckdb -c 'LOAD duck_hunt;' >/dev/null 2>&1 && dh_on=1
 families() { if [[ -n $dh_on ]]; then "$@"; else skipping "$2" "needs duck_hunt (community repository)"; fi; }
-# quackie_stack is not on the community repository; a run that installs a local build
+# quackie_stack is on the community repository, but --init does not install it; a run that installs it
 # reads transcripts (case 9) and cannot check the refusal for its absence (case 7).
 qs_on=
 duckdb -c 'LOAD quackie_stack;' >/dev/null 2>&1 && qs_on=1
@@ -3821,10 +3821,10 @@ refuses64 '-Q with transcript is refused'            '-Q is for ast' $DUCKEYE -Q
 # 6 and 7 (a .log with no -f; -f log on a panduck without families) are gone with the
 #    probe: -f log no longer asks panduck, and case 11 checks the missing piece.
 #    transcript reads quackie_stack directly (decision b5194cf9), so the refusal is
-#    duckeye's own, needs no panduck families, and does not send the user to the
-#    community repository, which does not serve quackie_stack.
+#    duckeye's own, needs no panduck families, and tells the user to INSTALL quackie_stack
+#    FROM community.
 no_quackie exits_with 'transcript without quackie_stack says what is missing' 2 \
-  'needs quackie_stack, which is not installed (the community repository does not serve it)' \
+  'needs quackie_stack, which is not installed (INSTALL quackie_stack FROM community)' \
   $DUCKEYE -f transcript:claude-code "$TMP/session.jsonl"
 
 # 8. The log VIEWS. A reader of a build log needs WHICH error and WHERE in every format,
@@ -3926,8 +3926,8 @@ exact 'log events sit under their tool or file, with level and source' \
   $'2|error|build\n3|info|make' \
   logq "SELECT level, attributes['level'], attributes['source'] FROM n WHERE element_type = 'event' ORDER BY element_order"
 # 9. A transcript turn says WHO speaks, and a tool call reads as a tool call, not as one
-#    more heading among the agent's own. Needs quackie_stack, which the community
-#    repository does not serve (case 7), so these skip, by name, without it. Red at
+#    more heading among the agent's own. Needs quackie_stack, which --init does not
+#    install (case 7), so these skip, by name, without it. Red at
 #    8bd4bf4 with quackie_stack installed.
 cat >"$TMP/tool.jsonl" <<'EOF'
 {"type":"user","message":{"role":"user","content":"list the files"},"sessionId":"s1","uuid":"u1","timestamp":"2026-12-04T00:00:00Z"}
@@ -3937,7 +3937,7 @@ cat >"$TMP/tool.jsonl" <<'EOF'
 EOF
 # transcript reads quackie_stack directly, not through panduck (case 7), so only
 # quackie_stack gates these.
-transcripts() { if [[ -n $qs_on ]]; then "$@"; else skipping "$2" "needs quackie_stack (it is not on the community repository)"; fi; }
+transcripts() { if [[ -n $qs_on ]]; then "$@"; else skipping "$2" "needs quackie_stack (INSTALL quackie_stack FROM community)"; fi; }
 transcripts has 'transcript: the user turn is labelled'  '[user]'$'\n\n''list the files' $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: the agent turn is labelled' '[agent]'$'\n\n''Looking now.'  $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: a tool call is set apart'   'tool: Bash'                    $DUCKEYE -f transcript:claude-code "$TMP/tool.jsonl"

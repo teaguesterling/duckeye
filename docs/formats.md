@@ -90,8 +90,7 @@ It changes only the family to lower case, so a sub such as `log:regexp:^ERR` kee
 
 * `log` needs `duck_hunt`, which `duckeye --init` and `duckeye --update` install.
   It needs no panduck.
-* `transcript` needs no panduck. It needs `quackie_stack`. It is not on the community registry, so build it
-  from its repository.
+* `transcript` needs no panduck. It needs `quackie_stack`. Install it with `INSTALL quackie_stack FROM community`.
 
 ```console
 $ duckeye -f ast:py service.py

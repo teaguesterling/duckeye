@@ -15,8 +15,8 @@
 * **`-f log`** needs `duck_hunt`, which `duckeye --init` and `duckeye --update` install.
   It needs no panduck. Without duck_hunt it exits 2 with a line that says to run
   `duckeye --update`.
-  `-f transcript` needs no panduck. It needs the `quackie_stack` extension. It is not on the community
-  registry, so build it from its repository.
+  `-f transcript` needs no panduck. It needs the `quackie_stack` extension. Install it with
+  `INSTALL quackie_stack FROM community`.
 * **Pandoc** is not needed. `.rst`, `.docx`, `.epub`, `.odt`, `.tex`, `.org`, `.ipynb`, `.rtf`, `.textile` and `.mediawiki` read through the `panduck` extension.
 
 ---
@@ -98,7 +98,8 @@ Running `duckeye --init` installs:
 
 `--init` prints one line for each extension. On DuckDB v2.0.1 the community registry has no
 `toml` build, so `--init` reports it as unavailable and `.toml` files do not read. `--init`
-also reports `quackie_stack` as not installed, because it is not on the community registry.
+also reports `quackie_stack` as not installed, because it does not install it. Run
+`INSTALL quackie_stack FROM community`.
 
 ```console
 $ duckeye --init
@@ -109,7 +110,7 @@ toml                 community  UNAVAILABLE for this DuckDB version — .toml wi
 duck_hunt            community  installed
 textplot             query_farm installed
 http_client          query_farm installed
-quackie_stack        -          not installed: not on the community registry; -f transcript needs it
+quackie_stack        -          not installed: INSTALL quackie_stack FROM community; -f transcript needs it
 …
 ```
 

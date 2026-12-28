@@ -436,7 +436,6 @@ if want T10; then
   check "T10 c: the old names still resolve" test -d "$MC/a.md.views/doc/sec"
   check "T10 c: the folder's own views are in .views" test -s "$MC/sub/.views/outline.tsv"
   # A real file X.views hides the views of X.
-  for m in "$MB" "$MC"; do unmount "$m" 2>/dev/null; done; MOUNTS=()
   echo real > "$L/a.md.views"
   MC2=$T/mntc2; mount_fs "$L" "$MC2" --layout c || true
   check "T10 c: a real a.md.views is the real file, not the views of a.md" test "$(cat "$MC2/a.md.views")" = real

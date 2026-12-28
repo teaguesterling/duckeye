@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# duckeyefs tests T1 to T9 (spec docs/dev/duckeyefs-v0.1.0.md, section 12).
+# duckeyefs tests T1 to T10 (spec docs/dev/duckeyefs-v0.1.0.md, section 12).
 #
 #   ./test.sh            run every test
 #   ./test.sh --bless    write tests/golden.tsv from this build (T1), then run
@@ -20,7 +20,7 @@ GOLDEN=$HERE/tests/golden.tsv
 BLESS=0
 WANT=()
 for a in "$@"; do
-  case $a in --bless) BLESS=1 ;; T*) WANT+=("$a") ;; *) echo "usage: $0 [--bless] [T1 ... T9]" >&2; exit 64 ;; esac
+  case $a in --bless) BLESS=1 ;; T*) WANT+=("$a") ;; *) echo "usage: $0 [--bless] [T1 ... T10]" >&2; exit 64 ;; esac
 done
 want() { [ ${#WANT[@]} -eq 0 ] && return 0; local w; for w in "${WANT[@]}"; do [ "$w" = "$1" ] && return 0; done; return 1; }
 
@@ -409,6 +409,40 @@ if want T9; then
   check "T9 unmount leaves the server running" bash -c "'$B' status | $GREP -q 'server: running'"
   check "T9 mount refuses two folders" bash -c "! '$B' mount '$F' '$F' 2>/dev/null"
   stop_server
+fi
+
+# ---------------------------------------------------------------------------------------
+if want T10; then
+  echo "T10 folder layouts b and c (#161)"
+  L=$T/lsrc; mkdir -p "$L/sub"
+  cp "$FX/a.md" "$L/a.md"; cp "$FX/a.md" "$L/sub/x.md"
+  # A source file named like layout b's own-folder entry, with a model by its pin.
+  printf '2026-12-01T10:00:00Z INFO server: started\n2026-12-01T10:00:05Z ERROR server: lost the database\n' > "$L/folder"
+  echo "folder log" > "$L/.duckeye-formats"
+  # Layout b.
+  MB=$T/mntb; mount_fs "$L" "$MB" --layout b || true
+  check "T10 b: a file's views are in _views/FILE, with plain names" test -s "$MB/_views/a.md/outline.tsv" -a -d "$MB/_views/a.md/document/sections"
+  check "T10 b: the old names still resolve" test -d "$MB/_views/a.md/doc/sec"
+  check "T10 b: no folder has an as/ entry listed" bash -c "! ls -a '$MB/_views/a.md' | $GREP -qx as"
+  check "T10 b: no .@ is listed" bash -c "! ls -a '$MB' | $GREP -qx '.@'"
+  check "T10 b: a folder without a clash has its own views in _views/folder" $GREP -q 'x\.md' "$MB/sub/_views/folder/outline.tsv"
+  check "T10 b #161: _views lists folder once" test "$(ls -a "$MB/_views" | $GREP -cx folder)" = 1
+  check "T10 b #161: a real file named folder keeps its views in _views/folder" test -d "$MB/_views/folder/levels" -a -d "$MB/_views/folder/log"
+  check "T10 b #161: the folder's own tables are at .@/.@ (fallback)" $GREP -q 'a\.md' "$MB/.@/.@/outline.tsv"
+  check "T10 b: .@ is not listed, and answers by name" bash -c "! ls -a '$MB/_views' | $GREP -qx '.@' && test -d '$MB/.@/a.md'"
+  # Layout c: the entry of FILE is FILE.views, the folder's is the hidden .views.
+  MC=$T/mntc; mount_fs "$L" "$MC" --layout c || true
+  check "T10 c: a file's views are in FILE.views, with plain names" test -s "$MC/a.md.views/outline.tsv" -a -d "$MC/a.md.views/document/sections"
+  check "T10 c: the old names still resolve" test -d "$MC/a.md.views/doc/sec"
+  check "T10 c: the folder's own views are in .views" test -s "$MC/sub/.views/outline.tsv"
+  # A real file X.views hides the views of X.
+  echo real > "$L/a.md.views"
+  MC2=$T/mntc2; mount_fs "$L" "$MC2" --layout c || true
+  check "T10 c: a real a.md.views is the real file, not the views of a.md" test "$(cat "$MC2/a.md.views")" = real
+  # Only a direct mount takes b or c.
+  for x in "serve --layout b" "link --layout b $L" "mount --layout c $L" "link --layout c $L"; do
+    check "T10 refuses: duckeyefs $x" bash -c "out=\$('$B' $x 2>&1); rc=\$?; [ \$rc != 0 ] && grep -q 'direct mount only' <<<\"\$out\""
+  done
 fi
 
 echo "passed $PASS, failed $FAIL, skipped $SKIP"

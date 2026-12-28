@@ -56,10 +56,10 @@ jobs:
       - name: FUSE is available
         run: ls -l /dev/fuse && command -v fusermount3
 
-      - name: test.sh T1 and T3
+      - name: test.sh T1, T3 and T10
         run: |
           set -o pipefail
-          prototypes/duckeyefs/test.sh T1 T3 | tee /tmp/duckeyefs-t1t3.txt
+          prototypes/duckeyefs/test.sh T1 T3 T10 | tee /tmp/duckeyefs-t1t3.txt
 
       # Not a pass: a run that passed no checks, or skipped any.
       - name: Count the checks

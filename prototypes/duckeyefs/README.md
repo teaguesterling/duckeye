@@ -774,3 +774,7 @@ For a direct mount only. `a` is the default: `DIR/.@/FILE/`. `b` uses `DIR/_view
 `_views/folder/`. `c` uses `DIR/FILE.views/`, with the folder's views in the hidden `DIR/.views/`. `b` and `c` use plain folder
 names (`sections/`, `functions/`, `query/`), do not list `as/`, and have a `README.md` in every folder. The entries are links,
 so `ls` and `tree` show them, and `rg --files`, `find` and `grep -r` do not enter them.
+
+In `b`, a real entry named `folder` wins that name, as a real `README.md` does: `_views/folder/` then holds the views of that file or
+folder, and the folder's own tables are at `.@/.@/`. `.@` answers by name in `b`, and is not listed. In `c`, a real file `X.views` hides the
+views of `X`, as a real `.@` does in `a`.

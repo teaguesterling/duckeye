@@ -2903,7 +2903,8 @@ impl Core {
             return None;
         }
         let entry = self.cfg.layout.entry();
-        if name == entry {
+        // Layout b also answers to `.@` (not listed), so layout a's paths work as a fallback (#161).
+        if name == entry || (self.cfg.layout == layout::Layout::B && name == DOT) {
             return Some(dir.to_path_buf());
         }
         let file = name.strip_suffix(entry).filter(|f| self.cfg.layout == layout::Layout::C && !f.starts_with('.'))?;
@@ -2915,6 +2916,16 @@ impl Core {
     /// Whether a companion is a database's, whose `data/` holds its own names.
     fn is_db(&self, rel: &Path) -> bool {
         self.comps.get(rel).is_some_and(|c| c.attach.is_some())
+    }
+
+    /// Layout b: a real entry named like the folder's own companion (`folder`) wins the name, as
+    /// a real `README.md` does. The folder's own companion is then at `.@/.@/` (#161).
+    fn folder_shadowed(&self, dir: &Path) -> bool {
+        let c = dir.join(self.cfg.layout.folder());
+        self.cfg.layout == layout::Layout::B
+            && fs::symlink_metadata(self.abs(&c)).is_ok()
+            && self.has_comp(&c)
+            && (!self.abs(&c).is_dir() || (self.real_dir(&c) && self.dot_here(&c)))
     }
 
     /// The target of the link `p` at a companion's top, in the layout's names.
@@ -3480,7 +3491,11 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 // same node as `SUB/.@/`. Real names never start with `.`, so they never clash
                 // with `.@` or `.duckeye`.
                 let c = dir.join(name);
-                if name == self.cfg.layout.folder() {
+                if name == self.cfg.layout.folder() && !self.folder_shadowed(&dir) {
+                    Node::View(dir, String::new())
+                } else if self.cfg.layout == layout::Layout::B && name == DOT {
+                    // The fallback: `.@/.@/` is the folder's own companion, as in layout a, even
+                    // when a real file named `folder` wins that name.
                     Node::View(dir, String::new())
                 } else if name == ".duckeye" && self.cfg.bin {
                     Node::Meta(dir, String::new())
@@ -3657,7 +3672,9 @@ This companion is the `.@/` inside the folder's own `.@/`. The folder's files an
                 let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
                 names.sort();
                 // The folder's own companion, listed for `ls -a`; nothing is built to list it.
-                entries.push((Node::View(dir.clone(), String::new()), FileType::Directory, self.cfg.layout.folder().into()));
+                if !self.folder_shadowed(dir) {
+                    entries.push((Node::View(dir.clone(), String::new()), FileType::Directory, self.cfg.layout.folder().into()));
+                }
                 if self.cfg.layout == layout::Layout::B && !names.iter().any(|n| n == "README.md") {
                     entries.push((Node::Meta(dir.clone(), "README.md".into()), FileType::RegularFile, "README.md".into()));
                 }

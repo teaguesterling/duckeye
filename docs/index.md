@@ -24,7 +24,7 @@ duckeye data.parquet                # Data files default to raw table mode!
 der app.js                          # der forces raw AST table mode
 duckeye -z data.parquet              # Fast DuckDB SUMMARIZE
 duckeye -Z data.parquet              # Smart profiler with sparklines & category frequencies
-duckeye -d -Q ".call#eval" app.js    # Query AST call sites with line numbers & peek text
+duckeye -d -Q ".call#eval" app.js    # Query AST call sites: file, name, type, line range (-c '*' for all columns)
 
 # Offline ZIM archives (Wikipedia, Stack Exchange, etc.)
 duckeye -s "photosynthesis" wikipedia.zim -l 5

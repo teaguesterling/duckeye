@@ -213,7 +213,7 @@ fn full_marks_event_lines_and_folds_quiet_runs() {
     assert!(h.contains("… 6 lines"), "the six quiet lines fold: {h}");
     let at = h.find("quiet line 5").unwrap();
     assert_eq!(depth_at(&h, at), 1, "folded lines sit in a <details>: {h}");
-    assert!(h.contains("<span class=\"ln\">5</span>quiet line 5"), "folded lines keep their numbers: {h}");
+    assert!(h.contains("<span class=\"ln\" id=\"L5\">5</span>quiet line 5"), "folded lines keep their numbers: {h}");
     assert_eq!(depth_at(&h, h.find("src/a.c:9").unwrap()), 0, "an event line is never folded: {h}");
     assert!(h.contains("&lt;bad&gt;") && !h.contains("<bad>") && !h.contains("<script"), "escaped, no script: {h}");
 }

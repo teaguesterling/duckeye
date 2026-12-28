@@ -2109,7 +2109,7 @@ else:
     print("up", flush=True)
     s.serve_forever()
 PYEOF
-_defsock=_defpid= _defino= _defbusy=
+_defsock= _defpid= _defino= _defbusy=
 inode() { ls -di "$1" 2>/dev/null | awk '{print $1}'; }
 # Stop the default-path stub (see below) and remove the socket only if it is still ours.
 defstop() {
@@ -2600,6 +2600,28 @@ _kQ 'a ?query does not make the host local' 'x.invalid (http://' '*.home.arpa' '
 _kQ 'a bare ?query does not make the host local' 'x.invalid (http://' '*.home.arpa' 'http://x.invalid?nas.home.arpa'
 kg 'R1b: unset, a ?query with no path leaves the host name clean' keywarn 'other.invalid (http://' 'POST /' \
     DUCKEYE_LLM_KEY=$_k DUCKEYE_LLM_ENDPOINT='http://other.invalid?q=1' "${_kgF[@]}"
+# #56: the API path goes before the ?query; a #fragment is dropped (curl drops it too); the
+# query stays after the path. exactreq asserts the whole first request line, not a prefix.
+exactreq() { local n=$1 want=$2 got; shift 2; : >"$TMP/kg.log"; _run "${_kg_env[@]}" "$@"; got=$(head -n 1 "$TMP/kg.log")
+  if [[ $got == "$want auth=none host=other.invalid" ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (want %q, got %q)\n' "$n" "$want" "$got"; fi; }
+_eF() { kg "#56: -F $1" exactreq "$2" DUCKEYE_LLM_ENDPOINT="$1" "${_kgF[@]}"; }
+_eR() { kg "#56: -R $1" exactreq "$2" DUCKEYE_RERANK_ENDPOINT="$1" "${_kgR[@]}"; }
+_eF 'http://other.invalid' 'POST /api/generate'
+_eF 'http://other.invalid/' 'POST //api/generate'
+_eF 'http://other.invalid?a=1' 'POST /api/generate?a=1'
+_eF 'http://other.invalid#f' 'POST /api/generate'
+_eF 'http://other.invalid?a=1#f' 'POST /api/generate?a=1'
+_eF 'http://other.invalid?next=/v1' 'POST /api/generate?next=/v1'
+_eF 'http://other.invalid/v1' 'POST /v1/chat/completions'
+_eF 'http://other.invalid/v1?a=1' 'POST /v1/chat/completions?a=1'
+_eF 'http://other.invalid/v1/?a=1#f' 'POST /v1/chat/completions?a=1'
+_eR 'http://other.invalid' 'POST /v1/rerank'
+_eR 'http://other.invalid?a=1' 'POST /v1/rerank?a=1'
+_eR 'http://other.invalid?a=1#f' 'POST /v1/rerank?a=1'
+_eR 'http://other.invalid#f' 'POST /v1/rerank'
+_eR 'http://other.invalid/v1' 'POST /v1/embeddings'
+_eR 'http://other.invalid/v1?a=1' 'POST /v1/embeddings?a=1'
 # F1: a duckdb wrapper first on PATH logs the environment of every duckdb that duckeye
 # starts, then runs the real one. The requests still go to the TCP stub.
 mkdir -p "$TMP/keybin"
@@ -3698,7 +3720,7 @@ dies_with '-d -F on a data file is refused'        '-F finds document blocks or 
 dies_with '-F -x applies the selection first'      '2 blocks matched' env DUCKEYE_MOCK_ASTCSS='table' $DUCKEYE -F 'the tables' -x "$TMP/tbl.md"
 
 # --- -f families: ast:X, log[:X], transcript[:X], doc:X, data:X ---------------------
-# The design is chief-of-staff's panduck multiformat-readers-design.md, Layer 2 (round-2
+# The design is the panduck multiformat-readers families design, Layer 2 (round-2
 # names). Decision b5194cf9: the families leave panduck. log reads duck_hunt's
 # read_duck_hunt_log through duckeye's own macro, transcript reads quackie_stack's
 # read_session, so no case here depends on panduck_reader_families() and none skips
@@ -3708,7 +3730,7 @@ dies_with '-F -x applies the selection first'      '2 blocks matched' env DUCKEY
 dh_on=
 duckdb -c 'LOAD duck_hunt;' >/dev/null 2>&1 && dh_on=1
 families() { if [[ -n $dh_on ]]; then "$@"; else skipping "$2" "needs duck_hunt (community repository)"; fi; }
-# quackie_stack is not on the community repository; a run that installs a local build
+# quackie_stack is on the community repository, but --init does not install it; a run that installs it
 # reads transcripts (case 9) and cannot check the refusal for its absence (case 7).
 qs_on=
 duckdb -c 'LOAD quackie_stack;' >/dev/null 2>&1 && qs_on=1
@@ -3799,10 +3821,10 @@ refuses64 '-Q with transcript is refused'            '-Q is for ast' $DUCKEYE -Q
 # 6 and 7 (a .log with no -f; -f log on a panduck without families) are gone with the
 #    probe: -f log no longer asks panduck, and case 11 checks the missing piece.
 #    transcript reads quackie_stack directly (decision b5194cf9), so the refusal is
-#    duckeye's own, needs no panduck families, and does not send the user to the
-#    community repository, which does not serve quackie_stack.
+#    duckeye's own, needs no panduck families, and tells the user to INSTALL quackie_stack
+#    FROM community.
 no_quackie exits_with 'transcript without quackie_stack says what is missing' 2 \
-  'needs quackie_stack, which is not installed (the community repository does not serve it)' \
+  'needs quackie_stack, which is not installed (INSTALL quackie_stack FROM community)' \
   $DUCKEYE -f transcript:claude-code "$TMP/session.jsonl"
 
 # 8. The log VIEWS. A reader of a build log needs WHICH error and WHERE in every format,
@@ -3834,7 +3856,10 @@ families has     '-t md: the fact line'                      "$_fact" $DUCKEYE -
 # fact line shows. Panduck's auto guess (removed in panduck #228) would not print it.
 families has     'a bare .log with no -f uses duckeye'"'"'s log route' "$_fact" $DUCKEYE -t md "$TMP/build.log"
 families has     '-t md: a warning keeps its severity'       '**warning** `src/lib.rs:7:9` — unused variable' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
-families has     '-t md: the raw line under the fact'        '```text {log_line_start="2" log_line_end="3"}'$'\n''error[E0425]: cannot find value' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
+# Intent: the fact is followed by duck_hunt's own text, fenced with its source line range.
+# duck_hunt v1.15.0 (#93) makes cargo_build rows cover the whole diagnostic, to the next
+# blank line, so the range is 2-6 (it was 2-3 with v1.14.0 and earlier).
+families has     '-t md: the raw line under the fact'        '```text {log_line_start="2" log_line_end="6"}'$'\n''error[E0425]: cannot find value' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     '-t md: an event with no file stays under the tool' '# cargo {tool_name="cargo"}'$'\n' $DUCKEYE -t md -f log:cargo_build "$TMP/build.log"
 families has     'log view: severity, code and place'        'src/main.rs:3:13' $DUCKEYE -f log:cargo_build "$TMP/build.log"
 families has     'log -t text: severity, code and place'     'E0425' $DUCKEYE -t text -f log:cargo_build "$TMP/build.log"
@@ -3901,8 +3926,8 @@ exact 'log events sit under their tool or file, with level and source' \
   $'2|error|build\n3|info|make' \
   logq "SELECT level, attributes['level'], attributes['source'] FROM n WHERE element_type = 'event' ORDER BY element_order"
 # 9. A transcript turn says WHO speaks, and a tool call reads as a tool call, not as one
-#    more heading among the agent's own. Needs quackie_stack, which the community
-#    repository does not serve (case 7), so these skip, by name, without it. Red at
+#    more heading among the agent's own. Needs quackie_stack, which --init does not
+#    install (case 7), so these skip, by name, without it. Red at
 #    8bd4bf4 with quackie_stack installed.
 cat >"$TMP/tool.jsonl" <<'EOF'
 {"type":"user","message":{"role":"user","content":"list the files"},"sessionId":"s1","uuid":"u1","timestamp":"2026-12-04T00:00:00Z"}
@@ -3912,7 +3937,7 @@ cat >"$TMP/tool.jsonl" <<'EOF'
 EOF
 # transcript reads quackie_stack directly, not through panduck (case 7), so only
 # quackie_stack gates these.
-transcripts() { if [[ -n $qs_on ]]; then "$@"; else skipping "$2" "needs quackie_stack (it is not on the community repository)"; fi; }
+transcripts() { if [[ -n $qs_on ]]; then "$@"; else skipping "$2" "needs quackie_stack (INSTALL quackie_stack FROM community)"; fi; }
 transcripts has 'transcript: the user turn is labelled'  '[user]'$'\n\n''list the files' $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: the agent turn is labelled' '[agent]'$'\n\n''Looking now.'  $DUCKEYE -t text -f transcript:claude-code "$TMP/tool.jsonl"
 transcripts has 'transcript: a tool call is set apart'   'tool: Bash'                    $DUCKEYE -f transcript:claude-code "$TMP/tool.jsonl"
@@ -4250,6 +4275,319 @@ has 'many: --help head shows a file list' "duckeye -d a.md b.md"       bash -c "
 has 'many: --help head shows #name'       "heading#Intro"               bash -c "$DUCKEYE --help | head -40"
 # (d) --help says one piped row is one line.
 has 'many: --help says | wc -l counts rows' 'counts rows' bash -c "$DUCKEYE --help | head -40"
+
+# --help names the call selectors (#123): a function that calls NAME, with a file glob.
+has '--help names :calls'  ':calls(' bash -c "$DUCKEYE --help"
+has '--help names :has'    ':has(.call#' bash -c "$DUCKEYE --help"
+CG=$TMP/callglob; mkdir -p "$CG"
+printf 'package a\n\nfunc Run() {\n\tEmitEvent("a")\n}\n\nfunc EmitEvent(s string) {}\n' >"$CG/a.go"
+cp "$CG/a.go" "$CG/b.go"
+# The :calls example line in --help runs as printed, with its 'app/*.go' pointed at the fixtures.
+_ex=$(bash -c "$DUCKEYE --help" 2>/dev/null | grep -m1 -o "duckeye -d [^#]*:calls([A-Za-z]*)[^#]*app/[*]\.go'")
+_ex=${_ex/duckeye/${DUCKEYE/#.\//$PWD/}}; _ex=${_ex/app\//$CG/}
+same '--help :calls example runs on a glob and returns rows' 2 "bash -c \"$_ex\" | grep -c Run"
+
+# -d on documents has a section column (#124): the nearest heading above the row, at any
+# level; NULL above the first heading. A heading row carries its own title.
+SC=$TMP/sec; mkdir -p "$SC"
+printf '# A\n\n```sh\nrebuild(x)\n```\n\n## B\n\npara b\n' >"$SC/a.md"
+printf 'pre\n\n# Z\n\nzed\n\n## Y\n\n### X\n\ndeep\n\n## W\n\nback\n' >"$SC/b.md"
+same 'section: code and paragraph rows carry the heading above them' $'code,A\nparagraph,B' \
+    "$DUCKEYE -d -t csv -c element_type,section -w \"element_type IN ('code','paragraph')\" '$SC/a.md'  | tail -n +2 | tr -d '\\r'"
+same 'section: a row above the first heading is NULL' 1 \
+    "$DUCKEYE -d -t csv -c element_type -w 'section IS NULL' '$SC/b.md' | tail -n +2 | tr -d '\\r' | wc -l"
+same 'section: a row under an h3 inside an h2 gets the h3 text' 'deep,X' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'deep'\" '$SC/b.md' | tail -n +2 | tr -d '\\r'"
+same 'section: the next h2 after an h3 resets it' 'back,W' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'back'\" '$SC/b.md' | tail -n +2 | tr -d '\\r'"
+same 'section: a glob has section per file, beside file_path' $'a.md,B\nb.md,W' \
+    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/*.md' | tail -n +2 | tr -d '\\r' | sed 's#.*/##'"
+same 'section: a FILE list gives the same per-file sections' $'a.md,B\nb.md,W' \
+    "$DUCKEYE -d -t csv -c file_path,section -w \"content IN ('para b','back')\" '$SC/a.md' '$SC/b.md' | tail -n +2 | tr -d '\\r' | sed 's#.*/##'"
+
+# A heading with inline markup has an empty content in HTML; its text is in inline child
+# rows (#144). Section takes the children's text, as -T shows it. Markdown keeps the whole
+# title in the heading row, so it was never affected. An empty heading keeps today's value.
+printf '<h2>One</h2><pre><code class="language-python">f(1)</code></pre><h2>Two <em>b</em></h2><pre><code class="language-python">f(2)</code></pre>\n' >"$SC/i.html"
+printf '<h2>One</h2><p>p1</p><h2>A <em>b <strong>c</strong></em> <a href="x">d</a></h2><p>p2</p>\n' >"$SC/n.html"
+printf '# One\n\npa\n\n## Two *b* and **c**\n\npb\n' >"$SC/m.md"
+printf '<h2>One</h2><p>p1</p><h2></h2><p>p2</p>\n' >"$SC/e.html"
+same 'section: an html heading with inline markup gives its text' $'f(1),One\nf(2),Two b' \
+    "$DUCKEYE -d -t csv -c content,section -w \"element_type='code'\" '$SC/i.html' | tail -n +2 | tr -d '\\r'"
+same 'section: nested inline parts join in document order' 'p2,A b c d' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'p2'\" '$SC/n.html' | tail -n +2 | tr -d '\\r'"
+same 'section: a markdown heading with inline markup is whole already' 'pb,Two b and c' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'pb'\" '$SC/m.md' | tail -n +2 | tr -d '\\r'"
+same 'section: a heading with no text at all keeps the one above' 'p2,One' \
+    "$DUCKEYE -d -t csv -c content,section -w \"content = 'p2'\" '$SC/e.html' | tail -n +2 | tr -d '\\r'"
+
+# Many FILEs, read bugs #118-#122 (suite-usefulness findings on 91a99ca).
+MF=$TMP/mf; mkdir -p "$MF"
+printf '# One\n\nalpha\n\n```py\nx = 1\n```\n' >"$MF/a.md"
+printf '# Two\n\nbeta\n' >"$MF/b.md"
+printf '{"cells":[{"cell_type":"markdown","metadata":{},"source":["# Note\\n","gamma"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}' >"$MF/n.ipynb"
+printf "not a zip" >"$MF/bad.docx"
+# #118: a notebook in a FILE list keeps its rows, with file_path like the other formats.
+same '#118: a notebook in a FILE list has file_path, 2 distinct files' 2 \
+    "$DUCKEYE -d -t csv -c file_path '$MF/a.md' '$MF/n.ipynb' 2>/dev/null | tail -n +2 | sort -u | wc -l"
+_run $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/n.ipynb"
+[[ $_rc == 0 && -z $_err ]] && { pass=$((pass+1)); echo '  ok   #118: a notebook in a FILE list prints nothing on stderr'; } ||
+  { fail=$((fail+1)); printf '  FAIL #118: notebook in a list (rc %s, err %q)\n' "$_rc" "${_err:0:120}"; }
+# #118: a FILE that fails inside a read of many makes the run exit non-zero and is named.
+_run $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/bad.docx"
+[[ $_rc != 0 && $_err == *bad.docx* && $_out == *a.md* ]] && { pass=$((pass+1)); echo '  ok   #118: a FILE that fails in a list exits non-zero and is named'; } ||
+  { fail=$((fail+1)); printf '  FAIL #118: failing FILE in a list (rc %s, err %q)\n' "$_rc" "${_err:0:160}"; }
+# #119, #120: a quoted glob gives the same rows as the list the shell would make of it.
+mkdir -p "$MF/dx" "$MF/mix"
+if command -v pandoc >/dev/null; then
+  pandoc "$MF/a.md" -o "$MF/dx/x.docx" 2>/dev/null; pandoc "$MF/b.md" -o "$MF/dx/y.docx" 2>/dev/null
+  cp "$MF/dx/x.docx" "$MF/mix/x.docx"
+fi
+cp "$MF/a.md" "$MF/mix/a.md"; cp "$MF/n.ipynb" "$MF/mix/n.ipynb"
+# globeq NAME DIR GLOB: -d on the quoted GLOB and on the unquoted one print the same, non-empty rows.
+globeq() { local n=$1 d=$2 g=$3
+  _run bash -c "cd '$d' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path '$g'"; local q=$_out qe=$_err qr=$_rc
+  _run bash -c "cd '$d' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path $g"
+  if [[ $qr == 0 && -n $q && $q == "$_out" && $(wc -l <<<"$q") -gt 2 ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (quoted rc %s, err %q; list rc %s)\n' "$n" "$qr" "${qe:0:120}" "$_rc"; fi; }
+if [[ -f $MF/dx/x.docx ]]; then
+  globeq '#119: a quoted DOCX glob gives the rows of the list' "$MF/dx" '*.docx'
+  globeq '#120: a quoted glob with no extension gives the rows of the list' "$MF/mix" '*'
+else skipping '#119/#120: DOCX globs' 'needs pandoc'; fi
+# #121: -d -Q over many document FILEs keeps file_path (only a.md holds a code block).
+_run $DUCKEYE -d -t csv -c file_path -Q code "$MF/a.md" "$MF/b.md"
+[[ $_rc == 0 && $_out == *a.md* && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #121: -d -Q over a FILE list has file_path'; } ||
+  { fail=$((fail+1)); printf '  FAIL #121: -d -Q over a list (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:120}"; }
+_run bash -c "cd '$MF' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path -Q code '*.md'"
+[[ $_rc == 0 && $_out == *a.md* && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #121: -d -Q over a quoted glob has file_path'; } ||
+  { fail=$((fail+1)); printf '  FAIL #121: -d -Q over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:80}" "${_err:0:120}"; }
+# #139: -d -t json over several FILEs, mixed formats too, is one JSON array holding every row.
+printf '<h1>C</h1><p>hi</p>' >"$MF/c.html"
+_run $DUCKEYE -d -t json "$MF/a.md" "$MF/b.md" "$MF/c.html"
+_n=$(printf '%s' "$_out" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))' 2>/dev/null)
+_w=$(for _f in a.md b.md c.html; do $DUCKEYE -d -t jsonl "$MF/$_f"; done | grep -c .)
+[[ $_rc == 0 && -n $_n && $_n == "$_w" && $_n -gt 3 ]] && { pass=$((pass+1)); echo '  ok   #139: -d -t json over mixed FILEs is one JSON array with every row'; } ||
+  { fail=$((fail+1)); printf '  FAIL #139: -d -t json over mixed FILEs (rc %s, rows %q of %q, err %q)\n' "$_rc" "$_n" "$_w" "${_err:0:120}"; }
+# #122: -E over many FILEs puts file_path first.
+printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
+printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"
+_run $DUCKEYE -E table:1 -t csv "$MF/t1.md" "$MF/t2.md"
+[[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path,a,b* && $(tail -n +2 <<<"$_out" | cut -d, -f1 | sort -u | wc -l) == 2 && $(grep -c . <<<"$_out") == 3 ]] && { pass=$((pass+1)); echo '  ok   #122: -E over a FILE list has file_path first, one header, one row per file'; } ||
+  { fail=$((fail+1)); printf '  FAIL #122: -E over a list (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:120}"; }
+# #137: tables with other columns are joined by name, NULL where a FILE lacks a column (was: refused, exit 65).
+_run $DUCKEYE -E table:1 -t csv "$MF/t1.md" "$MF/t3.md"; _out=${_out//$'\r'/}
+[[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path,a,b,c && $(grep -c . <<<"$_out") == 3 && $_out == *t1.md,1,2,NULL* && $_out == *t3.md,5,NULL,6* ]] && { pass=$((pass+1)); echo '  ok   #137: -E over tables with other columns joins them by name (csv)'; } ||
+  { fail=$((fail+1)); printf '  FAIL #137: -E over unlike tables, csv (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:160}"; }
+for _t in tsv box md json; do
+  _run $DUCKEYE -E table:1 -t $_t "$MF/t1.md" "$MF/t3.md"
+  case $_t in json) _want='"b":null' _n=2 ;; *) _want=NULL _n=1 ;; esac
+  [[ $_rc == 0 && $_out == *"$_want"* && $_out == *t1.md* && $_out == *t3.md* && $(grep -o 'file_path' <<<"$_out" | wc -l) == $_n ]] && { pass=$((pass+1)); echo "  ok   #137: -E over tables with other columns is one table ($_t)"; } ||
+    { fail=$((fail+1)); printf '  FAIL #137: -E over unlike tables, %s (rc %s, out %q, err %q)\n' "$_t" "$_rc" "${_out:0:160}" "${_err:0:160}"; }
+done
+_run $DUCKEYE -x -t jsonl "$MF/t1.md" "$MF/t3.md"
+[[ $_rc == 0 && $(grep -c . <<<"$_out") == 2 ]] && { pass=$((pass+1)); echo '  ok   #137: -x over unlike tables, jsonl'; } ||
+  { fail=$((fail+1)); printf '  FAIL #137: -x over unlike tables, jsonl (rc %s, out %q)\n' "$_rc" "${_out:0:160}"; }
+# #140: a column that is a number in one FILE and text in another keeps each cell's own text (was: JSON-typed, "n/a" printed as """n/a""").
+printf '# T\n\n| id | v |\n|---|---|\n| 1 | 5 |\n' >"$MF/u1.md"; printf '# T\n\n| id | v |\n|---|---|\n| 2 | n/a |\n| 3 | 007 |\n' >"$MF/u2.md"
+for _t in csv tsv md box; do
+  _run $DUCKEYE -E table:1 -t $_t "$MF/u1.md" "$MF/u2.md"; _out=${_out//$'\r'/}
+  [[ $_rc == 0 && $_out == *n/a* && $_out == *007* && $_out != *'"n/a"'* && $_out != *'"007"'* ]] && { pass=$((pass+1)); echo "  ok   #140: -E over a column of mixed types keeps each cell as is ($_t)"; } ||
+    { fail=$((fail+1)); printf '  FAIL #140: -E over mixed-type column, %s (rc %s, out %q, err %q)\n' "$_t" "$_rc" "${_out:0:200}" "${_err:0:120}"; }
+done
+# #140: a column name with a quote survives the VARCHAR column list.
+printf '# T\n\n| it'"'"'s | v |\n|---|---|\n| 1 | 5 |\n' >"$MF/q1.md"; printf '# T\n\n| it'"'"'s | v |\n|---|---|\n| x | n/a |\n' >"$MF/q2.md"
+_run $DUCKEYE -E table:1 -t csv "$MF/q1.md" "$MF/q2.md"; _out=${_out//$'\r'/}
+[[ $_rc == 0 && $_out == *"it's"* && $_out == *x,n/a* ]] && { pass=$((pass+1)); echo '  ok   #140: -E over a column named with a quote'; } ||
+  { fail=$((fail+1)); printf '  FAIL #140: -E over a quoted column name (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:200}" "${_err:0:120}"; }
+no_leak '#122: -E on one FILE adds no file_path' 'file_path' $DUCKEYE -E table:1 -t csv "$MF/t1.md"
+
+# --- -Q from a code block into its code (#112, "Part of") ----------------------------
+# A descendant step from `code` continues into the block's code AST. Each grafted match is
+# one row (-d): a `code` block holding the matched node's text, with the language and the
+# node type as attributes. Not here: a context attribute (`code[language=bash] .call`)
+# waits for sitting_duck#117, and a transcript has no `code` row to graft (installed
+# quackie_stack 0.1.0: a Bash call is a list_item, role=definition), so -Q stays refused there.
+# nlines NAME WANT CMD... -- stdout has exactly WANT non-empty lines. Skips without sitting_duck.
+nlines() { local n=$1 want=$2 got; shift 2
+  if [[ " $unavailable " == *" sitting_duck "* ]]; then skipping "$n" 'sitting_duck unavailable'; return; fi
+  _run "$@"; got=$(printf '%s' "$_out" | grep -c .)
+  if (( got == want )); then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (want %s rows, got %s; rc %s; stderr %q)\n' "$n" "$want" "$got" "$_rc" "${_err:0:160}"; fi; }
+cat >"$TMP/graft.md" <<'EOF'
+# Doc
+
+```bash
+gh pr list
+ls
+gh issue view 1
+```
+
+```python
+def f():
+    return 1
+
+def g():
+    return 2
+```
+
+```rust
+fn h() {}
+```
+
+```bash
+ls
+gh api x
+```
+
+```nolang
+gh nothing
+```
+
+```
+gh plain
+```
+EOF
+nlines 'graft: code .call#gh finds every gh call in bash blocks' 3 $DUCKEYE -d -Q 'code .call#gh' "$TMP/graft.md"
+nlines 'graft: code .func finds functions in python and rust blocks' 3 $DUCKEYE -d -Q 'code .func' "$TMP/graft.md"
+gated sitting_duck has 'graft: a python function carries its language' '"language":"python"' $DUCKEYE -d -Q 'code .func' "$TMP/graft.md"
+gated sitting_duck has 'graft: a rust function carries its language' '"language":"rust"' $DUCKEYE -d -Q 'code .func' "$TMP/graft.md"
+# -d -Q on source code defaults to five columns; the full 28 are `-c '*'` away. A -c the
+# caller gives wins. Rows grafted from a markdown fence keep their own shape. Each case
+# reads the key list of the first JSON row, not a substring, so a dropped column is seen.
+_keys() { python3 -c 'import sys,json; print(",".join(json.loads(sys.stdin.readline()).keys()))'; }
+export -f _keys
+gated sitting_duck ok 'q-columns: -d -Q on code defaults to five columns' bash -c \
+  '[[ $("$@" | _keys) == file_path,name,type,start_line,end_line ]]' _ $DUCKEYE -d -Q '.func' "$TMP/test_code.py"
+gated sitting_duck ok "q-columns: -c '*' keeps every column (28)" bash -c \
+  '[[ $("$@" | _keys | tr , "\n" | wc -l) == 28 ]]' _ $DUCKEYE -d -Q '.func' -c '*' "$TMP/test_code.py"
+gated sitting_duck ok 'q-columns: a -c the caller gives wins' bash -c \
+  '[[ $("$@" | _keys) == name ]]' _ $DUCKEYE -d -Q '.func' -c name "$TMP/test_code.py"
+gated sitting_duck ok 'q-columns: -d -F on code defaults to five columns' bash -c \
+  '[[ $("$@" | _keys) == file_path,name,type,start_line,end_line ]]' _ env DUCKEYE_MOCK_ASTCSS='.func#execute' $DUCKEYE -d -F 'the execute method' "$TMP/test_code.py"
+gated sitting_duck has 'q-columns: a grafted markdown row keeps its own columns' 'element_order' $DUCKEYE -d -Q 'code .func' "$TMP/graft.md"
+nlines 'graft: two blocks with ls give two distinct matches' 2 $DUCKEYE -d -Q 'code .call#ls' "$TMP/graft.md"
+gated sitting_duck refuses1 'graft: a block with an unknown language matches nothing' $DUCKEYE -Q 'code .call#nothing' "$TMP/graft.md"
+gated sitting_duck refuses1 'graft: a block with no language matches nothing' $DUCKEYE -Q 'code .call#plain' "$TMP/graft.md"
+# A plain selector keeps its meaning: no step into code, the six blocks come out whole.
+nlines 'graft: -Q code alone still returns the blocks' 6 $DUCKEYE -d -Q 'code' "$TMP/graft.md"
+# #147: an attribute predicate on the code part of a `code ...` selector filters the grafted
+# rows as it does on a source file; before, any [...] dropped every grafted match.
+cat >"$TMP/graft147.md" <<'EOF2'
+---
+title: Pin Title
+---
+
+# Doc
+
+```python
+def alpha_load():
+    return 1
+
+def alpha_save():
+    return 2
+
+def beta_run():
+    return 3
+```
+EOF2
+nlines 'graft #147: code .func#NAME is one row'               1 $DUCKEYE -d -Q 'code .func#alpha_load' "$TMP/graft147.md"
+nlines 'graft #147: code .func[name=NAME] is one row'         1 $DUCKEYE -d -Q 'code .func[name=alpha_load]' "$TMP/graft147.md"
+nlines 'graft #147: code .func[name^=PREFIX] is both'         2 $DUCKEYE -d -Q 'code .func[name^=alpha]' "$TMP/graft147.md"
+nlines 'graft #147: code .func[name*=PART] is one row'        1 $DUCKEYE -d -Q 'code .func[name*=_sa]' "$TMP/graft147.md"
+nlines 'graft #147: code .func[name$=SUFFIX] is one row'      1 $DUCKEYE -d -Q 'code .func[name$=_run]' "$TMP/graft147.md"
+# A document-block predicate (no code part) is unchanged.
+has 'graft #147: a document-block predicate is unchanged' 'title: Pin Title' $DUCKEYE -Q 'metadata[role=frontmatter]' "$TMP/graft147.md"
+# #135 (fixture of #112): a document -Q -d row has a section column, and an untagged code
+# block (no language) grafts nothing and matches nothing, whatever its text: no guess of a
+# language, so no false match on other-language text that is valid python.
+cat >"$TMP/graft2.md" <<'EOF'
+lead
+
+# Top
+
+intro
+
+## Setup
+
+```python
+tagged_call(1)
+```
+
+```
+untagged_call(2)
+```
+
+```
+const v = wrong_call(3);
+```
+
+```
+if (x) { js_call(4); }
+```
+EOF
+sg() { local n=$1 want=$2; shift 2; gated sitting_duck same "$n" "$want" "$@"; }
+sg 'section: a plain -Q code row carries the heading above it' $'code,Setup\ncode,Setup\ncode,Setup\ncode,Setup' \
+    "$DUCKEYE -d -t csv -c element_type,section -Q 'code' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r'"
+sg 'section: a paragraph row carries its own heading' 'intro,Top' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r' | grep '^intro'"
+sg 'section: a row above the first heading is NULL under -Q' 'lead,NULL' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r' | grep '^lead'"
+sg 'section: a grafted row takes its block'"'"'s heading' 'tagged_call(1),Setup' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'code .call#tagged_call' '$TMP/graft2.md' | tail -n +2 | tr -d '\\r'"
+sg 'section: -Q on an html heading with inline markup gives its text' 'f(2),Two b' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'code .call#f' '$SC/i.html' | tail -n +2 | tr -d '\\r' | grep f.2"
+sg 'section: -Q, nested inline parts join in document order' 'p2,A b c d' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$SC/n.html' | tail -n +2 | tr -d '\\r' | grep '^p2'"
+sg 'section: -Q, a heading with no text at all gives an empty section (as before)' 'p2,' \
+    "$DUCKEYE -d -t csv -c content,section -Q 'paragraph' '$SC/e.html' | tail -n +2 | tr -d '\\r' | grep '^p2'"
+gated sitting_duck refuses1 'graft: an untagged block of valid python text grafts nothing (no guess)' $DUCKEYE -Q 'code .call#untagged_call' "$TMP/graft2.md"
+gated sitting_duck refuses1 'graft: an untagged block python cannot parse grafts nothing' $DUCKEYE -Q 'code .call#js_call' "$TMP/graft2.md"
+gated sitting_duck refuses1 'graft: an untagged JS block is not read as python (no false match)' $DUCKEYE -Q 'code .call#wrong_call' "$TMP/graft2.md"
+# -Q heading must not parse code. 150 python blocks of 80 functions each cost seconds to
+# parse; the heading query is timed against the code query on the same file, and the code
+# query must find all 12000 functions (so the comparison is not against an empty answer).
+# Measured with 40 functions: heading 4.0 s, code .func 10.7 s.
+python3 - "$TMP/many.md" <<'PY'
+import sys
+b = "\n".join("def f%d(x):\n    return x + %d\n" % (i, i) for i in range(80))
+open(sys.argv[1], "w").write("# T\n\n" + "\n".join("```python\n%s```\n" % b for _ in range(150)))
+PY
+t_of() { local a b; a=$(date +%s%N); "$@" >/dev/null 2>&1; b=$(date +%s%N); echo $(( (b - a) / 1000000 )); }
+if [[ " $unavailable " == *" sitting_duck "* ]]; then skipping 'graft: -Q heading parses no code block' 'sitting_duck unavailable'
+else
+  t_head=$(t_of $DUCKEYE -d -Q heading "$TMP/many.md"); t_code=$(t_of $DUCKEYE -d -Q 'code .func' "$TMP/many.md")
+  n_code=$($DUCKEYE -d -Q 'code .func' "$TMP/many.md" 2>/dev/null | grep -c .)
+  if (( n_code == 12000 && t_head * 2 < t_code )); then pass=$((pass+1)); printf '  ok   graft: -Q heading parses no code block\n'
+  else fail=$((fail+1)); printf '  FAIL graft: -Q heading parses no code block (heading %s ms, code .func %s ms, %s rows)\n' "$t_head" "$t_code" "$n_code"; fi
+fi
+# The guard stays: a context attribute is refused until sitting_duck#117.
+gated sitting_duck refuses64 'graft: a context attribute is still refused' 'sitting_duck#117' $DUCKEYE -Q 'code[language=bash] .call' "$TMP/graft.md"
+
+# #126: -Q over several code FILEs names each match's file; one FILE prints as before.
+printf 'def a():\n    print(1)\n' >"$MF/x.py"; printf 'def b():\n    print(2)\n' >"$MF/y.py"
+for _sp in "$MF/x.py $MF/y.py" "'$MF/*.py'"; do
+  for _t in text md; do
+    _run bash -c "cd '$MF' && ${SCRIPT/#.\//$PWD/} -n -t $_t -Q '.call#print' ${_sp//$MF\//}"
+    [[ $_rc == 0 && $_out == *x.py*print\(1\)*y.py*print\(2\)* ]] && { pass=$((pass+1)); echo "  ok   #126: -Q -t $_t over several FILEs names each file (${_sp//$MF\//})"; } ||
+      { fail=$((fail+1)); printf '  FAIL #126: -Q -t %s over %s (rc %s, out %q)\n' "$_t" "$_sp" "$_rc" "${_out:0:160}"; }
+  done
+done
+no_leak '#126: -Q on one FILE adds no file name' 'x.py' $DUCKEYE -n -Q '.call#print' "$MF/x.py"
+
+# sitting_duck#160: ast_select_from takes ~1 s to plan, almost all of it the optimizer. duckeye
+# turns three rules off around the call and must turn them back on after it, or every later
+# statement in the session runs unoptimised. Check the setting AFTER the call, not just that
+# the text exists, and that every call site is bracketed.
+eval "$(grep -E '^SELOPT_(OFF|ON)=' "$SCRIPT")"
+_sel="LOAD sitting_duck; CREATE TEMP TABLE __t AS SELECT * FROM read_ast('$MF/x.py');
+${SELOPT_OFF:-}SELECT current_setting('disabled_optimizers') AS during; SELECT count(*) FROM ast_select_from('__t', '.func'); ${SELOPT_ON:-}SELECT current_setting('disabled_optimizers') AS after;"
+_run duckdb -noheader -list -c "$_sel"
+gated sitting_duck ok '#160: optimizer rules are off during the call and on again after it' bash -c \
+  '[[ $1 == *join_order* && $1 == *$'"'"'\n'"'"'* ]] && [[ $(printf %s "$1" | tail -n 1) != *join_order* ]] && [[ $(printf %s "$1" | tail -n 1) != *projection_pullup* ]] && [[ $(printf %s "$1" | tail -n 1) != *cte_inlining* ]]' _ "$_out"
+_calls=$(grep -E "FROM ast_select_from\(" "$SCRIPT" | grep -vcE '^\s*#')
+_offs=$(grep -c '\${SELOPT_OFF}' "$SCRIPT"); _ons=$(grep -c '\${SELOPT_ON}' "$SCRIPT")
+ok '#160: every ast_select_from statement sits between SELOPT_OFF and SELOPT_ON' \
+  bash -c '(( $1 > 0 && $1 == $2 && $2 == $3 ))' _ "$_calls" "$_offs" "$_ons"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

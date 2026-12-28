@@ -4,10 +4,14 @@ use crate::reader::{blocks_from, table_for, Reader};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {
+    /// A document or web page.
     Doc,
+    /// A source file.
+    Code,
+    /// A build or test log.
+    Log,
+    /// The table behind the file; its Chart variant draws crate::viz.
     Data,
-    /// A chart of the table in force (crate::viz).
-    Viz,
 }
 
 /// A file name is not a glob (B1). DuckDB's `read_csv`, `read_json`, `read_parquet`, `read_lines`,
@@ -351,7 +355,7 @@ pub fn markdown_sql(table: &str, columns: &[String], limit: usize) -> String {
 }
 
 /// A SQL string literal.
-fn lit(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+pub fn lit(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 /// A SQL identifier, quoted.
 pub(crate) fn ident(s: &str) -> String { format!("\"{}\"", s.replace('"', "\"\"")) }
 fn escape(s: &str) -> String {

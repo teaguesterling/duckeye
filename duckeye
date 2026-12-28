@@ -81,7 +81,7 @@ export -n DUCKEYE_LLM_KEY DUCKEYE_API_KEY 2>/dev/null
 # can lie about which duckeye you are running, which is the one question it exists to
 # answer. test.sh compares it to the most recent reachable tag, so cutting a release
 # without bumping this fails the suite rather than shipping a stale number.
-DUCKEYE_VERSION=0.28.0
+DUCKEYE_VERSION=0.29.1
 
 : "${DUCKEYE_BASE:=duck_block_utils}"
 : "${DUCKEYE_EXTS:=}"
@@ -539,10 +539,17 @@ c AS (SELECT k.parent_id, count(*) AS n FROM e k JOIN e p ON p.node_id = k.paren
       WHERE k.lvl = p.lvl + 1 GROUP BY k.parent_id),
 -- Headings are flat in the block tree: their nesting is heading_level. `md` is the first line
 -- of the heading as duck_blocks_to_md writes it, where duckeyefs looks for an explicit {#id}.
-h0 AS (SELECT ord, coalesce(try_cast(atr['heading_level'] AS INTEGER), lvl) AS hl, nm,
-         regexp_extract(duck_blocks_to_md([{kind: knd, element_type: ty, content: nm, level: lvl,
-           encoding: 'text', attributes: atr, element_order: 0}])::VARCHAR, '[^\n]*\S[^\n]*') AS md
-       FROM b WHERE ty = 'heading' AND knd = 'block'),
+-- The heading is rendered WITH its inline children (`code`, links), as duckeyefs renders a
+-- section: duck_block_utils writes a {#id} only when the id differs from the one it makes from
+-- what it renders, and the heading block alone renders from its raw content.
+g AS (SELECT ord, lvl, ty, knd, nm, atr,
+        max(CASE WHEN knd = 'block' THEN ord END) OVER (ORDER BY ord) AS hid FROM b),
+hg AS (SELECT hid, list({kind: knd, element_type: ty, content: nm, level: lvl,
+           encoding: 'text', attributes: atr, element_order: ord::INTEGER} ORDER BY ord) AS bl
+       FROM g WHERE hid IN (SELECT ord FROM b WHERE ty = 'heading' AND knd = 'block') GROUP BY hid),
+h0 AS (SELECT b.ord, coalesce(try_cast(b.atr['heading_level'] AS INTEGER), b.lvl) AS hl, b.nm,
+         regexp_extract(duck_blocks_to_md(hg.bl)::VARCHAR, '[^\n]*\S[^\n]*') AS md
+       FROM b JOIN hg ON hg.hid = b.ord WHERE b.ty = 'heading' AND b.knd = 'block'),
 h AS (SELECT ord, hl, replace(replace(coalesce(
         nullif(regexp_extract(md, '\{#([^}\s\p{Z}]*)', 1), ''),
         -- duckeyefs's slug. The first class is the marks that are not letters to Rust.
@@ -610,6 +617,56 @@ LEFT JOIN c ON c.parent_id = n.node_id
 LEFT JOIN keys ON keys.ord = n.ord;
 EOF
 
+# The code ASTs of a document's code blocks, grafted under their blocks (#112). One macro, so it
+# can move to duck_block_utils if a second user asks. `nodes` is the duckeye_doc_nodes table
+# (node_id 1..N in document order, spans in descendant_count) and `blocks` is __qb. A block
+# with a `language` that sitting_duck reads gets its AST one level below it. A block with no
+# language (a docx code block has only class=source-code) grafts nothing and matches nothing:
+# no detector in sitting_duck or panduck reads content (detect_language reads a file
+# extension), and a guessed language gave false matches on other-language text (#135). A block
+# whose language sitting_duck does not know (parse_ast_list gives NULL) grafts nothing too.
+# sitting_duck finds a descendant by the node_id span, so the table is renumbered in document
+# order, each block's nodes right after the block, and every span is widened to match. The
+# result carries old_id (the document node it was, NULL for a grafted one) and owner (the
+# code block's old node_id, for a grafted one). A grafted node's scope is NULL: its ids are
+# local to the block's own parse. It is NOT in emit_sql: it needs sitting_duck, and the
+# nodes group does not.
+IFS= read -r -d '' DUCKEYE_SQL_GRAFT <<'EOF' || :
+CREATE OR REPLACE MACRO duckeye_graft_code(nodes, blocks) AS TABLE
+WITH c AS (SELECT b.ord + 1 AS bid, b.nm AS src, lower(b.atr['language']) AS lang
+           FROM query_table(blocks) b
+           WHERE b.ty = 'code' AND b.knd = 'block' AND coalesce(b.atr['language'], '') <> ''),
+g AS (SELECT c.bid, c.lang, u.* FROM c, LATERAL (SELECT unnest(parse_ast_list(c.src, c.lang)) AS u)),
+gs AS (SELECT bid, count(*) AS sz FROM g GROUP BY bid),
+d AS (SELECT n.*, coalesce(gs.sz, 0) AS sz FROM query_table(nodes) n LEFT JOIN gs ON gs.bid = n.node_id),
+cs AS (SELECT node_id, sum(sz) OVER (ORDER BY node_id) AS cum FROM d),
+allr AS (
+  SELECT node_id AS k1, -1 AS k2, node_id AS old_id, NULL::BIGINT AS owner, NULL::VARCHAR AS lang FROM d
+  UNION ALL SELECT bid, node_id, NULL, bid, lang FROM g),
+ids AS (SELECT *, row_number() OVER (ORDER BY k1, k2) AS new_id FROM allr)
+SELECT i.new_id::BIGINT AS node_id, d.type, d.name, d.file_path, d.language,
+       p.new_id::BIGINT AS parent_id, d.depth, d.sibling_index,
+       CASE WHEN d.sz > 0 THEN (SELECT count(*) FROM g WHERE g.bid = d.node_id AND g.parent_id IS NULL)
+            ELSE d.children_count END::UINTEGER AS children_count,
+       (d.descendant_count + a.cum - coalesce(z.cum, 0))::UINTEGER AS descendant_count,
+       d.peek, d.domain, d.file, d.key, i.old_id, NULL::BIGINT AS owner, NULL::VARCHAR AS lang,
+       NULL::UINTEGER AS start_line, NULL::UINTEGER AS end_line,
+       NULL::UTINYINT AS semantic_type, NULL::UTINYINT AS flags
+FROM ids i JOIN d ON d.node_id = i.old_id
+LEFT JOIN ids p ON p.old_id = d.parent_id
+JOIN cs a ON a.node_id = d.node_id + d.descendant_count
+LEFT JOIN cs z ON z.node_id = d.node_id - 1
+UNION ALL
+SELECT i.new_id, g.type, g.name, d.file_path, g.language, coalesce(p.new_id, o.new_id),
+       d.depth + 1 + g.depth, g.sibling_index, g.children_count, g.descendant_count,
+       g.peek, d.domain, d.file, d.key, NULL, g.bid, g.lang, g.start_line, g.end_line,
+       g.semantic_type, g.flags
+FROM ids i JOIN g ON i.k1 = g.bid AND i.k2 = g.node_id
+JOIN d ON d.node_id = g.bid
+JOIN ids o ON o.old_id = g.bid
+LEFT JOIN ids p ON p.owner = g.bid AND p.k2 = g.parent_id;
+EOF
+
 # --emit-sql prints the groups above as one script, so a host that cannot run bash (the
 # planned duckdb-wasm app) ships THIS text rather than a copy of it. Each group says what
 # it needs, because DuckDB binds a macro when it is created: a host loads those extensions
@@ -667,7 +724,11 @@ Options:
   -s, --search TEXT      print only the innermost sections whose text contains
                          TEXT, headings and code blocks included
   -Q, --select SEL       query by CSS selector. Code: .func, .class#Name,
-                         .func:async. Documents: heading, li, h2, code[language=sh],
+                         .func:async, .func:calls(NAME) (functions that call NAME) and
+                         .func:has(.call#NAME), on a file glob too:
+                         duckeye -d -c file_path,name -Q '.func:calls(EmitEvent)' 'app/*.go'
+                         NAME is a bare name, not a glob.
+                         Documents: heading, li, h2, code[language=sh],
                          list > list_item -- HTML type names are accepted as aliases
                          YAML and JSON: #key picks a key, e.g. #strength (a bare word matches nothing) --
                          each match prints its own key and value.
@@ -730,11 +791,12 @@ Options:
                            doc:FMT          FMT's document reader           -f doc:html page.txt
                            data:FMT         FMT's data reader; implies -d   -f data:json events.json
                          log needs duck_hunt (community); transcript needs
-                         quackie_stack (built from its repo; not on the community registry).
+                         quackie_stack (INSTALL quackie_stack FROM community).
                          Under -d they give the event table, which -w filters
   -w, --where EXPR      SQL WHERE clause for data modes (-d, -z, -Z); implies -d
   -c, --columns A,B      keep only these columns, in this order, after -w and -l. Names
-                         are quoted for you: -c 'Name,Model ID'. Implies -d
+                         are quoted for you: -c 'Name,Model ID'. Implies -d. -Q on source code
+                         keeps file_path,name,type,start_line,end_line; -c '*' keeps all columns
   -x, --as-data          read a selection as data. A lone table block, or a code block
                          fenced as csv/tsv/json/jsonl, becomes its rows; other blocks stay
                          one row each. With no -Q/-E it reads the document's only table
@@ -1007,8 +1069,8 @@ init() {
       fi
     done
   done
-  # -f transcript reads through quackie_stack, which is not on the community registry.
-  printf '%-20s %-10s %s\n' quackie_stack - 'not installed: not on the community registry; -f transcript needs it'
+  # -f transcript reads through quackie_stack, from the community registry; --init does not install it.
+  printf '%-20s %-10s %s\n' quackie_stack - 'not installed: INSTALL quackie_stack FROM community; -f transcript needs it'
   dbu_body_floor
   return $rc
 }
@@ -1083,6 +1145,12 @@ lower() { printf '%s' "${1,,}"; }
 
 # SQL single-quoted literal: double the quotes.
 q() { printf '%s' "${1//\'/\'\'}"; }
+# ast_select_from costs about 1 s to PLAN whatever the table's size: DuckDB's optimizer takes
+# 0.98 s of 1.24 s (sitting_duck#160). Three rules account for most of it. Wrap each
+# statement that calls the macro in SELOPT_OFF ... SELOPT_ON, so no other statement runs
+# without them. RESET puts the session default back, so a later query keeps its optimizer.
+SELOPT_OFF="SET disabled_optimizers = 'projection_pullup,join_order,cte_inlining'; "
+SELOPT_ON="RESET disabled_optimizers; "
 # glob_lit PATH: PATH as a name, for the readers that read a path as a glob (read_csv, read_json,
 # read_parquet, read_xlsx, read_text, read_lines, read_html_blocks, a bare 'file'): [ * ? match
 # themselves as [[] [*] [?]. A backslash keeps the path as it is: the escape fails with one
@@ -1247,6 +1315,12 @@ key_preflight() { local +x k=$1 ep=$2 h
   done
   printf 'duckeye: warning: the key goes unencrypted to %s (http://); use https:// to protect it\n' "$h" >&2; }
 
+# ep_split ENDPOINT -- set ep_base (the endpoint up to its first ? or #) and ep_query (its
+# ?query, with no #fragment). The API path goes between them: ep_base/api/generate?query. A
+# fragment is dropped, as curl drops it. An endpoint with neither is ep_base unchanged.
+ep_split() { ep_base=${1%%[?#]*}; ep_query=${1#"$ep_base"}
+  [[ $ep_query == \?* ]] && ep_query=${ep_query%%#*} || ep_query=; }
+
 compile_astcss() {
   local query=$1 dialect=${2:-auto} attempt=${3:-1} bad_sel=${4:-} bad_err=${5:-}
   local endpoint=${DUCKEYE_LLM_ENDPOINT:-}
@@ -1281,19 +1355,20 @@ compile_astcss() {
 
   key_preflight "$key" "$endpoint"
   # A URL with /v1 is OpenAI-shaped; anything else is Ollama-shaped.
-  if [[ $endpoint == *"/v1"* ]]; then
+  local ep_base ep_query; ep_split "$endpoint"
+  if [[ $ep_base == *"/v1"* ]]; then
     payload=$(printf '{"model":"%s","messages":[{"role":"system","content":"You are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs or document blocks (e.g. .func#name, .class#name, h2, p, li, blockquote). Emit ONLY the bare CSS selector, with no quotes, markdown, or explanation.\\nLanguage: %s"},{"role":"user","content":"%s"}%s],"max_tokens":50,"chat_template_kwargs":{"enable_thinking":false}}' "${model:-default}" "$dialect" "$query" "$fb_chat")
-    local ep_clean="${endpoint%/}"
+    local ep_clean="${ep_base%/}"
     [[ $ep_clean != */v1 ]] && ep_clean+="/v1"
     printf '%s' "$payload" >"$tmp/find_payload.json"
-    resp=$(post_json "$key" "$ep_clean/chat/completions" "$tmp/find_payload.json" 2>/dev/null || true)
+    resp=$(post_json "$key" "$ep_clean/chat/completions$ep_query" "$tmp/find_payload.json" 2>/dev/null || true)
     if [[ -n $resp ]]; then
       compiled=$(printf '%s' "$resp" | sed -n 's/.*"content":[[:space:]]*"\([^"]*\)".*/\1/p' | tr -d '\n\r' | sed -E 's/^[[:space:]`]+|[[:space:]`]+$//g; s/\\n//g')
     fi
   else
     payload=$(printf '{"model":"%s","prompt":"<|im_start|>system\\nYou are an ASTCSS compiler for sitting_duck. Convert the user natural language request into a single CSS selector for source code ASTs. Emit only the selector.\\nLanguage: %s\\n<|im_end|>\\n<|im_start|>user\\n%s\\n<|im_end|>\\n<|im_start|>assistant\\n%s","stream":false}' "${model:-qwen3.5-0.8b-astcss}" "$dialect" "$query" "$fb_prompt")
     printf '%s' "$payload" >"$tmp/find_payload.json"
-    resp=$(post_json "$key" "$endpoint/api/generate" "$tmp/find_payload.json" 2>/dev/null || true)
+    resp=$(post_json "$key" "$ep_base/api/generate$ep_query" "$tmp/find_payload.json" 2>/dev/null || true)
     if [[ -n "$resp" ]]; then
       compiled=$(printf '%s' "$resp" | sed -n 's/.*"response":"\([^"]*\)".*/\1/p' | tr -d '\n\r' | sed -E 's/^[[:space:]`]+|[[:space:]`]+$//g; s/\\n//g')
     fi
@@ -1322,7 +1397,7 @@ find_selector() {
     else
       printf 'x = 1\n' >"$tmp/find_probe.py"
       chk=$(printf '%s' "$sel" | sed -E 's/\[[^]]*\]//g')
-      probe_sql="LOAD sitting_duck; CREATE TEMP TABLE __p AS SELECT * FROM read_ast('$tmp/find_probe.py'); SELECT count(*) FROM ast_select_from('__p', '$(q "$chk")');"
+      probe_sql="LOAD sitting_duck; CREATE TEMP TABLE __p AS SELECT * FROM read_ast('$tmp/find_probe.py'); ${SELOPT_OFF}SELECT count(*) FROM ast_select_from('__p', '$(q "$chk")'); ${SELOPT_ON}"
     fi
     cap duckdb -noheader -list -c "$probe_sql"
     if (( cap_rc == 0 )); then
@@ -1355,15 +1430,16 @@ rerank_candidates() {
 
   key_preflight "$key" "$endpoint"
 
-  if [[ $endpoint == *"/v1"* ]]; then
-    local ep_clean="${endpoint%/}"
+  local ep_base ep_query; ep_split "$endpoint"
+  if [[ $ep_base == *"/v1"* ]]; then
+    local ep_clean="${ep_base%/}"
     [[ $ep_clean != */v1 ]] && ep_clean+="/v1"
 
     duckdb -dark-mode -noheader -list -c "
       SELECT to_json(struct_pack(model := '${model:-Qwen/Qwen3-Embedding-0.6B}', input := list_prepend('$(q "$query")', (SELECT list(text) FROM read_json('$cand_file', columns={'text': 'VARCHAR'})))))
     " >"$payload_file" 2>/dev/null || true
 
-    post_json "$key" "$ep_clean/embeddings" "$payload_file" >"$tmp/embed_resp.json" 2>/dev/null || true
+    post_json "$key" "$ep_clean/embeddings$ep_query" "$payload_file" >"$tmp/embed_resp.json" 2>/dev/null || true
 
     if [[ -s "$tmp/embed_resp.json" ]] && grep -q '"embedding"' "$tmp/embed_resp.json"; then
       duckdb -dark-mode -noheader -list -c "
@@ -1381,7 +1457,7 @@ rerank_candidates() {
     cat "$cand_file" >>"$payload_file"
     printf '}' >>"$payload_file"
 
-    post_json "$key" "$endpoint/v1/rerank" "$payload_file" >"$resp_file" 2>/dev/null || true
+    post_json "$key" "$ep_base/v1/rerank$ep_query" "$payload_file" >"$resp_file" 2>/dev/null || true
   fi
 
   if [[ ! -s "$resp_file" ]]; then
@@ -1964,7 +2040,7 @@ if [[ -z $fmt && $# -eq 1 && -z ${DUCKEYE_NO_PINS:-} && -f $1 && $1 != *://* ]];
   fmt=$(pin_for "$1") || fmt=
 fi
 
-# -f FAMILY:SUB (chief-of-staff panduck/multiformat-readers-design.md, Layer 2). Split on
+# -f FAMILY:SUB (the families design, Layer 2). Split on
 # the FIRST ':' only and lower-case only the family: a sub such as log:regexp:^ERR or a
 # config:<path> is case-sensitive, and panduck receives it unchanged. A value with no ':'
 # is lower-cased as it always was, except that bare log and transcript are families.
@@ -2177,8 +2253,27 @@ elif [[ $# == 1 && ! -e $f && $f == *[\*\?\[]* && $f != *://* ]]; then
   # link) would be dropped without a word. Then the glob is expanded here and run as a FILE
   # list, which names it and exits 66. A glob whose matches all read goes to DuckDB as before.
   shopt -s globstar nullglob; _g=($f); shopt -u globstar nullglob
+  # The readers take a glob for markdown and html only. A glob with no extension of its own
+  # ('d/*'), or one that matches a panduck format (docx, ipynb, ...), would reach DuckDB as a
+  # table name or a file called '*.docx' (#119, #120): it is expanded here and run as a FILE
+  # list, so each match is read by its own format.
+  _ex=; _gb=${f##*/}
+  [[ $_gb != *.[A-Za-z0-9]* || ${_gb##*.} == *[\*\?\[]* ]] && _ex=1
+  # -d -Q / -E / -x over a glob of documents: the one-glob read has no file_path column (#121).
+  [[ $mode == raw && -n ${selector:-}${as_data:-}${extract_kind:-}${find_query:-} ]] &&
+    case ${_gb,,} in *.md|*.markdown|*.html|*.htm) _ex=1 ;; esac
   for _x in "${_g[@]}"; do
-    if [[ ! -r $_x && ! -d $_x ]]; then
+    case ${_x,,} in *.docx|*.odt|*.epub|*.org|*.tex|*.rtf|*.textile|*.mediawiki|*.ipynb|*.rst) _ex=1 ;; esac
+  done
+  if [[ -n $_ex ]] && (( ${#_g[@]} )); then
+    _fl=(); for _y in "${_g[@]}"; do [[ -d $_y && ! -L $_y ]] || _fl+=("$_y"); done
+    if (( ${#_fl[@]} )); then
+      for _j in "${!orig_args[@]}"; do [[ ${orig_args[_j]} == "$f" ]] && unset 'orig_args[_j]'; done
+      orig_args=("${orig_args[@]}"); set -- "${_fl[@]}"; _lone=1
+    fi
+  fi
+  for _x in "${_g[@]}"; do
+    if [[ -z $_ex && ! -r $_x && ! -d $_x ]]; then
       # A directory the glob matched is skipped, as a readable glob skips it; a lone
       # unreadable match still takes the FILE-list route below, so it is named too.
       _fl=(); for _y in "${_g[@]}"; do [[ -d $_y && ! -L $_y ]] || _fl+=("$_y"); done
@@ -2199,23 +2294,62 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
   _hdr=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
     [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == csv || ${keep[_j+1]} == tsv ]] && _hdr=1
   done
-  _first=1
+  # json prints one array per run: the runs are joined into one array, "[" first, "," between, "]" last (#139).
+  _jsn=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
+    [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == json ]] && _jsn=1
+  done
+  _first=1; many_fail=; _ef=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX")
+  # -E and -x over several FILEs: each FILE's rows are read as JSONL (it keeps every column
+  # of every table) and held until the last FILE is read. They are then written as ONE table
+  # in the format asked for, columns joined by name, NULL where a FILE lacks one (#122, #137).
+  _tab=; _acc=; [[ -n ${as_data:-}${extract_kind:-} ]] && { _tab=1; _acc=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX"); }
   for _a in "$@"; do
     [[ $_a == -?* ]] && _a=./$_a   # a name that starts with - is a file, never an option
     if [[ $_a != *://* && $_a != - && ! -r $_a ]]; then
       printf 'duckeye: cannot read %s\n' "$_a" >&2; many_miss=1; continue
     fi
-    if [[ -n $_hdr && -z $_first ]]; then
-      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" | tail -n +2; _r=${PIPESTATUS[0]}
+    if [[ -n $_tab ]]; then
+      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" -t jsonl "$_a" 2>"$_ef" >>"$_acc"; _r=$?
+    elif [[ -n $_jsn && -z $_tab ]]; then
+      _o=$(DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"); _r=$?
+      if [[ $_o == \[*\] && $_o != '[]' ]]; then
+        printf '%s' "${_jfirst:-[}"; _jfirst=$',\n'; _o=${_o#\[}; printf '%s' "${_o%\]}"
+      fi
+    elif [[ -n $_hdr && -z $_first ]]; then
+      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef" | tail -n +2; _r=${PIPESTATUS[0]}
     else
-      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a"; _r=$?
+      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"; _r=$?
     fi
+    cat "$_ef" >&2
     _first=
-    if (( _r == 0 )); then many_hit=1
+    # A child exits 1 for "no match", and also when DuckDB itself fails on its FILE. A DuckDB
+    # error line (Binder Error:, IO Error:, ...) on stderr tells the two apart: that FILE is
+    # named and the run exits non-zero, so a lost FILE is never a quiet success (#118).
+    if (( _r == 1 )) && grep -qE '^[A-Z][A-Za-z]+ Error: ' "$_ef"; then
+      printf 'duckeye: %s failed\n' "$_a" >&2; many_fail=1
+    elif (( _r == 0 )); then many_hit=1
     elif (( _r != 1 )); then many_rc=$_r; fi
   done
   [[ -n $many_hit && $many_rc == 1 ]] && many_rc=0
   [[ -n $many_miss ]] && many_rc=66
+  if [[ -n $_tab ]]; then
+    _wm=$data_fmt; [[ -z $_wm ]] && { want_box && _wm=box || _wm=jsonlines; }
+    if [[ $_wm == jsonlines || ! -s $_acc ]]; then cat "$_acc"
+    else
+      term_cols=${COLUMNS:-$(tput cols 2>/dev/null || echo 120)}
+      [[ $term_cols =~ ^[0-9]+$ && $term_cols -gt 0 ]] || term_cols=120
+      # A column that is text in one FILE and a number in another is typed JSON by union_by_name,
+      # which prints "n/a" as """n/a""" (#140). Read those columns as VARCHAR; the rest keep their type.
+      _rj="read_json('$_acc', format := 'newline_delimited', union_by_name := true, sample_size := -1, dateformat := 'none', timestampformat := 'none')"
+      _cols=$(duckdb -no-agent -noheader -list -c "SELECT '{' || string_agg('''' || replace(column_name, '''', '''''') || ''':''' || replace(CASE WHEN column_type = 'JSON' THEN 'VARCHAR' ELSE column_type END, '''', '''''') || '''', ',') || '}' FROM (DESCRIBE SELECT * FROM $_rj)") &&
+      duckdb -no-agent $(duckdb_color_mode) -cmd ".mode $_wm" -cmd ".maxwidth $term_cols" \
+        -c "SELECT * FROM read_json('$_acc', format := 'newline_delimited', columns := $_cols, dateformat := 'none', timestampformat := 'none')" ||
+        { many_fail=1; }
+    fi
+  fi
+  [[ -n $_jsn ]] && { [[ -n ${_jfirst:-} ]] && printf ']\n' || printf '[]\n'; }
+  rm -f "$_ef" "${_acc:-}"
+  [[ -n $many_fail ]] && many_rc=70
   exit "$many_rc"
 fi
 
@@ -2357,7 +2491,7 @@ if [[ -z $norm && -z ${from_stdin:-} && $f != zim://* && $f != git://* &&
     *.md|*.markdown|*.txt|*.pdf|*.docx|*.html|*.htm|*.epub|*.odt|*.rtf|*.rst|*.org|*.tex|*.ipynb)
       if [[ -z ${DUCKEYE_NO_SPEC:-} && -f $f && $f != *://* && $f != *\** && $f != *\?* &&
             ( $mode == full || $mode == toc || $mode == section || $mode == search ) &&
-            -z $as_data$reader$sheet$rank_criterion$find_query${selector:-}${extract_kind:-}$explicit_doc &&
+            -z $as_data$reader$sheet$rank_criterion$find_query${extract_kind:-}$explicit_doc &&
             $out_fmt != unparse ]]; then
         case $(lower "$f") in
           *.md|*.markdown) spec_name=markdown norm=md ;;
@@ -2381,12 +2515,12 @@ fi
 # loading markdown and duck_block_utils, which read_session's turns need: through panduck
 # with only panduck loaded, every transcript read was a Catalog Error (exit 1, measured at
 # 8bd4bf4 on panduck 0b76514). log left panduck's route the same way (record 22a8cca3).
-# quackie_stack is not on the community repository, so the refusal says so.
+# quackie_stack is on the community repository; duckeye does not install it, so the refusal names the INSTALL.
 fam_runtime=
 if [[ $fam_fmt == transcript* ]]; then
   fam_runtime=${fam_fmt#transcript}; fam_runtime=${fam_runtime#:}; fam_runtime=${fam_runtime:-auto}
   duckdb -c "SET autoload_known_extensions=false; $(duckeye_load_sql quackie_stack)" >/dev/null 2>&1 ||
-    die "-f $fam_fmt needs quackie_stack, which is not installed (the community repository does not serve it): build it from teaguesterling/duckdb_quackie_stack and INSTALL it from the file" 2
+    die "-f $fam_fmt needs quackie_stack, which is not installed (INSTALL quackie_stack FROM community)" 2
   # A file with no session in it (empty, or no line a session event) rendered as one blank
   # line and exit 0 (#65 review F2). quackie_stack b16472a reads such a file as zero rows;
   # f8a2607 raises for a file of only non-JSON lines. Both are exit 1 and one line that
@@ -3048,15 +3182,22 @@ doc_select() {
   # So pass 2 runs ONLY when the selector carries a `#`. With `[...]` stripped
   # before the selector runs, `#` is the only syntax left that reads `name`, so for
   # every other selector that second run would return the same set for nothing.
-  qidtab='' qidpass=''
+  qidtab='' qidsrc='__qa' qidfold='node_id'
   if [[ $aliased == *'#'* ]]; then
+    # ONE ast_select_from over both passes, not one call each. The macro costs about 1 s to
+    # plan whatever the table's size (measured: 5 rows and 35 rows both 1.0 s), and two calls
+    # in one statement cost 2.9 s, not 2.0. Pass 2 is a second copy of the nodes, as another
+    # file with its ids moved up by the node count, so no span or parent link crosses the two.
+    # The matched ids fold back with (node_id - 1) % count + 1.
     qidtab="CREATE OR REPLACE TEMP TABLE __qi AS
-      SELECT a.* REPLACE (coalesce(b.atr['id'], a.name) AS name)
-      FROM __qa a LEFT JOIN __qb b ON b.ord + 1 = a.node_id;
+      SELECT a.* REPLACE (coalesce(b.atr['id'], a.name) AS name,
+                          a.node_id + n.c AS node_id, a.parent_id + n.c AS parent_id,
+                          a.file_path || '#id' AS file_path)
+      FROM __qa a CROSS JOIN (SELECT count(*) AS c FROM __qa) n
+      LEFT JOIN __qb b ON b.ord + 1 = a.node_id;
+    CREATE OR REPLACE TEMP TABLE __qz AS SELECT * FROM __qa UNION ALL SELECT * FROM __qi;
     "
-    qidpass="
-               UNION SELECT node_id FROM ast_select_from('__qi',
-                 regexp_replace('$qsel', '\\[[^\\]]*\\]', '', 'g'))"
+    qidsrc='__qz' qidfold='(node_id - 1) % (SELECT count(*) FROM __qa) + 1'
   fi
   # A log's blocks are renamed to tool, file and event before the projection, and the
   # attributes -Q matches are the renamed ones. __qb keeps each block as it is, to render.
@@ -3067,6 +3208,18 @@ doc_select() {
     UPDATE __qb SET atr = l.attributes
       FROM (SELECT row_number() OVER () AS ord, attributes FROM __ql) l WHERE l.ord = __qb.ord;"
   fi
+  # -d -Q on a document gets a section column, as plain -d does (#124): the text of the
+  # nearest heading at or above the row, in the document's own order (__qb.ord). NULL above
+  # the first heading. Not for a log, which has no headings and keeps its columns.
+  local qsec=''
+  if [[ $qdom == doc ]]; then
+    m_section=1    qsec="ALTER TABLE __qb ADD COLUMN sec VARCHAR;
+    UPDATE __qb SET sec = s.sec FROM (SELECT ord, last_value(CASE WHEN ty = 'heading' THEN ht END IGNORE NULLS)
+      OVER (ORDER BY ord) AS sec FROM (SELECT ord, ty, CASE WHEN ty = 'heading' THEN coalesce(nullif(nm, ''),
+        string_agg(CASE WHEN knd = 'inline' THEN nm END, '') OVER (PARTITION BY g ORDER BY ord ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), '') END AS ht
+        FROM (SELECT *, last_value(CASE WHEN knd <> 'inline' THEN ord END IGNORE NULLS) OVER (ORDER BY ord) AS g FROM __qb)) ) s WHERE s.ord = __qb.ord;
+    "
+  fi
   premacro+="$DUCKEYE_SQL_NODES
     CREATE OR REPLACE TEMP TABLE __qb AS
       SELECT row_number() OVER () AS ord, b.level AS lvl, b.element_type AS ty,
@@ -3076,7 +3229,7 @@ doc_select() {
     -- The node projection is duckeye_doc_nodes (see KEY RULE above it). unnest keeps __qb's
     -- order, which is the document's.
     CREATE OR REPLACE TEMP VIEW __qd AS SELECT unnest(blk) FROM __qb ORDER BY ord;
-    ${qlog}    -- INHERIT sitting_duck's node schema, then fill it BY NAME. A hand-written column
+    ${qlog}${qsec}    -- INHERIT sitting_duck's node schema, then fill it BY NAME. A hand-written column
     -- list is what broke here: sitting_duck gained a \`receiver\` column by the time it
     -- was published for v1.5.6, the list did not have it, and ast_select_from('__qa', ..)
     -- stopped binding --
@@ -3115,14 +3268,45 @@ doc_select() {
                WHERE v.parent_id = an.parent_id
                  AND v.type IN ('integer_value','plain_value','string_value') LIMIT 1) AS value
       FROM parse_ast_list_table('$qsel','css') an WHERE an.type = 'attribute_name';
-    ${qidtab}CREATE OR REPLACE TEMP TABLE __qs AS
+    ${qidtab}${SELOPT_OFF}CREATE OR REPLACE TEMP TABLE __qs AS
       SELECT b.node_id FROM (
-               SELECT node_id FROM ast_select_from('__qa',
-                 regexp_replace('$qsel', '\[[^\]]*\]', '', 'g'))$qidpass) b
+               SELECT DISTINCT $qidfold AS node_id FROM ast_select_from('$qidsrc',
+                 regexp_replace('$qsel', '\[[^\]]*\]', '', 'g'))) b
       WHERE NOT EXISTS (SELECT 1 FROM __qc c WHERE NOT EXISTS (
               SELECT 1 FROM __qat a WHERE a.node_id = b.node_id AND a.key = c.key
                 AND (c.value IS NULL OR a.value = c.value)));
+    ${SELOPT_ON}"
+  # A step from a code block into its code (#112): when the selector has a descendant of a
+  # `code` step, the blocks' ASTs are grafted into a second node table, __qg, and the selector
+  # runs on that. Only a grafted node is taken from it (the document's own matches are __qs,
+  # as before). Each match becomes one more `code` block after the document's, holding the
+  # node's text, with its language and node type as attributes; so -d gives one row a node and
+  # the renderers need no new case. Other selectors graft nothing, so they never parse code.
+  # Not for a log: its node table is not the document's. A context attribute is refused above.
+  if [[ $qdom == doc && $aliased =~ (^|[^[:alnum:]_-])code(\[[^]]*\])?[[:space:]]+[^[:space:],] ]]; then
+    premacro+="$DUCKEYE_SQL_GRAFT
+    CREATE OR REPLACE TEMP TABLE __qg AS
+      SELECT *, NULL::BIGINT AS old_id, NULL::BIGINT AS owner, NULL::VARCHAR AS lang
+      FROM __qa WHERE false;
+    INSERT INTO __qg BY NAME SELECT * FROM duckeye_graft_code('__qa', '__qb');
+    ${SELOPT_OFF}CREATE OR REPLACE TEMP TABLE __qgm AS
+      SELECT row_number() OVER (ORDER BY g.node_id) + (SELECT max(ord) FROM __qb) AS ord, g.*
+      FROM (SELECT node_id FROM ast_select_from('__qg', '$qsel')) m
+      JOIN __qg g ON g.node_id = m.node_id
+      WHERE g.old_id IS NULL;
+    ${SELOPT_ON}
+    INSERT INTO __qb
+      SELECT ord, 1, 'code', 'block', coalesce(peek, ''),
+             MAP {'language': lang, 'node_type': type},
+             {kind: 'block', element_type: 'code', content: coalesce(peek, ''), level: 1,
+              encoding: 'text', attributes: MAP {'language': lang, 'node_type': type},
+              element_order: 0},
+             (SELECT o.sec FROM __qb o WHERE o.ord + 1 = __qgm.owner)
+      FROM __qgm;
+    INSERT INTO __qe SELECT ord + 1, ord, NULL, ord + 1 FROM __qgm;
+    INSERT INTO __qs SELECT ord + 1 FROM __qgm;
     "
+  fi
   # A match carries its SUBTREE, not just the matched node. Container blocks hold no
   # text of their own -- a list_item's words live in child paragraphs, a paragraph's
   # in inline children -- so returning bare matches renders empty. Measured: `-Q
@@ -3325,7 +3509,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
   # panduck's readers (docx, odt, epub, ...) have no filename option, so a glob of those
   # has no column; a FILE list does, from the literal name.
   if [[ $mode == raw && -z ${selector:-}${as_data}${extract_kind}${find_query} && -z $fmt ]]; then
-    if [[ -n ${DUCKEYE_FILE_COLUMN:-} && $from == read_*_blocks\(* || -n ${DUCKEYE_FILE_COLUMN:-} && $from == "$md_reader" ]]; then
+    if [[ -n ${DUCKEYE_FILE_COLUMN:-} && ( $from == read_*_blocks\(* || $from == read_panduck_doc\(* || $from == doc_reader\(* || $from == "$md_reader" ) ]]; then
       from="(SELECT '$src' AS file_path, * FROM $from)"
     elif [[ $f == *[\*\?\[]* && ! -e $f ]]; then
       case $from in
@@ -3333,6 +3517,20 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
           from="(SELECT filename AS file_path, * EXCLUDE (filename) FROM ${from%)}, filename := true))" ;;
       esac
     fi
+  fi
+
+  # A document's blocks get a section column: the text of the nearest heading above the row,
+  # at any level (a heading row carries its own title; NULL above the first heading). Per file
+  # when the rows have a file_path. Plain -d only, like file_path above.
+  if [[ $mode == raw && -z ${selector:-}${as_data}${extract_kind}${find_query} && -z $fmt ]]; then
+    case $from in
+      read_*_blocks\(*|doc_reader\(*|read_panduck_doc\(*|"$md_reader"|"(SELECT "*" AS file_path, * "*)
+        _part=; [[ $from == "(SELECT "*" AS file_path, "* ]] && _part='PARTITION BY file_path '
+        # The inner ORDER BY is needed: without it the reader under this window returns no rows
+        # at all for one file (measured on duckdb 2.0.1, markdown extension).
+        # The outer ORDER BY keeps the rows in file and block order: the window alone does not.
+        from="(SELECT * FROM (SELECT * EXCLUDE (_ht, _g), last_value(_ht IGNORE NULLS) OVER (${_part}ORDER BY element_order) AS section FROM (SELECT *, CASE WHEN element_type = 'heading' THEN coalesce(nullif(content, ''), string_agg(CASE WHEN kind = 'inline' THEN content END, '') OVER (PARTITION BY ${_part:+file_path, }_g ORDER BY element_order ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) END AS _ht FROM (SELECT *, last_value(CASE WHEN kind <> 'inline' THEN element_order END IGNORE NULLS) OVER (${_part}ORDER BY element_order) AS _g FROM (SELECT * FROM $from ORDER BY ${_part:+file_path, }element_order)))) ORDER BY ${_part:+file_path, }element_order)" ;;
+    esac
   fi
 
   # -E and -x read a document's blocks, so the two document formats data mode otherwise
@@ -3405,9 +3603,11 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
         ( -n ${selector:-} || -n $extract_kind || -n $as_data ) ]]; then
     if [[ -n ${selector:-} ]]; then
       doc="SELECT list(b) AS blocks FROM $from b"
+      m_section=
       doc_select
+      data_pre_base=$data_pre
       data_pre+="$premacro"
-      matched="SELECT k.blk AS b, k.ord FROM __qb k WHERE k.ord + 1 IN (SELECT node_id FROM __qs)"
+      matched="SELECT k.blk AS b, k.ord${m_section:+, k.sec AS section} FROM __qb k WHERE k.ord + 1 IN (SELECT node_id FROM __qs)"
     elif [[ -n $extract_kind ]]; then
       # KIND is an element_type; the HTML names (li, pre, img, ...) alias to one. h1..h6
       # alias to an attribute test, which is a selector, not a type: those go to -Q.
@@ -3436,13 +3636,20 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     case $f in http://*|https://*|s3://*) ;; *) probe_load="SET autoload_known_extensions=false; " ;; esac
     duckeye_need_exts $exts $DUCKEYE_EXTS
     probe_load+=$(duckeye_load_sql $exts $DUCKEYE_EXTS)
+    # A graft (#112) parses the code blocks, which is the slow step. The probe saves the
+    # matches, and the final run reads them back instead of parsing a second time.
+    graft_keep=
+    if [[ $premacro == *duckeye_graft_code* ]]; then
+      need_tmp; graft_keep="COPY __duckeye_m TO '$tmp/graft_m.parquet' (FORMAT parquet);"
+    fi
     cap duckdb -noheader -list -separator $'\t' -c "$probe_load $data_pre
       SELECT count(*), count(*) FILTER (WHERE b.element_type = 'table'),
              coalesce(any_value(b.element_type), ''),
              coalesce(lower(any_value(b.attributes['language'])), '')
-      FROM __duckeye_m;"
+      FROM __duckeye_m; $graft_keep"
     (( cap_rc == 0 )) || die "$(printf %s "$cap_err")" 1
     IFS=$'\t' read -r m_n m_tables m_type m_lang <<<"$cap_out"
+    [[ -n $graft_keep ]] && data_pre="$data_pre_base CREATE OR REPLACE TEMP TABLE __duckeye_m AS SELECT * FROM read_parquet('$tmp/graft_m.parquet'); "
     where_lbl=$f; [[ -n ${from_stdin:-} ]] && where_lbl='standard input'
     if [[ -n ${whole_doc:-} ]]; then
       (( m_n > 0 )) || die "-x: $where_lbl has no table. -d gives its blocks as rows" 1
@@ -3461,13 +3668,20 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       die "-x: $m_n blocks matched and $m_tables of them are tables; a table reads as rows only on its own.
        Pick one, e.g. -E table:1" 1
     else
-      from="(SELECT unnest(b) FROM __duckeye_m ORDER BY ord)"
+      from="(SELECT unnest(b)${m_section:+, section} FROM __duckeye_m ORDER BY ord)"
+      # Over many FILEs the matched blocks say which FILE they came from, as -d does (#121).
+      [[ -n ${DUCKEYE_FILE_COLUMN:-} && $mode == raw && -z ${as_data:-}${extract_kind:-} ]] &&
+        from="(SELECT '$src' AS file_path, * FROM $from)"
     fi
   elif [[ -n $as_data ]]; then
     die "-x and -E select blocks of a document, and $f is read as data, not as a document" 64
   elif [[ -n ${selector:-} && $from != ast_select\(* ]]; then
     die "-Q selects document blocks or code, and $f is read as data; drop -Q or use -w" 64
   fi
+
+  # -E and -x over many FILEs: the rows say which FILE they came from, as -d does (#122).
+  [[ -n ${DUCKEYE_FILE_COLUMN:-} && $mode == raw && -n ${as_data:-}${extract_kind:-} ]] &&
+    from="(SELECT '$src' AS file_path, * FROM $from)"
 
   # DuckDB's .mode jsonlines prints an EXTENSION-DEFINED type's label UNQUOTED at the
   # top level -- {"semantic_type":DEFINITION_MODULE} -- which is not valid JSON. The same
@@ -3485,9 +3699,15 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
   target_query="SELECT *${ast_safe} FROM $from"
   [[ -n $where ]] && target_query+=" WHERE $where"
   [[ -n $limit ]] && target_query+=" LIMIT $limit"
+  # An AST selection (-Q, -F) on source code defaults to five columns: the full 28 are
+  # mostly nested structs and always-NULL fields. `-c '*'` keeps them all.
+  [[ -z $columns && $mode != summary && $mode != profile && $from == ast_select\(* ]] &&
+    columns=file_path,name,type,start_line,end_line
   # -c projects AFTER -w and -l, so a filter can test a column the output leaves out.
   # Each name is quoted as an identifier: `-c 'Name,Model ID'` needs no SQL quoting.
-  if [[ -n $columns ]]; then
+  if [[ $columns == '*' ]]; then
+    :
+  elif [[ -n $columns ]]; then
     cols_sql=
     IFS=, read -ra col_list <<<"$columns"
     for c in "${col_list[@]}"; do
@@ -3961,7 +4181,7 @@ case "$case_key" in                # NB: patterns unquoted, or globbing is disab
     # bytes. Note duck_block_code takes (language, content), in that order.
     if [[ -n ${selector:-} ]]; then
       premacro+="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src'$ast_lang_arg, peek := 'full');
-CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM ast_select_from('__ast', '$(q "$selector")'); "
+${SELOPT_OFF}CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM ast_select_from('__ast', '$(q "$selector")'); ${SELOPT_ON}"
       # All definitions: the outline renders them, with their signature headings. Any
       # statement: print each OUTERMOST match as source, in file order -- a nested match
       # is already inside its ancestor's text. A statement prints as the WHOLE source
@@ -4003,12 +4223,18 @@ CREATE OR REPLACE TEMP TABLE __sel AS
       doc="SELECT CASE
   WHEN (SELECT coalesce(bool_and(is_definition(semantic_type) AND is_construct(flags) AND name IS NOT NULL), true) FROM __sel)
   THEN (SELECT list(block) FROM ast_to_blocks_from('__seldoc'))
-  ELSE (SELECT flatten(list(duckeye_code_at(s.language, $stmt_text, s.start_line)
-                            ORDER BY s.file_path, s.start_line, s.node_id))
-        FROM __sel s JOIN (SELECT file_path, peek FROM __ast WHERE depth = 0) r ON r.file_path = s.file_path
-        WHERE NOT EXISTS (SELECT 1 FROM __sel p WHERE p.file_path = s.file_path
-                          AND p.node_id < s.node_id AND s.node_id <= p.node_id + p.descendant_count))
+  ELSE (SELECT flatten(list(CASE WHEN many AND rn = 1 THEN list_concat([duck_block_heading(file_path, 1)], c) ELSE c END
+                            ORDER BY file_path, start_line, node_id))
+        FROM (SELECT s.file_path, s.start_line, s.node_id,
+                     ${DUCKEYE_FILE_COLUMN:+true OR }(SELECT count(*) FROM __ast WHERE depth = 0) > 1 AS many,
+                     row_number() OVER (PARTITION BY s.file_path ORDER BY s.start_line, s.node_id) AS rn,
+                     duckeye_code_at(s.language, $stmt_text, s.start_line) AS c
+              FROM __sel s JOIN (SELECT file_path, peek FROM __ast WHERE depth = 0) r ON r.file_path = s.file_path
+              WHERE NOT EXISTS (SELECT 1 FROM __sel p WHERE p.file_path = s.file_path
+                                AND p.node_id < s.node_id AND s.node_id <= p.node_id + p.descendant_count)))
 END AS blocks"
+      # A match prints without its path, so over several FILEs (a glob, or a FILE list:
+      # DUCKEYE_FILE_COLUMN) the first match of each file gets a heading naming it (#126).
     elif [[ $mode == full ]]; then
       src_ast_pre="CREATE OR REPLACE TEMP TABLE __ast AS SELECT * FROM read_ast('$src'$ast_lang_arg, peek := 'full');
 CREATE OR REPLACE TEMP TABLE __sel AS SELECT * FROM __ast; "

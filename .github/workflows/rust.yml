@@ -18,6 +18,8 @@ jobs:
       DUCKDB_LIB_DIR: /opt/libduckdb
       DUCKDB_INCLUDE_DIR: /opt/libduckdb
       LD_LIBRARY_PATH: /opt/libduckdb
+      # A release duckeye-rs does not look in its build checkout for the script.
+      DUCKEYE_SCRIPT: ${{ github.workspace }}/duckeye
     steps:
       # fetch-depth: 0 for the tags test.sh checks (see test.yml).
       - uses: actions/checkout@v4
@@ -71,7 +73,7 @@ jobs:
       # Two sets, each against the script. The -S/-s/-Q/-T cases go to the script from
       # duckeye-rs: same stdout, stderr and exit code. Every tracked .md and .html file with
       # -t md, text, html and blocks renders natively: same stdout and exit code (stderr is
-      # not compared). It fails if no case ran natively. Other flags and formats are not here.
+      # not compared). It fails if fewer than 4 cases per listed file ran natively. Other flags and formats are not here.
       - name: Parity, script-route cases and native md/html renders
         run: scripts/parity.sh ./duckeye target/release/duckeye-rs
 
@@ -123,3 +125,5 @@ jobs:
           grep -q 'test result: ok. 4 passed' /tmp/dispatch-tests.txt
           cargo test -p duckeye-app --lib -- front_matter:: | tee /tmp/frontmatter-test.txt
           grep -q 'test result: ok. 1 passed' /tmp/frontmatter-test.txt
+          cargo test -p duckeye-app --lib -- lock_reads:: | tee /tmp/lockreads-test.txt
+          grep -q 'test result: ok. 11 passed' /tmp/lockreads-test.txt

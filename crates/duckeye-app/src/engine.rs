@@ -178,22 +178,33 @@ pub fn code_toc(conn: &Connection, path: &str, language: &str) -> Vec<TocEntry> 
 }
 
 /// A source file's definitions (class views): None for a language without a grammar, or a file sitting_duck cannot parse.
-pub fn definitions(conn: &Connection, path: &str, language: &str) -> Option<Vec<duckeye_core::classes::Definition>> {
-    let sql = duckeye_core::classes::definitions_sql(language)?;
-    let mut st = conn.prepare(&sql).ok()?;
+pub fn definitions(conn: &Connection, path: &str, language: &str) -> Result<Option<Vec<duckeye_core::classes::Definition>>, String> {
+    let Some(sql) = duckeye_core::classes::definitions_sql(language) else { return Ok(None) };
+    let Ok(mut st) = conn.prepare(&sql) else { return Ok(None) };
     let rows = st.query_map([path], |r| Ok(duckeye_core::classes::Definition { name: r.get(0)?, kind: r.get::<_, Option<String>>(1)?.unwrap_or_default(), signature: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-        start_line: r.get::<_, i64>(3)? as u32, end_line: r.get::<_, i64>(4)? as u32, nest: r.get::<_, i64>(5)? as u32 })).ok()?;
-    rows.collect::<Result<Vec<_>, _>>().ok()
+        start_line: r.get::<_, i64>(3)? as u32, end_line: r.get::<_, i64>(4)? as u32, nest: r.get::<_, i64>(5)? as u32 }));
+    refusal_as_error(rows.and_then(|r| r.collect::<Result<Vec<_>, _>>()))
 }
 
-/// A log's events (class views): None for text that is no log, and for a log with no events.
-pub fn events(conn: &Connection, path: &str) -> Option<Vec<duckeye_core::classes::Event>> {
-    log_summary(conn, path)?;
-    let mut st = conn.prepare(&duckeye_core::classes::events_sql()).ok()?;
+/// #78: the lock's refusal is an error the caller sees; any other failure keeps its old meaning, None.
+/// The engine's messages: "Permission Error" (allowed_directories) and "locked" (lock_configuration).
+fn refusal_as_error<T>(r: Result<T, duckdb::Error>) -> Result<Option<T>, String> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_refusal(&e.to_string()) => Err(e.to_string()),
+        Err(_) => Ok(None),
+    }
+}
+
+pub fn is_refusal(message: &str) -> bool { message.contains("Permission Error") || message.contains("locked") }
+
+/// A log's events (class views): None for a log with no events. The caller asks `log_summary` first
+/// whether it is a log, and keeps that answer (the guess is slow).
+pub fn events(conn: &Connection, path: &str) -> Result<Option<Vec<duckeye_core::classes::Event>>, String> {
+    let Ok(mut st) = conn.prepare(&duckeye_core::classes::events_sql()) else { return Ok(None) };
     let rows = st.query_map([path], |r| Ok(duckeye_core::classes::Event { section: r.get(0)?, severity: r.get(1)?, status: r.get(2)?, message: r.get(3)?, ref_file: r.get(4)?,
-        ref_line: r.get::<_, i64>(5)? as u32, error_code: r.get(6)?, test_name: r.get(7)?, log_line_start: r.get::<_, i64>(8)? as u32, log_line_end: r.get::<_, i64>(9)? as u32 })).ok()?;
-    let v = rows.collect::<Result<Vec<_>, _>>().ok()?;
-    (!v.is_empty()).then_some(v)
+        ref_line: r.get::<_, i64>(5)? as u32, error_code: r.get(6)?, test_name: r.get(7)?, log_line_start: r.get::<_, i64>(8)? as u32, log_line_end: r.get::<_, i64>(9)? as u32 }));
+    Ok(refusal_as_error(rows.and_then(|r| r.collect::<Result<Vec<_>, _>>()))?.filter(|v| !v.is_empty()))
 }
 
 /// A log's summary (#24): duck_hunt's format, counts and failures. None for text that is no log
@@ -512,7 +523,23 @@ mod tests {
         let run = |sql: String| conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE r AS FROM sqlite_query('duckeye_src', '{}')", sql.replace('\'', "''"))).map_err(|e| e.to_string());
         let before = std::fs::metadata(&outside).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let spill = "PRAGMA temp_store = FILE; PRAGMA cache_size = 10; WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 100000) SELECT count(*) AS n FROM (SELECT randomblob(200) AS b FROM c ORDER BY b)";
+        // One statement with no PRAGMA: a newer sqlite_scanner refuses a PRAGMA on a READ_ONLY attach,
+        // and the spill never ran. The sort (20 MB past SQLite's default 2 MB page cache) goes to disk.
+        let spill = "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 100000) SELECT count(*) AS n FROM (SELECT randomblob(200) AS b FROM c ORDER BY b)";
+        // The spill ran: SQLite's documented `sqlite3_temp_directory` points its temp files at a folder this
+        // test watches (SQLITE_TMPDIR did not move them in this process). Without this, "nothing outside"
+        // would pass on a spill that never happened. The setting is put back after the one run.
+        let probe = root.join("probe");
+        std::fs::create_dir_all(&probe).unwrap();
+        // Safety: a live handle; the symbol is SQLite's `char *sqlite3_temp_directory`, read by each temp file's creation.
+        let dir = unsafe { libc::dlsym(duckdb_handle().unwrap(), c"sqlite3_temp_directory".as_ptr()) }.cast::<*mut std::os::raw::c_char>();
+        assert!(!dir.is_null(), "this engine does not export sqlite3_temp_directory");
+        let mine = std::ffi::CString::new(probe.display().to_string()).unwrap().into_raw();
+        let probed = std::fs::metadata(&probe).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let ran = unsafe { let old = *dir; *dir = mine; let r = run(spill.into()); *dir = old; r };
+        ran.unwrap();
+        assert_ne!(std::fs::metadata(&probe).unwrap().modified().unwrap(), probed, "the spill made no temp file: this test checks nothing");
         let asked: Vec<_> = [format!("PRAGMA temp_store_directory = '{o}'; SELECT 1 AS x"), format!("PRAGMA main.Temp_Store_Directory('{o}'); SELECT 1 AS x"),
             format!("SELECT * FROM pragma_temp_store_directory('{o}')"), format!("PRAGMA data_store_directory = '{o}'; SELECT 1 AS x")]
             .into_iter().map(|sql| { let r = run(sql.clone()); let _ = run(spill.into()); (sql, r) }).collect();

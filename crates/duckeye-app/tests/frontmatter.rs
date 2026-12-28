@@ -10,7 +10,7 @@ fn open(state: &AppState, dir: &std::path::Path, name: &str, text: &str, output:
     let path = dir.join(name);
     std::fs::write(&path, text).unwrap();
     let a = json!({ "share": { "kind": "file", "path": path.display().to_string(), "mime": "text/markdown", "name": name },
-        "output": output, "reading": true, "docVariant": "reader", "mode": "doc",
+        "output": output, "reading": true, "codeFormat": "view", "logFormat": "view", "codeVariant": "definitions", "logVariant": "sections", "logHide": "", "mode": "doc",
         "dataOutput": "view", "dataVariant": "table", "vizOutput": "view", "vizChart": "auto",
         "vizX": "", "vizY": "", "vizS": "", "vizBy": "", "rowLimit": 1000, "more": 0, "style": "deepfield", "theme": "auto",
         "assetOrigin": "http://tauri.localhost", "query": "", "parseAs": "", "original": false, "held": [], "localNetwork": true });
@@ -28,8 +28,11 @@ fn shown_front_matter(view: &Value) -> &str {
 #[test]
 fn front_matter_shows_in_the_doc_view() {
     let dir = std::env::temp_dir().join(format!("duckeye-app-frontmatter-{}", std::process::id()));
+    // Files go in the cache's shared/ folder: SQL reads only the copy folders (#137).
+    let cache = dir.clone();
+    let dir = cache.join("shared");
     std::fs::create_dir_all(&dir).unwrap();
-    let state = AppState::new(Ok(dir.clone()), None);
+    let state = AppState::new(Ok(cache.clone()), None);
 
     // YAML, with text that must be escaped and must not end the block early.
     let view = open(&state, &dir, "y.md", "---\ntitle: \"Ducks & <b>geese</b> </script>\"\ntags: [pond]\n---\n\n# Head\n\ntext\n", "view");
@@ -56,5 +59,5 @@ fn front_matter_shows_in_the_doc_view() {
     let (d, body) = (view["document"].as_str().unwrap(), view["shown"].as_str().unwrap());
     assert!(body.starts_with("<h1") && d.contains(body), "unchanged: {body}");
     assert!(!d.contains("<pre class=\"frontmatter\">"));
-    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&cache).ok();
 }

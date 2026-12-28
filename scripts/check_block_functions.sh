@@ -37,8 +37,8 @@ TARGET=${1:-./duckeye}
 # list above, from the opposite direction. Any extension duckeye loads for ANY format
 # belongs here, not only the ones it always loads.
 #
-# quackie_stack is here for -f transcript (read_session). It is not on the community
-# registry, so CI cannot install it: owner_of names it, and read_session is reported
+# quackie_stack is here for -f transcript (read_session). CI does not install it
+# (duckeye --init does not): owner_of names it, and read_session is reported
 # UNVERIFIABLE there, not UNRESOLVED.
 : "${DUCKEYE_CHECK_EXTS:=$DUCKEYE_BASE webbed markdown panduck sitting_duck zim pdf excel yaml toml zipfs duck_tails read_lines textplot quackie_stack duck_hunt}"
 
@@ -116,7 +116,7 @@ owner_of() {
       # extension moved to Query.Farm's own repository.
       textplot)     case $fn in tp_*)                       printf 'textplot';     return 0 ;; esac ;;
       # quackie_stack's reader is read_session, not quackie_stack_*, so the default arm
-      # cannot defend it. The registry does not serve quackie_stack at all.
+      # cannot defend it. CI does not install quackie_stack.
       quackie_stack) case $fn in read_session|read_session_*) printf 'quackie_stack'; return 0 ;; esac ;;
       *)            case $fn in "${e}_"*)                  printf '%s' "$e";      return 0 ;; esac ;;
     esac

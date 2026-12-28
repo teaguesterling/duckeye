@@ -182,8 +182,8 @@ $ duckeye -f data:json events.json          # the same as -d -f json
 `ast:LANG` is duckeye's own sitting_duck route and needs no panduck. `log` reads
 through duck_hunt, with no panduck call. `duckeye --init` and `duckeye --update`
 install duck_hunt; without it `-f log` exits 2. `transcript` needs no panduck: duckeye
-calls quackie_stack directly. quackie_stack is not on the community registry, so build
-it from its repository and install it by hand.
+calls quackie_stack directly. quackie_stack is on the community registry, but duckeye does not install it:
+run `INSTALL quackie_stack FROM community`.
 `-Q` works on `ast` and `log`, not yet on `transcript`. On a log it selects `tool`, `file` and
 `event` nodes (`-Q 'event[level=error]'`); see [docs/formats.md](docs/formats.md#-q-on-a-log).
 An unknown family exits 64 and lists the five.
@@ -235,7 +235,7 @@ Input file paths support glob patterns across document, AST, and raw modes:
 
 ```console
 $ duckeye -T 'src/**/*.py'             # outline all Python files in a directory tree
-# Known issue (v0.28.0): use one file at a time; a glob mixes the outlines.
+# Known issue (v0.29.1): use one file at a time; a glob mixes the outlines.
 $ duckeye -Q '.func' 'src/**/*.rs'      # extract all Rust functions across files
 $ duckeye -d 'data/*.parquet'          # query across parquet shards
 ```
@@ -930,7 +930,8 @@ it to `DUCKEYE_EXTS`.
 -o, --output FILE      write to FILE instead of stdout (names a FILE, not a format)
     --color WHEN       auto (default), always, never
 -w, --where EXPR       SQL WHERE clause; implies data mode
--c, --columns A,B      keep only these columns (names quoted for you); implies data mode
+-c, --columns A,B      keep only these columns (names quoted for you); implies data mode.
+                       -Q on source code keeps file_path,name,type,start_line,end_line; -c '*' keeps all
 -x, --as-data          read a selection as data: a lone table becomes its rows
 -E, --extract SPEC     select and read as data: table:2, code:1, table#my-info
 -n, --number           number source code lines by file line, like cat -n

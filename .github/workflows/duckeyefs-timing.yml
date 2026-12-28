@@ -1,0 +1,60 @@
+name: duckeyefs-timing
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Times the main duckeyefs operations on the base commit and on the new one, in one job on one
+# machine (bench/latency.py --compare). Its own workflow, so that a timing failure does not hide
+# a test failure. The base is HEAD^1: the previous commit on a push to main, and the branch tip
+# that a pull request's merge commit merges into.
+jobs:
+  timing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 19
+    env:
+      DUCKDB_LIB_DIR: /opt/libduckdb
+      DUCKDB_INCLUDE_DIR: /opt/libduckdb
+      LD_LIBRARY_PATH: /opt/libduckdb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y fuse3
+
+      - name: Install DuckDB 2.0.1 (CLI and libduckdb)
+        run: |
+          base=https://github.com/duckdb/duckdb/releases/download/v2.0.1
+          curl -fsSL "$base/duckdb-cli-linux-amd64.tar.gz" -o /tmp/duckdb.tar.gz
+          tar -xzf /tmp/duckdb.tar.gz -C /tmp
+          sudo install /tmp/duckdb /usr/local/bin/
+          duckdb --version
+          sudo mkdir -p /opt/libduckdb
+          curl -fsSL "$base/duckdb-shared-libs-linux-amd64.tar.gz" -o /tmp/lib.tar.gz
+          sudo tar -xzf /tmp/lib.tar.gz -C /opt/libduckdb
+
+      - name: Initialize duckeye extensions
+        run: ./duckeye --init
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build head and base
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+          cargo build --release --manifest-path prototypes/duckeyefs/Cargo.toml
+          cargo build --release --manifest-path "$RUNNER_TEMP/base/prototypes/duckeyefs/Cargo.toml"
+
+      - name: Time base against head
+        run: |
+          python3 -I prototypes/duckeyefs/bench/latency.py --compare \
+            "$RUNNER_TEMP/base/prototypes/duckeyefs/target/release/duckeyefs" \
+            prototypes/duckeyefs/target/release/duckeyefs \
+            . "$RUNNER_TEMP/timing.tsv" \
+            --base-cli "$RUNNER_TEMP/base/duckeye" --head-cli "$PWD/duckeye"

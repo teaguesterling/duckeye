@@ -4368,6 +4368,22 @@ _n=$(printf '%s' "$_out" | python3 -c 'import json,sys; print(len(json.load(sys.
 _w=$(for _f in a.md b.md c.html; do $DUCKEYE -d -t jsonl "$MF/$_f"; done | grep -c .)
 [[ $_rc == 0 && -n $_n && $_n == "$_w" && $_n -gt 3 ]] && { pass=$((pass+1)); echo '  ok   #139: -d -t json over mixed FILEs is one JSON array with every row'; } ||
   { fail=$((fail+1)); printf '  FAIL #139: -d -t json over mixed FILEs (rc %s, rows %q of %q, err %q)\n' "$_rc" "$_n" "$_w" "${_err:0:120}"; }
+# #163: -d -t csv over a glob whose FIRST file has no match: the header is line 1, once, and no row is lost.
+mkdir -p "$MF/h163"
+printf '# N\n\nno code here\n' >"$MF/h163/aaa.md"
+printf '# One\n\n```python\ndef refresh_one():\n    pass\n```\n' >"$MF/h163/one.md"
+printf '# Zed\n\n```python\ndef refresh_zed():\n    pass\n```\n' >"$MF/h163/zzz.md"
+for _t in csv tsv; do
+  _run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t $_t -c file_path,section -Q 'code .func[name^=refresh]' '*.md'"
+  _out=${_out//$'\r'/}   # the csv writer ends lines with CRLF
+  [[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path[,$'\t']section && $(grep -c . <<<"$_out") == 3 && $(grep -c '^file_path' <<<"$_out") == 1 ]] && { pass=$((pass+1)); echo "  ok   #163: -t $_t over a glob whose first file has no match: header first, once, every row"; } ||
+    { fail=$((fail+1)); printf '  FAIL #163: -t %s glob, first file without match (rc %s, out %q, err %q)\n' "$_t" "$_rc" "${_out:0:100}" "${_err:0:120}"; }
+done
+# #164: -c file_path,... works on ONE markdown file as it does on a glob.
+_run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path,section -Q 'code .func[name^=refresh]' one.md"
+_out=${_out//$'\r'/}
+[[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path,section && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #164: -c file_path on one markdown file with -Q'; } ||
+  { fail=$((fail+1)); printf '  FAIL #164: -c file_path on one .md (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:100}" "${_err:0:120}"; }
 # #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"

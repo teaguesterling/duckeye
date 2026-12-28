@@ -2298,7 +2298,7 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
   _jsn=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
     [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == json ]] && _jsn=1
   done
-  _first=1; many_fail=; _ef=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX")
+  _first=1; _hdrdone=; many_fail=; _ef=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX")
   # -E and -x over several FILEs: each FILE's rows are read as JSONL (it keeps every column
   # of every table) and held until the last FILE is read. They are then written as ONE table
   # in the format asked for, columns joined by name, NULL where a FILE lacks one (#122, #137).
@@ -2315,8 +2315,14 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
       if [[ $_o == \[*\] && $_o != '[]' ]]; then
         printf '%s' "${_jfirst:-[}"; _jfirst=$',\n'; _o=${_o#\[}; printf '%s' "${_o%\]}"
       fi
-    elif [[ -n $_hdr && -z $_first ]]; then
-      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef" | tail -n +2; _r=${PIPESTATUS[0]}
+    elif [[ -n $_hdr ]]; then
+      # The header is the first line of the first run that PRINTS: a FILE with no match prints
+      # nothing, and must not use up the header (#163).
+      _o=$(DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"); _r=$?
+      if [[ -n $_o ]]; then
+        if [[ -z $_hdrdone ]]; then printf '%s\n' "$_o"; elif [[ $_o == *$'\n'* ]]; then printf '%s\n' "${_o#*$'\n'}"; fi
+        _hdrdone=1
+      fi
     else
       DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"; _r=$?
     fi
@@ -3670,7 +3676,8 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     else
       from="(SELECT unnest(b)${m_section:+, section} FROM __duckeye_m ORDER BY ord)"
       # Over many FILEs the matched blocks say which FILE they came from, as -d does (#121).
-      [[ -n ${DUCKEYE_FILE_COLUMN:-} && $mode == raw && -z ${as_data:-}${extract_kind:-} ]] &&
+      # One FILE gets it too when -c names it, so one command form serves a FILE and a glob (#164).
+      [[ ( -n ${DUCKEYE_FILE_COLUMN:-} || ",$columns," == *,file_path,* ) && $mode == raw && -z ${as_data:-}${extract_kind:-} ]] &&
         from="(SELECT '$src' AS file_path, * FROM $from)"
     fi
   elif [[ -n $as_data ]]; then

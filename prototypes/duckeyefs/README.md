@@ -767,3 +767,10 @@ needs a new file in a read-only folder.
 - A crash between the temp file and the rename leaves a `.duckeyefs-<pid>-<fh>.tmp` in the folder. (inferred, not run)
 - An external write in the short window before the rename is lost. (inferred)
 - `touch` on a writable view returns success and has no effect. (measured)
+
+## Folder layouts (`--layout a|b|c`, experimental)
+
+For a direct mount only. `a` is the default: `DIR/.@/FILE/`. `b` uses `DIR/_views/FILE/`, with the folder's own views in
+`_views/folder/`. `c` uses `DIR/FILE.views/`, with the folder's views in the hidden `DIR/.views/`. `b` and `c` use plain folder
+names (`sections/`, `functions/`, `query/`), do not list `as/`, and have a `README.md` in every folder. The entries are links,
+so `ls` and `tree` show them, and `rg --files`, `find` and `grep -r` do not enter them.

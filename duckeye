@@ -2290,9 +2290,11 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
       [[ ${keep[_j]} == "${!_i}" ]] && { unset 'keep[_j]'; keep=("${keep[@]}"); break; }
     done
   done
-  # csv and tsv write a header line: only the first run keeps it.
-  _hdr=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
-    [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == csv || ${keep[_j+1]} == tsv ]] && _hdr=1
+  # csv, tsv, md and html write a header: only the first run keeps it. csv and tsv have one
+  # header line, md two (cells, rule), html the rows up to the first </tr> (#168); md and html
+  # only under -d, where the rows are a table (-Q prints code blocks, one run per FILE: #126).
+  _hdr=; _hk=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
+    [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == csv || ${keep[_j+1]} == tsv || ( $mode == raw && ( ${keep[_j+1]} == md || ${keep[_j+1]} == html ) ) ]] && { _hdr=1; _hk=${keep[_j+1]}; }
   done
   # json prints one array per run: the runs are joined into one array, "[" first, "," between, "]" last (#139).
   _jsn=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
@@ -2320,7 +2322,10 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
       # nothing, and must not use up the header (#163).
       _o=$(DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"); _r=$?
       if [[ -n $_o ]]; then
-        if [[ -z $_hdrdone ]]; then printf '%s\n' "$_o"; elif [[ $_o == *$'\n'* ]]; then printf '%s\n' "${_o#*$'\n'}"; fi
+        if [[ -z $_hdrdone ]]; then printf '%s\n' "$_o"
+        elif [[ $_hk == html ]]; then [[ $_o == *$'</tr>\n'* ]] && printf '%s\n' "${_o#*$'</tr>\n'}"
+        elif [[ $_hk == md ]]; then _o=${_o#*$'\n'}; [[ $_o == *$'\n'* ]] && printf '%s\n' "${_o#*$'\n'}"
+        elif [[ $_o == *$'\n'* ]]; then printf '%s\n' "${_o#*$'\n'}"; fi
         _hdrdone=1
       fi
     else
@@ -3514,8 +3519,11 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
   # FILE with DUCKEYE_FILE_COLUMN set. Plain -d only: a selection or -x keeps its own shape.
   # panduck's readers (docx, odt, epub, ...) have no filename option, so a glob of those
   # has no column; a FILE list does, from the literal name.
+  # -c names file_path (spaces around a name do not matter): ONE FILE gets the column too, so one
+  # command form serves a FILE and a glob (#164, #166, #167).
+  _fpcol=; [[ ,${columns//[[:space:]]/}, == *,file_path,* ]] && _fpcol=1
   if [[ $mode == raw && -z ${selector:-}${as_data}${extract_kind}${find_query} && -z $fmt ]]; then
-    if [[ -n ${DUCKEYE_FILE_COLUMN:-} && ( $from == read_*_blocks\(* || $from == read_panduck_doc\(* || $from == doc_reader\(* || $from == "$md_reader" ) ]]; then
+    if [[ ( -n ${DUCKEYE_FILE_COLUMN:-} || ( -n $_fpcol && ( $f != *[\*\?\[]* || -e $f ) ) ) && ( $from == read_*_blocks\(* || $from == read_panduck_doc\(* || $from == doc_reader\(* || $from == "$md_reader" ) ]]; then
       from="(SELECT '$src' AS file_path, * FROM $from)"
     elif [[ $f == *[\*\?\[]* && ! -e $f ]]; then
       case $from in
@@ -3677,7 +3685,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       from="(SELECT unnest(b)${m_section:+, section} FROM __duckeye_m ORDER BY ord)"
       # Over many FILEs the matched blocks say which FILE they came from, as -d does (#121).
       # One FILE gets it too when -c names it, so one command form serves a FILE and a glob (#164).
-      [[ ( -n ${DUCKEYE_FILE_COLUMN:-} || ",$columns," == *,file_path,* ) && $mode == raw && -z ${as_data:-}${extract_kind:-} ]] &&
+      [[ ( -n ${DUCKEYE_FILE_COLUMN:-} || -n $_fpcol ) && $mode == raw && -z ${as_data:-}${extract_kind:-} ]] &&
         from="(SELECT '$src' AS file_path, * FROM $from)"
     fi
   elif [[ -n $as_data ]]; then
@@ -3706,9 +3714,9 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
   target_query="SELECT *${ast_safe} FROM $from"
   [[ -n $where ]] && target_query+=" WHERE $where"
   [[ -n $limit ]] && target_query+=" LIMIT $limit"
-  # An AST selection (-Q, -F) on source code defaults to five columns: the full 28 are
-  # mostly nested structs and always-NULL fields. `-c '*'` keeps them all.
-  [[ -z $columns && $mode != summary && $mode != profile && $from == ast_select\(* ]] &&
+  # An AST selection (-Q, -F) or the plain -d rows of source code default to five columns: the
+  # full 24 are mostly nested structs and always-NULL fields. `-c '*'` keeps them all (#149, #169).
+  [[ -z $columns && $mode != summary && $mode != profile && ( $from == ast_select\(* || ( $mode == raw && $from == read_ast\(* ) ) ]] &&
     columns=file_path,name,type,start_line,end_line
   # -c projects AFTER -w and -l, so a filter can test a column the output leaves out.
   # Each name is quoted as an identifier: `-c 'Name,Model ID'` needs no SQL quoting.

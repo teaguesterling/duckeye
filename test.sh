@@ -4337,6 +4337,13 @@ _run $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/n.ipynb"
 _run $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/bad.docx"
 [[ $_rc != 0 && $_err == *bad.docx* && $_out == *a.md* ]] && { pass=$((pass+1)); echo '  ok   #118: a FILE that fails in a list exits non-zero and is named'; } ||
   { fail=$((fail+1)); printf '  FAIL #118: failing FILE in a list (rc %s, err %q)\n' "$_rc" "${_err:0:160}"; }
+# #121: the children of a FILE list run in parallel; the rows, the stderr lines, and the exit
+# status must be what a serial run (DUCKEYE_JOBS=1) gives, bad and missing FILEs included.
+_par="$DUCKEYE -d -t csv -c file_path '$MF/a.md' '$MF/bad.docx' '$MF/none.md' '$MF/a.md' 2>&1; echo rc=\$?"
+_run bash -c "DUCKEYE_JOBS=1 $_par"; _ser=$_out
+_run bash -c "DUCKEYE_JOBS=4 $_par"
+[[ -n $_ser && $_out == "$_ser" && $_ser == *bad.docx* && $_ser == *none.md* ]] && { pass=$((pass+1)); echo '  ok   #121: parallel FILE list equals the serial run, bad and missing FILEs included'; } ||
+  { fail=$((fail+1)); printf '  FAIL #121: parallel differs from serial (serial %q, parallel %q)\n' "${_ser:0:200}" "${_out:0:200}"; }
 # #119, #120: a quoted glob gives the same rows as the list the shell would make of it.
 mkdir -p "$MF/dx" "$MF/mix"
 if command -v pandoc >/dev/null; then

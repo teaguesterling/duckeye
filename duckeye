@@ -2218,7 +2218,8 @@ need_tmp() {
   [[ -n $tmp ]] && return
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/duckeye.XXXXXX") || die 'cannot create temp directory'
 }
-trap '[[ -n $tmp ]] && rm -rf "$tmp"' EXIT
+_pd=
+trap '[[ -n $tmp ]] && rm -rf "$tmp"; [[ -n $_pd ]] && rm -rf "$_pd"' EXIT
 # -F and -R write their payloads from inside $(...), so they get the folder up front.
 [[ -n ${find_query:-} || -n ${rank_criterion:-} ]] && need_tmp
 
@@ -2305,22 +2306,51 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
   # of every table) and held until the last FILE is read. They are then written as ONE table
   # in the format asked for, columns joined by name, NULL where a FILE lacks one (#122, #137).
   _tab=; _acc=; [[ -n ${as_data:-}${extract_kind:-} ]] && { _tab=1; _acc=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX"); }
+  # The children run in parallel (#121): up to DUCKEYE_JOBS at once (default the CPU count, at most 8;
+  # 1 turns it off), each into its own files. The loop below then reads the files in FILE order, so the
+  # rows, the stderr lines and the status come out as a serial run gives them. A terminal on stdout,
+  # and a "-" (standard input) among the FILEs, keep the serial run.
+  _jobs=${DUCKEYE_JOBS:-$(nproc 2>/dev/null || echo 1)}
+  [[ $_jobs =~ ^[0-9]+$ ]] || _jobs=1
+  [[ -z ${DUCKEYE_JOBS:-} ]] && (( _jobs > 8 )) && _jobs=8
+  for _a in "$@"; do [[ $_a == - ]] && _jobs=1; done
+  if (( _jobs > 1 && $# > 1 )) && [[ ! -t 1 ]] && _pd=$(mktemp -d "${TMPDIR:-/tmp}/duckeye-many.XXXXXX"); then
+    _n=0
+    for _a in "$@"; do
+      _n=$((_n+1))
+      [[ $_a == -?* ]] && _a=./$_a
+      [[ $_a != *://* && ! -r $_a ]] && continue
+      while (( $(jobs -rp | wc -l) >= _jobs )); do wait -n; done
+      ( DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" ${_tab:+-t jsonl} "$_a" \
+          2>"$_pd/$_n.err" >"$_pd/$_n.out" </dev/null; echo $? >"$_pd/$_n.rc" ) &
+    done
+    wait
+  else _pd=; fi
+  # One child's result: its stdout on stdout, its stderr in $_ef, its status returned. With _pd set
+  # it is read back from the files the parallel run left.
+  _child() {
+    if [[ -n $_pd ]]; then cat "$_pd/$_n.err" >"$_ef"; cat "$_pd/$_n.out"; return "$(<"$_pd/$_n.rc")"
+    elif [[ -n $_tab ]]; then DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" -t jsonl "$1" 2>"$_ef"
+    else DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$1" 2>"$_ef"; fi
+  }
+  _n=0
   for _a in "$@"; do
+    _n=$((_n+1))
     [[ $_a == -?* ]] && _a=./$_a   # a name that starts with - is a file, never an option
     if [[ $_a != *://* && $_a != - && ! -r $_a ]]; then
       printf 'duckeye: cannot read %s\n' "$_a" >&2; many_miss=1; continue
     fi
     if [[ -n $_tab ]]; then
-      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" -t jsonl "$_a" 2>"$_ef" >>"$_acc"; _r=$?
+      _child "$_a" >>"$_acc"; _r=$?
     elif [[ -n $_jsn && -z $_tab ]]; then
-      _o=$(DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"); _r=$?
+      _o=$(_child "$_a"); _r=$?
       if [[ $_o == \[*\] && $_o != '[]' ]]; then
         printf '%s' "${_jfirst:-[}"; _jfirst=$',\n'; _o=${_o#\[}; printf '%s' "${_o%\]}"
       fi
     elif [[ -n $_hdr ]]; then
       # The header is the first line of the first run that PRINTS: a FILE with no match prints
       # nothing, and must not use up the header (#163).
-      _o=$(DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"); _r=$?
+      _o=$(_child "$_a"); _r=$?
       if [[ -n $_o ]]; then
         if [[ -z $_hdrdone ]]; then printf '%s\n' "$_o"
         elif [[ $_hk == html ]]; then [[ $_o == *$'</tr>\n'* ]] && printf '%s\n' "${_o#*$'</tr>\n'}"
@@ -2329,7 +2359,7 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
         _hdrdone=1
       fi
     else
-      DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" "$_a" 2>"$_ef"; _r=$?
+      _child "$_a"; _r=$?
     fi
     cat "$_ef" >&2
     _first=
@@ -2359,7 +2389,7 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
     fi
   fi
   [[ -n $_jsn ]] && { [[ -n ${_jfirst:-} ]] && printf ']\n' || printf '[]\n'; }
-  rm -f "$_ef" "${_acc:-}"
+  rm -f "$_ef" "${_acc:-}"; [[ -n $_pd ]] && rm -rf "$_pd"
   [[ -n $many_fail ]] && many_rc=70
   exit "$many_rc"
 fi

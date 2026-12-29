@@ -4384,6 +4384,23 @@ _run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path,secti
 _out=${_out//$'\r'/}
 [[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path,section && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #164: -c file_path on one markdown file with -Q'; } ||
   { fail=$((fail+1)); printf '  FAIL #164: -c file_path on one .md (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:100}" "${_err:0:120}"; }
+# #166: spaces around a -c name do not change which columns exist (one markdown file).
+_run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t csv -c 'section, file_path' -Q 'code .func[name^=refresh]' one.md"
+_out=${_out//$'\r'/}
+[[ $_rc == 0 && $(head -n1 <<<"$_out") == section,file_path && $(grep -c . <<<"$_out") == 2 && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #166: -c with a space before file_path on one markdown file'; } ||
+  { fail=$((fail+1)); printf '  FAIL #166: -c "section, file_path" on one .md (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:100}" "${_err:0:120}"; }
+# #167: -d -c file_path,... without -Q works on ONE markdown file as it does over several.
+_run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t csv -c file_path,section one.md"
+_out=${_out//$'\r'/}
+[[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path,section && $(grep -c . <<<"$_out") -gt 2 && $_out == *one.md,* && $_err != *Error* ]] && { pass=$((pass+1)); echo '  ok   #167: -d -c file_path on one markdown file without -Q'; } ||
+  { fail=$((fail+1)); printf '  FAIL #167: -d -c file_path on one .md, no -Q (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:100}" "${_err:0:120}"; }
+# #168: -t md and -t html over a glob are ONE table with one header, as csv and tsv are.
+_run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t md -c file_path,section -Q 'code .func[name^=refresh]' '*.md'"
+[[ $_rc == 0 && $(grep -c 'file_path' <<<"$_out") == 1 && $_out == *one.md* && $_out == *zzz.md* ]] && { pass=$((pass+1)); echo '  ok   #168: -t md over a glob is one table, one header'; } ||
+  { fail=$((fail+1)); printf '  FAIL #168: -t md over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:200}" "${_err:0:120}"; }
+_run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t html -c file_path,section -Q 'code .func[name^=refresh]' '*.md'"
+[[ $_rc == 0 && $(grep -c "<th>file_path" <<<"$_out") == 1 && $_out == *one.md* && $_out == *zzz.md* ]] && { pass=$((pass+1)); echo '  ok   #168: -t html over a glob is one header'; } ||
+  { fail=$((fail+1)); printf '  FAIL #168: -t html over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:200}" "${_err:0:120}"; }
 # #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"

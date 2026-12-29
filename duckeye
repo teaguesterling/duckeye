@@ -3714,9 +3714,9 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
   target_query="SELECT *${ast_safe} FROM $from"
   [[ -n $where ]] && target_query+=" WHERE $where"
   [[ -n $limit ]] && target_query+=" LIMIT $limit"
-  # An AST selection (-Q, -F) or the plain -d rows of source code default to five columns: the
-  # full 24 are mostly nested structs and always-NULL fields. `-c '*'` keeps them all (#149, #169).
-  [[ -z $columns && $mode != summary && $mode != profile && ( $from == ast_select\(* || ( $mode == raw && $from == read_ast\(* ) ) ]] &&
+  # An AST selection (-Q, -F) on source code defaults to five columns: the full 28 are
+  # mostly nested structs and always-NULL fields. `-c '*'` keeps them all.
+  [[ -z $columns && $mode != summary && $mode != profile && $from == ast_select\(* ]] &&
     columns=file_path,name,type,start_line,end_line
   # -c projects AFTER -w and -l, so a filter can test a column the output leaves out.
   # Each name is quoted as an identifier: `-c 'Name,Model ID'` needs no SQL quoting.

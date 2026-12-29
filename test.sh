@@ -4401,30 +4401,6 @@ _run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t md -c file_path,sectio
 _run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t html -c file_path,section -Q 'code .func[name^=refresh]' '*.md'"
 [[ $_rc == 0 && $(grep -c "<th>file_path" <<<"$_out") == 1 && $_out == *one.md* && $_out == *zzz.md* ]] && { pass=$((pass+1)); echo '  ok   #168: -t html over a glob is one header'; } ||
   { fail=$((fail+1)); printf '  FAIL #168: -t html over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:200}" "${_err:0:120}"; }
-# #169: -d on a source file without -Q has the #149 five-column default; -c '*' and a user -c win; -w still sees every column.
-mkdir -p "$MF/h169"
-printf 'def alpha():\n    return 1\n\n\ndef beta():\n    return 2\n' >"$MF/h169/app.py"
-printf 'a,b\n1,2\n' >"$MF/h169/d.csv"
-_run bash -c "cd '$MF/h169' && ${SCRIPT/#.\//$PWD/} -d -t csv -w \"type='function_definition'\" app.py"
-_out=${_out//$'\r'/}
-[[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path,name,type,start_line,end_line && $(grep -c . <<<"$_out") == 3 ]] && { pass=$((pass+1)); echo '  ok   #169: -d -w on a source file has the five-column default'; } ||
-  { fail=$((fail+1)); printf '  FAIL #169: -d -w on a source file (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:160}" "${_err:0:120}"; }
-_run bash -c "cd '$MF/h169' && ${SCRIPT/#.\//$PWD/} -d -t csv -w \"depth=1 AND type='function_definition'\" app.py"
-_out=${_out//$'\r'/}
-[[ $_rc == 0 && $(head -n1 <<<"$_out") == file_path,name,type,start_line,end_line && $(grep -c . <<<"$_out") == 3 ]] && { pass=$((pass+1)); echo '  ok   #169: -w on a column outside the default still filters'; } ||
-  { fail=$((fail+1)); printf '  FAIL #169: -w on a hidden column (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:160}" "${_err:0:120}"; }
-_run bash -c "cd '$MF/h169' && ${SCRIPT/#.\//$PWD/} -d -t csv -c '*' -w \"type='function_definition'\" app.py"
-_out=${_out//$'\r'/}
-[[ $_rc == 0 && $(head -n1 <<<"$_out" | tr ',' '\n' | grep -c .) -gt 20 ]] && { pass=$((pass+1)); echo "  ok   #169: -d -c '*' on a source file keeps every column"; } ||
-  { fail=$((fail+1)); printf '  FAIL #169: -d -c * on a source file (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:100}" "${_err:0:120}"; }
-_run bash -c "cd '$MF/h169' && ${SCRIPT/#.\//$PWD/} -d -t csv -c name,end_line -w \"type='function_definition'\" app.py"
-_out=${_out//$'\r'/}
-[[ $_rc == 0 && $(head -n1 <<<"$_out") == name,end_line ]] && { pass=$((pass+1)); echo '  ok   #169: a user -c wins over the default'; } ||
-  { fail=$((fail+1)); printf '  FAIL #169: user -c on a source file (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:100}" "${_err:0:120}"; }
-_run bash -c "cd '$MF/h169' && ${SCRIPT/#.\//$PWD/} -d -t csv d.csv"
-_out=${_out//$'\r'/}
-[[ $_rc == 0 && $(head -n1 <<<"$_out") == a,b ]] && { pass=$((pass+1)); echo '  ok   #169: -d on a data file keeps its own columns'; } ||
-  { fail=$((fail+1)); printf '  FAIL #169: -d on a data file (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:100}" "${_err:0:120}"; }
 # #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"

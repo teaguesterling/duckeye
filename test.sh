@@ -4344,6 +4344,26 @@ _run bash -c "DUCKEYE_JOBS=1 $_par"; _ser=$_out
 _run bash -c "DUCKEYE_JOBS=4 $_par"
 [[ -n $_ser && $_out == "$_ser" && $_ser == *bad.docx* && $_ser == *none.md* ]] && { pass=$((pass+1)); echo '  ok   #121: parallel FILE list equals the serial run, bad and missing FILEs included'; } ||
   { fail=$((fail+1)); printf '  FAIL #121: parallel differs from serial (serial %q, parallel %q)\n' "${_ser:0:200}" "${_out:0:200}"; }
+# #121 (F3 of the PR review): the same check with a different FILE at each end, so a swap of the first
+# and the last FILE shows. The rows are compared with the serial run AND with the order the FILEs were given.
+_par2="$DUCKEYE -d -t csv -c file_path '$MF/a.md' '$MF/bad.docx' '$MF/none.md' '$MF/b.md' 2>&1; echo rc=\$?"
+_run bash -c "DUCKEYE_JOBS=1 $_par2"; _ser2=$_out
+_run bash -c "DUCKEYE_JOBS=4 $_par2"
+_ia=${_out%%a.md*}; _ib=${_out%%b.md*}
+[[ -n $_ser2 && $_out == "$_ser2" && ${#_ia} -lt ${#_ib} && $_ser2 == *bad.docx* ]] && { pass=$((pass+1)); echo '  ok   #121: parallel keeps FILE order with different first and last FILEs'; } ||
+  { fail=$((fail+1)); printf '  FAIL #121: first/last FILE order (serial %q, parallel %q)\n' "${_ser2:0:200}" "${_out:0:200}"; }
+# Which path ran: a mktemp that logs its calls. The parallel path makes one folder (mktemp -d .../duckeye-many.*).
+mkdir -p "$MF/shim"; _mk=$(command -v mktemp)
+printf '#!/bin/bash\necho "$*" >>"$MKLOG"\nexec %s "$@"\n' "$_mk" >"$MF/shim/mktemp"; chmod +x "$MF/shim/mktemp"
+# pathrun NAME JOBS WANT STDIN FILE...: WANT is the number of parallel folders the run makes (0 = serial).
+pathrun() { local n=$1 j=$2 want=$3 in=$4; shift 4; local log=$MF/shim/log.$RANDOM
+  : >"$log"; _out=$(printf '%s' "$in" | MKLOG=$log PATH="$MF/shim:$PATH" DUCKEYE_JOBS=$j $DUCKEYE -d -t csv -c file_path "$@" 2>&1); _rc=$?
+  local got; got=$(grep -c -- '^-d .*duckeye-many' "$log")
+  if [[ $got == "$want" && $_out == *a.md* && $_out == *b.md* ]]; then pass=$((pass+1)); printf '  ok   %s\n' "$n"
+  else fail=$((fail+1)); printf '  FAIL %s (parallel folders %s, want %s, rc %s, out %q)\n' "$n" "$got" "$want" "$_rc" "${_out:0:120}"; fi; }
+pathrun '#121: DUCKEYE_JOBS=4 on two FILEs takes the parallel path' 4 1 '' "$MF/a.md" "$MF/b.md"
+pathrun '#121: DUCKEYE_JOBS=1 takes the serial path' 1 0 '' "$MF/a.md" "$MF/b.md"
+pathrun '#121: a "-" among the FILEs keeps the serial path' 4 0 $'# S\n\nx\n' "$MF/a.md" - "$MF/b.md"
 # #119, #120: a quoted glob gives the same rows as the list the shell would make of it.
 mkdir -p "$MF/dx" "$MF/mix"
 if command -v pandoc >/dev/null; then

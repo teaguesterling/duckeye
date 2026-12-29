@@ -1683,6 +1683,21 @@ sniff_zip() {
   esac
 }
 
+# zip64_honest FILE -- refuse a zip64 docx, odt or epub whose part holds a different number of
+# bytes than its header declares (#74). panduck skips a part that fails to extract, so an epub
+# whose content page declares 2000 bytes and holds 300 MiB read as empty with exit 0. Only a
+# zip64 entry (version needed 4.5) is read, and only up to its declared size + 1 byte.
+zip64_honest() {
+  command -v unzip >/dev/null || return 0
+  local size name got
+  while IFS=$'\t' read -r size name; do
+    got=$(unzip -p "$1" "${name//[\[\]*?\\]/\\&}" 2>/dev/null | head -c $((size + 1)) | wc -c)
+    (( got == size )) || die "$1: size mismatch in zip64 part $name: its header declares $size bytes, it holds ${got/#$((size+1))/more than $size}" 65
+  done < <(unzip -Z "$1" 2>/dev/null | awk '$2 + 0 >= 4.5 && $4 ~ /^[0-9]+$/ && NF >= 9 {
+      n = $0; for (i = 0; i < 8; i++) sub(/^ *[^ ]+ +/, "", n)
+      if (n !~ /\/$/) printf "%s\t%s\n", $4, n }')
+}
+
 # -T --tsv / -T --jsonl FILE...: one outline table over many files (duckeyefs spike, round 8).
 # One row per heading or definition, in one duckdb process:
 #   file kind level name start end lines words_incl_subsections
@@ -2796,6 +2811,7 @@ if [[ -n $norm && $norm != auto && -z $fam_fmt && $f != *\**&& $f != *\?* && $f 
   fi
 fi
 
+[[ $norm == docx || $norm == odt || $norm == epub ]] && [[ -f $f ]] && zip64_honest "$f"
 src=$(q "$f")
 # gsrc: for the readers that glob. A name that exists as written opens that file; one that does not
 # stays a glob (`-d 'data/*.parquet'`).

@@ -1287,6 +1287,32 @@ RICH
   has 'odt renders'     'alpha body'    $DUCKEYE "$TMP/doc.odt"
   has 'odt toc'         'Alpha'         $DUCKEYE -T "$TMP/doc.odt"
 
+  # #74: a zip64 epub whose content page declares 2000 bytes and holds 3 MiB. panduck's
+  # epub reader skips a part that fails to extract (epub_reader.cpp: `continue`), so the book
+  # read as empty with exit 0. The honest zip64 epub must still read.
+  python3 -I - "$TMP" <<'ZIP64EPUB'
+import struct, sys, zlib
+def build(path, lie=None, pad=0):
+    cont = b'<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+    opf = b'<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="i"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="i">x</dc:identifier><dc:title>T</dc:title><dc:language>en</dc:language></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>'
+    page = b'<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title></head><body><p>zip64 page text</p><!--' + b'A' * pad + b'--></body></html>'
+    out, cd = bytearray(), bytearray()
+    parts = [('mimetype', b'application/epub+zip'), ('META-INF/container.xml', cont), ('OEBPS/content.opf', opf), ('OEBPS/c.xhtml', page)]
+    for name, data in parts:
+        nb, crc = name.encode(), zlib.crc32(data) & 0xffffffff
+        z = zlib.compressobj(9, zlib.DEFLATED, -15); c = z.compress(data) + z.flush()
+        extra = struct.pack('<HHQQ', 1, 16, lie if lie and name == 'OEBPS/c.xhtml' else len(data), len(c))
+        off = len(out)
+        out += struct.pack('<IHHHHHIIIHH', 0x04034b50, 45, 0, 8, 0, 0x21, crc, 0xFFFFFFFF, 0xFFFFFFFF, len(nb), len(extra)) + nb + extra + c
+        cd += struct.pack('<IHHHHHHIIIHHHHHII', 0x02014b50, 45, 45, 0, 8, 0, 0x21, crc, 0xFFFFFFFF, 0xFFFFFFFF, len(nb), len(extra), 0, 0, 0, 0, off) + nb + extra
+    out += cd + struct.pack('<IHHHHIIH', 0x06054b50, 0, 0, 4, 4, len(cd), len(out), 0)
+    open(path, 'wb').write(out)
+build(sys.argv[1] + '/ok64.epub')
+build(sys.argv[1] + '/lie64.epub', lie=2000, pad=3 << 20)
+ZIP64EPUB
+  has        'zip64 epub, honest sizes, reads'        'zip64 page text'        $DUCKEYE -f epub "$TMP/ok64.epub"
+  dies_with  'zip64 epub, lying size, is refused'     'size mismatch'          $DUCKEYE -f epub "$TMP/lie64.epub"
+
   # -t md drops Word and LibreOffice paragraph styles (the duckeyefs spike): no
   # `::: {.first-paragraph}` divs, no `{.heading-1}` on headings. -t blocks keeps them.
   for _st in docx odt; do

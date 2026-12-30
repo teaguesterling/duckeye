@@ -4465,7 +4465,7 @@ for _s in TERM INT; do for _t in csv json; do
 done; done
 # #175 F2: the json join drops the last byte of each FILE's output without GNU-only `head -c -1`, and the result is the
 # same whether the child's output ends in a newline or not. The stub duckdb prints one fixed JSON array.
-printf '#!/bin/sh\nprintf "[\\n{\\"a\\":1}\\n]%s" "$STUB_END"\n' >"$MF/sig/bin/duckdb"
+printf '#!/bin/sh\nprintf "[\\n{\\"a\\":1}\\n]%%s" "$STUB_END"\n' >"$MF/sig/bin/duckdb"; chmod +x "$MF/sig/bin/duckdb"
 _ja=$(PATH="$MF/sig/bin:$PATH" STUB_END= DUCKEYE_JOBS=1 $DUCKEYE -d -t json "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
 _jb=$(PATH="$MF/sig/bin:$PATH" STUB_END=$'\n' DUCKEYE_JOBS=1 $DUCKEYE -d -t json "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
 _jw=$'[\n{"a":1},\n\n{"a":1}]\nrc=0'

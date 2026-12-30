@@ -1148,9 +1148,9 @@ q() { printf '%s' "${1//\'/\'\'}"; }
 # ast_select_from costs about 1 s to PLAN whatever the table's size: DuckDB's optimizer takes
 # 0.98 s of 1.24 s (sitting_duck#160). Three rules account for most of it. Wrap each
 # statement that calls the macro in SELOPT_OFF ... SELOPT_ON, so no other statement runs
-# without them. RESET puts the session default back, so a later query keeps its optimizer.
-SELOPT_OFF="SET disabled_optimizers = 'projection_pullup,join_order,cte_inlining'; "
-SELOPT_ON="RESET disabled_optimizers; "
+# without them. The ON puts back the value the session had before the OFF (a .duckdbrc SET stays), so a later query keeps its optimizer.
+SELOPT_OFF="SET VARIABLE __dopt = current_setting('disabled_optimizers'); SET disabled_optimizers = 'projection_pullup,join_order,cte_inlining'; "
+SELOPT_ON="SET disabled_optimizers = getvariable('__dopt'); "
 # glob_lit PATH: PATH as a name, for the readers that read a path as a glob (read_csv, read_json,
 # read_parquet, read_xlsx, read_text, read_lines, read_html_blocks, a bare 'file'): [ * ? match
 # themselves as [[] [*] [?]. A backslash keeps the path as it is: the escape fails with one
@@ -3755,7 +3755,11 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     columns=file_path,name,type,start_line,end_line
   # -c projects AFTER -w and -l, so a filter can test a column the output leaves out.
   # Each name is quoted as an identifier: `-c 'Name,Model ID'` needs no SQL quoting.
-  if [[ $columns == '*' ]]; then
+  # A `*` among the names keeps every column, once: the other names are already in it.
+  star=
+  IFS=, read -ra col_list <<<"$columns"
+  for c in "${col_list[@]}"; do c=${c//[[:space:]]/}; [[ $c == '*' ]] && star=1; done
+  if [[ -n $star ]]; then
     :
   elif [[ -n $columns ]]; then
     cols_sql=

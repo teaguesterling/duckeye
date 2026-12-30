@@ -2349,8 +2349,9 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
       _h=$(head -c 4 "$_of"); _t=$(tail -c 2 "$_of")
       if [[ $_h == \[* && $_h != '[]' && $_t == *\] ]]; then
         printf '%s' "${_jfirst:-[}"; _jfirst=$',\n'
-        # awk drops the last newline whether or not the child ended with one (head -c -1 is GNU only).
-        sed -e '1s/^\[//' -e '$s/\]$//' "$_of" | awk 'NR>1{printf "\n"} {printf "%s",$0}'
+        # awk cuts the "[" and the "]" and drops the last newline, whether or not the child ended with one
+        # (head -c -1 is GNU only, and cut a byte of a child that ended with no newline).
+        awk 'NR==1{sub(/^\[/,"")} NR>1{print prev} {prev=$0} END{sub(/\]$/,"",prev); printf "%s",prev}' "$_of"
       fi
     elif [[ -n $_hdr ]]; then
       # The header is the first line of the first run that PRINTS: a FILE with no match prints

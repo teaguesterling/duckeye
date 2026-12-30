@@ -4468,7 +4468,7 @@ done; done
 printf '#!/bin/sh\nprintf "[\\n{\\"a\\":1}\\n]%%s" "$STUB_END"\n' >"$MF/sig/bin/duckdb"; chmod +x "$MF/sig/bin/duckdb"
 _ja=$(PATH="$MF/sig/bin:$PATH" STUB_END= DUCKEYE_JOBS=1 $DUCKEYE -d -t json "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
 _jb=$(PATH="$MF/sig/bin:$PATH" STUB_END=$'\n' DUCKEYE_JOBS=1 $DUCKEYE -d -t json "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
-_jw=$'[\n{"a":1},\n\n{"a":1}]\nrc=0'
+_jw=$'[\n{"a":1}\n,\n\n{"a":1}\n]\nrc=0'
 [[ $_ja == "$_jw" && $_jb == "$_jw" ]] && { pass=$((pass+1)); echo '  ok   #175: json over a FILE list is the same whether a child ends in a newline or not'; } ||
   { fail=$((fail+1)); printf '  FAIL #175: json join, no trailing newline %q, trailing newline %q\n' "${_ja:0:80}" "${_jb:0:80}"; }
 # #122: -E over many FILEs puts file_path first.

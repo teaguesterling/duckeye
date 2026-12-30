@@ -712,19 +712,18 @@ d AS MATERIALIZED (SELECT list({'kind': kind, 'element_type': element_type, 'con
 g(i, a, z) AS (VALUES RANGES) \
 SELECT g.i::BIGINT, duck_blocks_to_md(list_filter(d.blocks, lambda x: x.element_order >= g.a AND (g.z < 0 OR x.element_order < g.z))) \
 FROM g, d ORDER BY g.i";
-/// The bodies of panduck's `links`, `images` and `metadata` views (panduck 0.15), over a CTE
-/// `b` of the reader's rows. The views read `read_panduck_doc`, which for markdown returns the
-/// rows of `read_markdown_blocks`. The test `markdown_direct_views_match_panduck` compares them.
+/// The bodies of panduck's `links` and `images` views (panduck 0.15 SQL; 0.17 reads the same
+/// rows through `doc_links` and `doc_images`), over a CTE `b` of the reader's rows. The test
+/// `markdown_direct_views_match_panduck` compares their rows with the views' rows.
 const LINKS_DIRECT: &str = "SELECT content AS text, attributes['href'] AS address, attributes['title'] AS title \
 FROM b WHERE element_type = 'link' ORDER BY element_order";
 const IMAGES_DIRECT: &str = "SELECT content AS alt, attributes['src'] AS address, attributes['title'] AS title \
 FROM b WHERE element_type = 'image' ORDER BY element_order";
-const METADATA_DIRECT: &str = ", m AS (SELECT attributes['key'] AS key, level, element_order FROM b \
-WHERE kind = 'value' AND attributes['key'] IS NOT NULL) \
-SELECT m.key, (SELECT string_agg(x.content, '' ORDER BY x.element_order) FROM b AS x \
-WHERE x.kind = 'inline' AND x.element_order > m.element_order AND x.element_order < \
-COALESCE((SELECT min(y.element_order) FROM b AS y WHERE y.element_order > m.element_order AND y.level <= m.level), 2147483647)) AS value \
-FROM m ORDER BY m.element_order";
+/// Panduck 0.17 gives metadata rows for a markdown file only when its first line is `---`: not
+/// for `+++` front matter, a leading blank line, or a `---` rule in the body (the test checks).
+fn has_front_matter(lines: &[&str]) -> bool {
+    lines.first().is_some_and(|l| l.trim_end() == "---")
+}
 const CODE_SQL: &str = "SELECT element_order::BIGINT, coalesce(attributes['language'], ''), content FROM READER(?) \
 WHERE kind = 'block' AND element_type = 'code' ORDER BY element_order";
 
@@ -1107,9 +1106,17 @@ fn build_doc(db: &Connection, reader: &str, path: &str) -> Result<Comp, String> 
         for (name, view, direct) in [
             ("links", "SELECT text, address, title FROM dkf_doc.links ORDER BY element_order", LINKS_DIRECT),
             ("images", "SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order", IMAGES_DIRECT),
-            ("metadata", "SELECT key, value FROM dkf_doc.metadata", METADATA_DIRECT),
+            ("metadata", "SELECT key, value FROM dkf_doc.metadata", ""),
         ] {
-            let sql = side.as_ref().map_or_else(|| view.replace("dkf_doc", &an), |w| format!("{w}{direct}"));
+            // Metadata has no direct query: panduck's view is a table function that costs about
+            // 150 ms, so a markdown file without front matter (no rows) does not run it.
+            if lined && name == "metadata" && !(attached && has_front_matter(&lines)) {
+                continue;
+            }
+            let sql = match &side {
+                Some(w) if name != "metadata" => format!("{w}{direct}"),
+                _ => view.replace("dkf_doc", &an),
+            };
             if let Ok((cols, rows)) = query(db, &sql) {
                 if !rows.is_empty() {
                     put_table(&mut c, &format!("doc/{name}"), &cols, &rows, false, false);
@@ -4966,83 +4973,53 @@ mod tests {
         let _ = fs::remove_dir_all(&t);
     }
 
-    /// The direct queries return the rows of panduck's views, for a file with links, images,
-    /// front matter and a repeated link.
+    /// The direct queries return the rows of panduck's `links` and `images` views, and the
+    /// front-matter gate agrees with panduck's `metadata` view, for files with links, images,
+    /// front matter and a repeated link. Rows are compared, not SQL: since panduck 0.17 the
+    /// views call table functions, so there is no view body to copy.
     #[test]
     fn markdown_direct_views_match_panduck() {
         let dir = std::env::temp_dir().join(format!("dkf-md2-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let f = dir.join("m.md");
-        fs::write(&f, "---\ntitle: Hello\nauthor: Me\n---\n\n# T\n\n[a](http://x \"t\") [b](y) ![im](i.png \"cap\") ![](j.png)\n\n## U\n\n[a](http://x)\n").unwrap();
         let db = Connection::open_in_memory().unwrap();
         for e in ["markdown", "duck_block_utils", "panduck"] {
             db.execute_batch(&format!("LOAD {e};")).unwrap();
         }
-        let p = f.to_string_lossy().to_string();
-        db.execute_batch(&format!("ATTACH {} AS dkf_doc (TYPE panduck, READ_ONLY)", lit(&p))).unwrap();
-        let w = format!("WITH b AS (SELECT * FROM read_markdown_blocks({})) ", lit(&p));
-        // Normalization for the SQL comparison: the first `b AS (...)` body (the file reader) is
-        // replaced by `B`, as it differs on purpose, and what comes before `WITH` (`CREATE VIEW`) is cut; then double quotes, parentheses, spaces
-        // and a trailing `;` are dropped and the text outside single quotes is lower-cased (DuckDB prints a view's
-        // SQL quoted and parenthesised); last, the views' extra `element_order` select item
-        // of links and images is dropped.
-        let norm = |sql: &str| -> String {
-            let sql = &sql[sql.find("WITH b AS (").expect("a `WITH b AS (` CTE")..];
-            let at = sql.find("b AS (").unwrap() + 5;
-            let mut depth = 0;
-            let mut end = at;
-            for (i, ch) in sql[at..].char_indices() {
-                depth += (ch == '(') as i32 - (ch == ')') as i32;
-                if depth == 0 {
-                    end = at + i;
-                    break;
-                }
+        let files = [
+            ("m.md", "---\ntitle: Hello\nauthor: Me\n---\n\n# T\n\n[a](http://x \"t\") [b](y) ![im](i.png \"cap\") ![](j.png)\n\n## U\n\n[a](http://x)\n"),
+            ("rich.md", "# R\n\n<http://auto> [**bold** link](z) [ref][r] `[code](no)` ![*em* alt](k.png)\n\n```\n[fenced](no)\n```\n\n[r]: http://ref \"rt\"\n"),
+            ("none.md", "# A\n\ntext\n\n---\n\nkey: value\n\n---\ntitle: x\n---\n"),
+            ("toml.md", "+++\ntitle = \"x\"\n+++\n\n# A\n"),
+            ("blank.md", "\n---\ntitle: lead blank\n---\n\n# A\n"),
+        ];
+        let mut link_rows = 0;
+        let mut image_rows = 0;
+        let mut meta_rows = 0;
+        for (n, (name, text)) in files.iter().enumerate() {
+            let f = dir.join(name);
+            fs::write(&f, text).unwrap();
+            let p = f.to_string_lossy().to_string();
+            let an = format!("dkf_t{n}");
+            db.execute_batch(&format!("ATTACH {} AS {an} (TYPE panduck, READ_ONLY)", lit(&p))).unwrap();
+            let w = format!("WITH b AS (SELECT * FROM read_markdown_blocks({})) ", lit(&p));
+            for (view, direct) in [
+                ("SELECT text, address, title FROM dkf_doc.links ORDER BY element_order", LINKS_DIRECT),
+                ("SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order", IMAGES_DIRECT),
+            ] {
+                let a = query(&db, &view.replace("dkf_doc", &an)).unwrap();
+                let b = query(&db, &format!("{w}{direct}")).unwrap();
+                assert_eq!(a, b, "{name}: {view}");
+                if view.contains("links") { link_rows += a.1.len() } else { image_rows += a.1.len() }
             }
-            let t = format!("{}(B){}", &sql[..at], &sql[end + 1..]);
-            // Text inside single quotes is kept as it is, case and spaces included. Dropped
-            // parentheses stay: a change of AND/OR grouping is hidden, and only the rows guard it.
-            let mut q = false;
-            let t: String = t
-                .chars()
-                .filter_map(|c| match c {
-                    '\'' => {
-                        q = !q;
-                        Some(c)
-                    }
-                    _ if q => Some(c),
-                    '"' | '(' | ')' | ';' => None,
-                    _ if c.is_whitespace() => None,
-                    _ => Some(c.to_ascii_lowercase()),
-                })
-                .collect();
-            t.replace(",element_orderfrom", "from")
-        };
-        for (name, view, direct) in [
-            ("links", "SELECT text, address, title FROM dkf_doc.links ORDER BY element_order", LINKS_DIRECT),
-            ("images", "SELECT alt, address, title FROM dkf_doc.images ORDER BY element_order", IMAGES_DIRECT),
-            ("metadata", "SELECT key, value FROM dkf_doc.metadata", METADATA_DIRECT),
-        ] {
-            let a = query(&db, view).unwrap();
-            let b = query(&db, &format!("{w}{direct}")).unwrap();
-            assert_eq!(a, b, "{view}");
-            // Equal rows are not enough (metadata is empty), so the SQL itself must match the
-            // installed panduck view: a new panduck release that changes it fails here.
-            let vsql = query(&db, &format!("SELECT sql FROM duckdb_views() WHERE database_name = 'dkf_doc' AND view_name = '{name}'")).unwrap().1[0][0].clone().unwrap();
-            assert_eq!(
-                norm(&vsql),
-                norm(&format!("{w}{direct}")),
-                "{name}: the direct SQL no longer matches the installed panduck view; copy the new view body into the constant"
-            );
+            let m = query(&db, &format!("SELECT count(*)::VARCHAR FROM {an}.metadata")).unwrap().1[0][0].clone();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(has_front_matter(&lines), m.as_deref() != Some("0"), "{name}: the front-matter gate disagrees with panduck's metadata view ({m:?} rows)");
+            meta_rows += m.unwrap().parse::<usize>().unwrap();
         }
-        let n = query(&db, "SELECT count(*)::VARCHAR FROM dkf_doc.links").unwrap().1[0][0].clone();
-        assert_eq!(n.as_deref(), Some("3"));
-        let n = query(&db, "SELECT count(*)::VARCHAR FROM dkf_doc.images").unwrap().1[0][0].clone();
-        assert_eq!(n.as_deref(), Some("2"), "images must not be empty, or the comparison proves nothing");
-        // Today markdown returns front matter as one raw block and panduck finds no value rows
-        // in it, so metadata is empty on both sides. Stated here so a release that fills it is
-        // noticed: then extend this file's expected rows and check METADATA_DIRECT against them.
-        let n = query(&db, "SELECT count(*)::VARCHAR FROM dkf_doc.metadata").unwrap().1[0][0].clone();
-        assert_eq!(n.as_deref(), Some("0"), "metadata is no longer empty: the comparison now proves something; add an expected-rows assertion for the front matter and check METADATA_DIRECT against it");
+        // Equal empty results prove nothing: the fixtures must give rows on each side.
+        assert!(link_rows >= 5 && image_rows >= 3, "links {link_rows}, images {image_rows}: too few rows for the comparison to prove anything");
+        assert_eq!(meta_rows, 2, "metadata rows of the fixtures (m.md title and author)");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// D13 (spec 4.8): no kind folder may take a name reserved at a companion's top.

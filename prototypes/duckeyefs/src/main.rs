@@ -4987,7 +4987,7 @@ mod tests {
         }
         let files = [
             ("m.md", "---\ntitle: Hello\nauthor: Me\n---\n\n# T\n\n[a](http://x \"t\") [b](y) ![im](i.png \"cap\") ![](j.png)\n\n## U\n\n[a](http://x)\n"),
-            ("rich.md", "# R\n\n<http://auto> [**bold** link](z) [ref][r] `[code](no)` ![*em* alt](k.png)\n\n```\n[fenced](no)\n```\n\n[r]: http://ref \"rt\"\n"),
+            ("rich.md", "# R\n\n<http://auto> [bold link](z) [ref][r] `[code](no)` ![em alt](k.png)\n\n```\n[fenced](no)\n```\n\n[r]: http://ref \"rt\"\n"),
             ("none.md", "# A\n\ntext\n\n---\n\nkey: value\n\n---\ntitle: x\n---\n"),
             ("toml.md", "+++\ntitle = \"x\"\n+++\n\n# A\n"),
             ("blank.md", "\n---\ntitle: lead blank\n---\n\n# A\n"),

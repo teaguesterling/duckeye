@@ -2219,7 +2219,7 @@ need_tmp() {
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/duckeye.XXXXXX") || die 'cannot create temp directory'
 }
 _pd=
-trap '[[ -n $tmp ]] && rm -rf "$tmp"; [[ -n $_pd ]] && rm -rf "$_pd"; rm -f "${_ef:-}"' EXIT
+trap '[[ -n $tmp ]] && rm -rf "$tmp"; [[ -n $_pd ]] && rm -rf "$_pd"; rm -f "${_ef:-}" "${_of:-}"' EXIT
 # -F and -R write their payloads from inside $(...), so they get the folder up front.
 [[ -n ${find_query:-} || -n ${rank_criterion:-} ]] && need_tmp
 
@@ -2349,7 +2349,8 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
       _h=$(head -c 4 "$_of"); _t=$(tail -c 2 "$_of")
       if [[ $_h == \[* && $_h != '[]' && $_t == *\] ]]; then
         printf '%s' "${_jfirst:-[}"; _jfirst=$',\n'
-        sed -e '1s/^\[//' -e '$s/\]$//' "$_of" | head -c -1
+        # awk drops the last newline whether or not the child ended with one (head -c -1 is GNU only).
+        sed -e '1s/^\[//' -e '$s/\]$//' "$_of" | awk 'NR>1{printf "\n"} {printf "%s",$0}'
       fi
     elif [[ -n $_hdr ]]; then
       # The header is the first line of the first run that PRINTS: a FILE with no match prints

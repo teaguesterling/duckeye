@@ -2197,7 +2197,10 @@ defstart() { local i; _defsock=$1 _defbusy=
   python3 -I "$TMP/llmsock.py" "$1" "$TMP/def.log" >"$TMP/def.up" 2>"$TMP/def.err" &
   _defpid=$!
   for i in $(seq 1 25); do [[ -s $TMP/def.up ]] && break; sleep 0.2; done
-  [[ -s $TMP/def.up ]] && _defino=$(inode "$1"); }
+  [[ -s $TMP/def.up ]] && { _defino=$(inode "$1"); return; }
+  # Our bind failed because another test run bound the path between the check and the bind:
+  # treat the path as busy, as above. The socket there is theirs, so defstop leaves it.
+  [[ -e $1 ]] && _defbusy=1; }
 dflt() { local n=$1; shift
   if [[ -n $_defino ]]; then kg "$n" "$@"
   elif [[ -n $_defbusy ]]; then skipping "$n" "$_defsock already exists on this machine"
@@ -4520,6 +4523,10 @@ gated sitting_duck ok 'q-columns: -d -Q on code defaults to five columns' bash -
   '[[ $("$@" | _keys) == file_path,name,type,start_line,end_line ]]' _ $DUCKEYE -d -Q '.func' "$TMP/test_code.py"
 gated sitting_duck ok "q-columns: -c '*' keeps every column (28)" bash -c \
   '[[ $("$@" | _keys | tr , "\n" | wc -l) == 28 ]]' _ $DUCKEYE -d -Q '.func' -c '*' "$TMP/test_code.py"
+gated sitting_duck ok "q-columns: -c '*,name' keeps every column once, as -c '*' does" bash -c \
+  '[[ $("$@" | _keys) == $("${@/\*,name/*}" | _keys) && $("$@" | _keys | tr , "\n" | wc -l) == 28 ]]' _ $DUCKEYE -d -Q '.func' -c '*,name' "$TMP/test_code.py"
+gated sitting_duck ok "q-columns: -Q -c '*,name' is not a Binder Error" bash -c \
+  '[[ $("$@" 2>&1) != *"Binder Error"* ]]' _ $DUCKEYE -Q '.func' -c '*,name' "$TMP/test_code.py"
 gated sitting_duck ok 'q-columns: a -c the caller gives wins' bash -c \
   '[[ $("$@" | _keys) == name ]]' _ $DUCKEYE -d -Q '.func' -c name "$TMP/test_code.py"
 gated sitting_duck ok 'q-columns: -d -F on code defaults to five columns' bash -c \
@@ -4644,10 +4651,39 @@ ${SELOPT_OFF:-}SELECT current_setting('disabled_optimizers') AS during; SELECT c
 _run duckdb -noheader -list -c "$_sel"
 gated sitting_duck ok '#160: optimizer rules are off during the call and on again after it' bash -c \
   '[[ $1 == *join_order* && $1 == *$'"'"'\n'"'"'* ]] && [[ $(printf %s "$1" | tail -n 1) != *join_order* ]] && [[ $(printf %s "$1" | tail -n 1) != *projection_pullup* ]] && [[ $(printf %s "$1" | tail -n 1) != *cte_inlining* ]]' _ "$_out"
-_calls=$(grep -E "FROM ast_select_from\(" "$SCRIPT" | grep -vcE '^\s*#')
-_offs=$(grep -c '\${SELOPT_OFF}' "$SCRIPT"); _ons=$(grep -c '\${SELOPT_ON}' "$SCRIPT")
-ok '#160: every ast_select_from statement sits between SELOPT_OFF and SELOPT_ON' \
-  bash -c '(( $1 > 0 && $1 == $2 && $2 == $3 ))' _ "$_calls" "$_offs" "$_ons"
+# selopt_balanced FILE: walk FILE's code lines in order. Every ast_select_from call must have an
+# open SELOPT_OFF before it and no other OFF between, and every OFF must close with a SELOPT_ON
+# after the call. A site that loses its ON, or whose ON moves away, fails here. A count of ONs
+# and OFFs cannot see that: a moved ON keeps the counts equal.
+selopt_balanced() { awk '
+  /^[[:space:]]*#/ { next }
+  { l = $0
+    while (match(l, /\$\{SELOPT_OFF\}|\$\{SELOPT_ON\}|FROM ast_select_from\(/)) {
+      t = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
+      if (t == "${SELOPT_OFF}") { if (st) bad = 1; st = 1; seen = 0 }
+      else if (t == "${SELOPT_ON}") { if (!st || !seen) bad = 1; st = 0 }
+      else { if (!st) bad = 1; seen = 1; calls++ }
+    } }
+  END { exit (bad || st || !calls) }' "$1"; }
+export -f selopt_balanced
+ok '#160: every ast_select_from call sits between its own SELOPT_OFF and SELOPT_ON' selopt_balanced "$SCRIPT"
+# The same check must fail on a copy where one ON is gone, one is moved past the next OFF, and
+# one OFF is gone: each mutant keeps a plausible count.
+_mut="$TMP/selopt_mut.sh"
+for _n in 1 2 3 4; do
+  awk -v n="$_n" '{ while (match($0, /\$\{SELOPT_ON\}/)) { k++; if (k == n) { $0 = substr($0, 1, RSTART-1) substr($0, RSTART+RLENGTH); } else break } print }' "$SCRIPT" >"$_mut"
+  ok "#160: a script that loses RESET at site $_n is caught" bash -c '! selopt_balanced "$1"' _ "$_mut"
+done
+# A user's own `SET disabled_optimizers` (a .duckdbrc line) must survive the call: RESET would
+# drop it, so duckeye restores the value the session had. The HOME here is private.
+mkdir -p "$TMP/rchome"
+printf "SET disabled_optimizers = 'expression_rewriter';\n" >"$TMP/rchome/.duckdbrc"
+ln -sfn "$HOME/.duckdb" "$TMP/rchome/.duckdb"
+_sel2="LOAD sitting_duck; CREATE TEMP TABLE __t AS SELECT * FROM read_ast('$MF/x.py');
+${SELOPT_OFF:-}SELECT count(*) FROM ast_select_from('__t', '.func'); ${SELOPT_ON:-}SELECT current_setting('disabled_optimizers') AS after;"
+_run env HOME="$TMP/rchome" duckdb -no-agent -noheader -list -c "$_sel2"
+gated sitting_duck ok '#160: a user SET disabled_optimizers survives the call' bash -c \
+  '[[ $(printf %s "$1" | tail -n 1) == expression_rewriter ]]' _ "$_out"
 
 printf '\n%d passed, %d failed, %d skipped' "$pass" "$fail" "$skip"
 if (( known )); then

@@ -4463,6 +4463,14 @@ for _s in TERM INT; do for _t in csv json; do
   if (( _held >= 2 && _left == 0 )); then pass=$((pass+1)); printf '  ok   #175: SIG%s in a FILE list (-t %s) leaves no duckeye-many.* file\n' "$_s" "$_t"
   else fail=$((fail+1)); printf '  FAIL #175: SIG%s in a FILE list (-t %s): %s temp files held, %s left\n' "$_s" "$_t" "$_held" "$_left"; fi
 done; done
+# #175 F2: the json join drops the last byte of each FILE's output without GNU-only `head -c -1`, and the result is the
+# same whether the child's output ends in a newline or not. The stub duckdb prints one fixed JSON array.
+printf '#!/bin/sh\nprintf "[\\n{\\"a\\":1}\\n]%s" "$STUB_END"\n' >"$MF/sig/bin/duckdb"
+_ja=$(PATH="$MF/sig/bin:$PATH" STUB_END= DUCKEYE_JOBS=1 $DUCKEYE -d -t json "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+_jb=$(PATH="$MF/sig/bin:$PATH" STUB_END=$'\n' DUCKEYE_JOBS=1 $DUCKEYE -d -t json "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+_jw=$'[\n{"a":1},\n\n{"a":1}]\nrc=0'
+[[ $_ja == "$_jw" && $_jb == "$_jw" ]] && { pass=$((pass+1)); echo '  ok   #175: json over a FILE list is the same whether a child ends in a newline or not'; } ||
+  { fail=$((fail+1)); printf '  FAIL #175: json join, no trailing newline %q, trailing newline %q\n' "${_ja:0:80}" "${_jb:0:80}"; }
 # #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"

@@ -4428,6 +4428,19 @@ _run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t md -c file_path,sectio
 _run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t html -c file_path,section -Q 'code .func[name^=refresh]' '*.md'"
 [[ $_rc == 0 && $(grep -c "<th>file_path" <<<"$_out") == 1 && $_out == *one.md* && $_out == *zzz.md* ]] && { pass=$((pass+1)); echo '  ok   #168: -t html over a glob is one header'; } ||
   { fail=$((fail+1)); printf '  FAIL #168: -t html over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:200}" "${_err:0:120}"; }
+# per-FILE buffering: the shell holds no FILE's whole output. -d -t csv and -d -t json over two FILEs peak near a one-FILE run,
+# where each FILE's output once sat in a $(...) (4x the peak and 4x the time at 63 MB a FILE). The peak is the largest process.
+if [[ -x /usr/bin/time ]] && command -v duckdb >/dev/null; then
+  mkdir -p "$MF/m174"
+  duckdb -no-agent -c "COPY (SELECT i AS id, md5(i::VARCHAR) AS h, repeat('x', 40) AS pad FROM range(0,300000) t(i)) TO '$MF/m174/a.csv' (HEADER)" >/dev/null 2>&1
+  cp "$MF/m174/a.csv" "$MF/m174/b.csv"
+  _peak() { DUCKEYE_JOBS=1 /usr/bin/time -f '%M' -o "$MF/m174/peak" "${SCRIPT/#.\//$PWD/}" "$@" >/dev/null 2>&1; cat "$MF/m174/peak"; }
+  for _t in csv json; do
+    _one=$(_peak -d -t $_t "$MF/m174/a.csv"); _two=$(_peak -d -t $_t "$MF/m174/a.csv" "$MF/m174/b.csv")
+    [[ $_one =~ ^[0-9]+$ && $_two =~ ^[0-9]+$ ]] && (( _two * 2 < _one * 3 )) && { pass=$((pass+1)); echo "  ok   per-FILE buffering: -d -t $_t over two FILEs peaks near one FILE, not at the sum of the outputs"; } ||
+      { fail=$((fail+1)); printf '  FAIL per-FILE buffering: -d -t %s over two FILEs, peak KB one %q two %q\n' "$_t" "$_one" "$_two"; }
+  done
+else skip=$((skip+1)); echo '  skip per-FILE buffering: needs /usr/bin/time and duckdb'; fi
 # #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"

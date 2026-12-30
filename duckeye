@@ -2301,7 +2301,7 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
   _jsn=; for (( _j=0; _j<${#keep[@]}-1; _j++ )); do
     [[ ${keep[_j]} == -t || ${keep[_j]} == --to ]] && [[ ${keep[_j+1]} == json ]] && _jsn=1
   done
-  _first=1; _hdrdone=; many_fail=; _ef=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX")
+  _first=1; _hdrdone=; many_fail=; _ef=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX"); _of=$(mktemp "${TMPDIR:-/tmp}/duckeye-many.XXXXXX")
   # -E and -x over several FILEs: each FILE's rows are read as JSONL (it keeps every column
   # of every table) and held until the last FILE is read. They are then written as ONE table
   # in the format asked for, columns joined by name, NULL where a FILE lacks one (#122, #137).
@@ -2343,19 +2343,24 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
     if [[ -n $_tab ]]; then
       _child "$_a" >>"$_acc"; _r=$?
     elif [[ -n $_jsn && -z $_tab ]]; then
-      _o=$(_child "$_a"); _r=$?
-      if [[ $_o == \[*\] && $_o != '[]' ]]; then
-        printf '%s' "${_jfirst:-[}"; _jfirst=$',\n'; _o=${_o#\[}; printf '%s' "${_o%\]}"
+      # Each FILE's output goes to a file and is cut by head, tail and sed: held in a $(...) it cost 4x
+      # the peak memory and 4x the time (a 63 MB FILE peaked at 750 MB, 950 MB for json).
+      _child "$_a" >"$_of"; _r=$?
+      _h=$(head -c 4 "$_of"); _t=$(tail -c 2 "$_of")
+      if [[ $_h == \[* && $_h != '[]' && $_t == *\] ]]; then
+        printf '%s' "${_jfirst:-[}"; _jfirst=$',\n'
+        sed -e '1s/^\[//' -e '$s/\]$//' "$_of" | head -c -1
       fi
     elif [[ -n $_hdr ]]; then
       # The header is the first line of the first run that PRINTS: a FILE with no match prints
       # nothing, and must not use up the header (#163).
-      _o=$(_child "$_a"); _r=$?
-      if [[ -n $_o ]]; then
-        if [[ -z $_hdrdone ]]; then printf '%s\n' "$_o"
-        elif [[ $_hk == html ]]; then [[ $_o == *$'</tr>\n'* ]] && printf '%s\n' "${_o#*$'</tr>\n'}"
-        elif [[ $_hk == md ]]; then _o=${_o#*$'\n'}; [[ $_o == *$'\n'* ]] && printf '%s\n' "${_o#*$'\n'}"
-        elif [[ $_o == *$'\n'* ]]; then printf '%s\n' "${_o#*$'\n'}"; fi
+      # The run's output is a file, not a $(...) (see the json case above).
+      _child "$_a" >"$_of"; _r=$?
+      if grep -q . "$_of"; then
+        if [[ -z $_hdrdone ]]; then cat "$_of"
+        elif [[ $_hk == html ]]; then sed '0,/<\/tr>$/d' "$_of"
+        elif [[ $_hk == md ]]; then tail -n +3 "$_of"
+        else tail -n +2 "$_of"; fi
         _hdrdone=1
       fi
     else
@@ -2389,7 +2394,7 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
     fi
   fi
   [[ -n $_jsn ]] && { [[ -n ${_jfirst:-} ]] && printf ']\n' || printf '[]\n'; }
-  rm -f "$_ef" "${_acc:-}"; [[ -n $_pd ]] && rm -rf "$_pd"
+  rm -f "$_ef" "$_of" "${_acc:-}"; [[ -n $_pd ]] && rm -rf "$_pd"
   [[ -n $many_fail ]] && many_rc=70
   exit "$many_rc"
 fi

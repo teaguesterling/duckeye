@@ -717,12 +717,18 @@ FROM g, d ORDER BY g.i";
 /// `markdown_direct_views_match_panduck` compares their rows with the views' rows.
 /// A link with nested inline text (`[**bold** link](z)`) has no content of its own: its text is
 /// the content of the rows below it (deeper level, up to the next row of its level or less),
-/// joined, as panduck 0.17's `doc_links` gives it.
-const LINKS_DIRECT: &str = "SELECT COALESCE(l.content, (SELECT string_agg(c.content, '' ORDER BY c.element_order) FROM b c \
-WHERE c.element_order > l.element_order AND c.element_order < COALESCE((SELECT min(n.element_order) FROM b n \
-WHERE n.element_order > l.element_order AND n.level <= l.level), 2147483647))) AS text, \
-l.attributes['href'] AS address, l.attributes['title'] AS title \
-FROM b l WHERE l.element_type = 'link' ORDER BY l.element_order";
+/// joined, as panduck 0.17's `doc_links` gives it. Image rows add nothing (a badge link has no
+/// text). One pass: `g` is the last link row before each row, and a row belongs to that link
+/// while the least level seen since the link stays deeper than the link's own.
+const LINKS_DIRECT: &str = "SELECT COALESCE(l.content, a.t) AS text, l.attributes['href'] AS address, l.attributes['title'] AS title \
+FROM b l LEFT JOIN (SELECT g, string_agg(content, '' ORDER BY element_order) AS t FROM (\
+SELECT g, element_order, content, element_type, first_value(level) OVER w AS ll, \
+min(CASE WHEN element_order > g THEN level END) OVER w AS m FROM (\
+SELECT element_order, content, element_type, level, \
+last_value(CASE WHEN element_type = 'link' THEN element_order END IGNORE NULLS) OVER (ORDER BY element_order) AS g FROM b) \
+WHERE g IS NOT NULL WINDOW w AS (PARTITION BY g ORDER BY element_order)) \
+WHERE element_order > g AND m > ll AND element_type <> 'image' GROUP BY g) a ON a.g = l.element_order \
+WHERE l.element_type = 'link' ORDER BY l.element_order";
 const IMAGES_DIRECT: &str = "SELECT content AS alt, attributes['src'] AS address, attributes['title'] AS title \
 FROM b WHERE element_type = 'image' ORDER BY element_order";
 /// Panduck 0.17 gives metadata rows for a markdown file only when its first line is `---`: not

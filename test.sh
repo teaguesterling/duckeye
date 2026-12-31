@@ -965,6 +965,13 @@ printf 'name: test\nvalue: 42\n' >"$TMP/d.yaml"
 has 'raw yaml'     'test'   $DUCKEYE -r "$TMP/d.yaml"
 printf '[pkg]\nname = "test"\n' >"$TMP/d.toml"
 has 'raw toml'     'test'   $DUCKEYE -r "$TMP/d.toml"
+# XML reads as data through webbed's read_xml: a sitemap is one row per <url>.
+# Before this, .xml fell through to DuckDB's replacement scan ("No extension found")
+# and -f data:xml died with "unknown format for -d".
+printf '<?xml version="1.0"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://a.example/x</loc></url><url><loc>https://a.example/y</loc></url></urlset>\n' >"$TMP/d.xml"
+cp "$TMP/d.xml" "$TMP/d-xml.txt"
+has 'raw xml: a sitemap, one row per url' 'https://a.example/y' $DUCKEYE -d -c loc "$TMP/d.xml"
+has 'raw xml: -f data:xml names the reader' 'https://a.example/y' $DUCKEYE -f data:xml -c loc "$TMP/d-xml.txt"
 has 'raw lines'    'line_number' $DUCKEYE -r -f lines -l 2 "$TMP/doc.md"
 has 'raw git'      'commit_hash' $DUCKEYE -r -l 1 "$PWD/.git"
 if command -v zip >/dev/null; then

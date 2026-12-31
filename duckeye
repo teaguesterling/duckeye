@@ -781,7 +781,7 @@ Options:
                          Not for -T, or an archive's corpus listings
   -f, --from FMT         treat the input as FMT rather than guessing from the
                          filename: md, html, pdf, rst, docx, tex, zim, ...
-                         Under -d, FMT names a DuckDB reader: csv, parquet, json, pdf, yaml, ...
+                         Under -d, FMT names a DuckDB reader: csv, parquet, json, pdf, yaml, xml, ...
                          md and html read a document's blocks (for stdin), and table reads
                          one table block's content JSON {"headers": [...], "rows": [...]}
                          FAMILY:SUB names a reader family (only the family is lower-cased):
@@ -3458,6 +3458,8 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
         from=$md_reader; exts="markdown"
       elif [[ $key == *.htm || $key == *.html ]]; then
         from="read_html_blocks('$gsrc')"; exts="webbed"
+      elif [[ $key == *.xml ]]; then
+        from="read_xml('$gsrc')"; exts="webbed"
       elif [[ $key == *.docx || $key == *.odt || $key == *.epub || $key == *.org || \
               $key == *.tex || $key == *.rtf || $key == *.textile || \
               $key == *.mediawiki || $key == *.ipynb ]]; then
@@ -3522,6 +3524,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
     # Documents by name, so stdin can be read as blocks too (stdin under -d needs -f).
     md|markdown)       from=$md_reader; exts="markdown" ;;
     html|htm)          from="read_html_blocks('$gsrc')"; exts="webbed" ;;
+    xml)               from="read_xml('$gsrc')"; exts="webbed" ;;
     # One table block's content on its own, {"headers": [...], "rows": [[...]]} -- what
     # `-t blocks` writes in a table's content field. panduck reads it back, typed.
     table)             data_pre+="SET VARIABLE __duckeye_x = (SELECT content FROM read_text('$gsrc')); "

@@ -715,8 +715,14 @@ FROM g, d ORDER BY g.i";
 /// The bodies of panduck's `links` and `images` views (panduck 0.15 SQL; 0.17 reads the same
 /// rows through `doc_links` and `doc_images`), over a CTE `b` of the reader's rows. The test
 /// `markdown_direct_views_match_panduck` compares their rows with the views' rows.
-const LINKS_DIRECT: &str = "SELECT content AS text, attributes['href'] AS address, attributes['title'] AS title \
-FROM b WHERE element_type = 'link' ORDER BY element_order";
+/// A link with nested inline text (`[**bold** link](z)`) has no content of its own: its text is
+/// the content of the rows below it (deeper level, up to the next row of its level or less),
+/// joined, as panduck 0.17's `doc_links` gives it.
+const LINKS_DIRECT: &str = "SELECT COALESCE(l.content, (SELECT string_agg(c.content, '' ORDER BY c.element_order) FROM b c \
+WHERE c.element_order > l.element_order AND c.element_order < COALESCE((SELECT min(n.element_order) FROM b n \
+WHERE n.element_order > l.element_order AND n.level <= l.level), 2147483647))) AS text, \
+l.attributes['href'] AS address, l.attributes['title'] AS title \
+FROM b l WHERE l.element_type = 'link' ORDER BY l.element_order";
 const IMAGES_DIRECT: &str = "SELECT content AS alt, attributes['src'] AS address, attributes['title'] AS title \
 FROM b WHERE element_type = 'image' ORDER BY element_order";
 /// Panduck 0.17 gives metadata rows for a markdown file only when its first line is `---`: not

@@ -4431,6 +4431,46 @@ _run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t md -c file_path,sectio
 _run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t html -c file_path,section -Q 'code .func[name^=refresh]' '*.md'"
 [[ $_rc == 0 && $(grep -c "<th>file_path" <<<"$_out") == 1 && $_out == *one.md* && $_out == *zzz.md* ]] && { pass=$((pass+1)); echo '  ok   #168: -t html over a glob is one header'; } ||
   { fail=$((fail+1)); printf '  FAIL #168: -t html over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:200}" "${_err:0:120}"; }
+# per-FILE buffering: the shell holds no FILE's whole output. -d -t csv and -d -t json over two FILEs peak near a one-FILE run,
+# where each FILE's output once sat in a $(...) (4x the peak and 4x the time at 63 MB a FILE). The peak is the largest process.
+if [[ -x /usr/bin/time ]] && command -v duckdb >/dev/null; then
+  mkdir -p "$MF/m174"
+  duckdb -no-agent -c "COPY (SELECT i AS id, md5(i::VARCHAR) AS h, repeat('x', 40) AS pad FROM range(0,300000) t(i)) TO '$MF/m174/a.csv' (HEADER)" >/dev/null 2>&1
+  cp "$MF/m174/a.csv" "$MF/m174/b.csv"
+  _peak() { DUCKEYE_JOBS=1 /usr/bin/time -f '%M' -o "$MF/m174/peak" "${SCRIPT/#.\//$PWD/}" "$@" >/dev/null 2>&1; cat "$MF/m174/peak"; }
+  for _t in csv json; do
+    _one=$(_peak -d -t $_t "$MF/m174/a.csv"); _two=$(_peak -d -t $_t "$MF/m174/a.csv" "$MF/m174/b.csv")
+    [[ $_one =~ ^[0-9]+$ && $_two =~ ^[0-9]+$ ]] && (( _two * 2 < _one * 3 )) && { pass=$((pass+1)); echo "  ok   per-FILE buffering: -d -t $_t over two FILEs peaks near one FILE, not at the sum of the outputs"; } ||
+      { fail=$((fail+1)); printf '  FAIL per-FILE buffering: -d -t %s over two FILEs, peak KB one %q two %q\n' "$_t" "$_one" "$_two"; }
+  done
+else skip=$((skip+1)); echo '  skip per-FILE buffering: needs /usr/bin/time and duckdb'; fi
+# #173/#175: SIGINT and SIGTERM in the middle of a serial FILE list leave no duckeye-many.* file in TMPDIR, for the
+# stderr file and for the per-FILE output file. The stub duckdb blocks, so duckeye waits inside its first child.
+mkdir -p "$MF/sig/bin"
+printf '#!/bin/sh\necho x >>"$SIG_LOG"\nexec sleep 30\n' >"$MF/sig/bin/duckdb"; chmod +x "$MF/sig/bin/duckdb"
+for _s in TERM INT; do for _t in csv json; do
+  _sd=$MF/sig/$_s-$_t; mkdir -p "$_sd/tmp"; : >"$_sd/log"
+  env --default-signal=INT PATH="$MF/sig/bin:$PATH" SIG_LOG="$_sd/log" TMPDIR="$_sd/tmp" DUCKEYE_JOBS=1 \
+    setsid $DUCKEYE -d -t $_t "$MF/a.md" "$MF/b.md" >"$_sd/out" 2>"$_sd/err" &
+  _pid=$!
+  for _i in $(seq 100); do (( $(ls "$_sd/tmp" | grep -c '^duckeye-many\.') >= 2 )) && [[ -s $_sd/log ]] && break; sleep 0.1; done
+  _held=$(ls "$_sd/tmp" | grep -c '^duckeye-many\.')
+  _pg=$(ps -o pgid= -p "$_pid" | tr -d ' ')
+  kill -$_s -- "-$_pg" 2>/dev/null
+  for _i in $(seq 50); do kill -0 "$_pid" 2>/dev/null || break; sleep 0.1; done
+  wait "$_pid" 2>/dev/null; _left=$(ls "$_sd/tmp" | grep -c '^duckeye-many\.')
+  kill -KILL -- "-$_pg" 2>/dev/null
+  if (( _held >= 2 && _left == 0 )); then pass=$((pass+1)); printf '  ok   #175: SIG%s in a FILE list (-t %s) leaves no duckeye-many.* file\n' "$_s" "$_t"
+  else fail=$((fail+1)); printf '  FAIL #175: SIG%s in a FILE list (-t %s): %s temp files held, %s left\n' "$_s" "$_t" "$_held" "$_left"; fi
+done; done
+# #175 F2: the json join drops the last byte of each FILE's output without GNU-only `head -c -1`, and the result is the
+# same whether the child's output ends in a newline or not. The stub duckdb prints one fixed JSON array.
+printf '#!/bin/sh\nprintf "[\\n{\\"a\\":1}\\n]%%s" "$STUB_END"\n' >"$MF/sig/bin/duckdb"; chmod +x "$MF/sig/bin/duckdb"
+_ja=$(PATH="$MF/sig/bin:$PATH" STUB_END= DUCKEYE_JOBS=1 $DUCKEYE -d -t json "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+_jb=$(PATH="$MF/sig/bin:$PATH" STUB_END=$'\n' DUCKEYE_JOBS=1 $DUCKEYE -d -t json "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+_jw=$'[\n{"a":1}\n,\n\n{"a":1}\n]\nrc=0'
+[[ $_ja == "$_jw" && $_jb == "$_jw" ]] && { pass=$((pass+1)); echo '  ok   #175: json over a FILE list is the same whether a child ends in a newline or not'; } ||
+  { fail=$((fail+1)); printf '  FAIL #175: json join, no trailing newline %q, trailing newline %q\n' "${_ja:0:80}" "${_jb:0:80}"; }
 # #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"

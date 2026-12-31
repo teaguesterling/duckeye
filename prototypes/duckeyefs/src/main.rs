@@ -4994,6 +4994,9 @@ mod tests {
         let files = [
             ("m.md", "---\ntitle: Hello\nauthor: Me\n---\n\n# T\n\n[a](http://x \"t\") [b](y) ![im](i.png \"cap\") ![](j.png)\n\n## U\n\n[a](http://x)\n"),
             ("rich.md", "# R\n\n<http://auto> [**bold** link](z) [ref][r] `[code](no)` ![*em* alt](k.png)\n\n```\n[fenced](no)\n```\n\n[r]: http://ref \"rt\"\n"),
+            // An image inside a link adds no text: panduck 0.17 gives NULL for a badge link and
+            // the text after the image for `[![alt](p.png) tail](u)`.
+            ("badge.md", "# B\n\n[![build](b.svg)](https://ci) [![cov](c.svg \"t\")](https://cov \"ct\")\n\n[![img alt](p.png) tail](u)\n"),
             ("none.md", "# A\n\ntext\n\n---\n\nkey: value\n\n---\ntitle: x\n---\n"),
             ("toml.md", "+++\ntitle = \"x\"\n+++\n\n# A\n"),
             ("blank.md", "\n---\ntitle: lead blank\n---\n\n# A\n"),
@@ -5026,6 +5029,37 @@ mod tests {
         assert!(link_rows >= 5 && image_rows >= 3, "links {link_rows}, images {image_rows}: too few rows for the comparison to prove anything");
         assert_eq!(meta_rows, 2, "metadata rows of the fixtures (m.md title and author)");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The direct links query is one pass over the rows: the time for 4N links with nested inline
+    /// text stays near 4x the time for N, not 16x (a correlated subquery per link grew as N squared:
+    /// 0.07 s at 800 links, 1.6 s at 3,200, 52.8 s at 12,800).
+    #[test]
+    fn markdown_direct_links_query_grows_linearly() {
+        let dir = std::env::temp_dir().join(format!("dkf-md3-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let best = |n: usize| {
+            let f = dir.join(format!("nested-{n}.md"));
+            let text: String = (0..n).map(|i| format!("para {i} [**bold {i}** link](http://x/{i}) more\n\n")).collect();
+            fs::write(&f, text).unwrap();
+            let sql = format!("WITH b AS MATERIALIZED (SELECT * FROM read_markdown_blocks({})) {LINKS_DIRECT}", lit(&f.to_string_lossy()));
+            let mut t = f64::MAX;
+            for _ in 0..2 {
+                let s = std::time::Instant::now();
+                let (_, rows) = query(&db, &sql).unwrap();
+                t = t.min(s.elapsed().as_secs_f64());
+                assert_eq!(rows.len(), n, "one row per link");
+                assert_eq!(rows[n - 1][0].as_deref(), Some(format!("bold {} link", n - 1).as_str()));
+            }
+            t
+        };
+        let (small, large) = (best(800), best(3200));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(large < 6.0 * small.max(0.02), "4x the links took {large:.2} s against {small:.2} s: not linear");
     }
 
     /// D13 (spec 4.8): no kind folder may take a name reserved at a companion's top.

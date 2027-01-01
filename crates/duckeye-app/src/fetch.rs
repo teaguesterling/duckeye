@@ -16,9 +16,7 @@ pub enum Fetched { Page(Reader), Database(DbKind) }
 /// local-network address fails at once with "local-network <host> <address>" (share::local_network_addrs
 /// as the resolver, on every connection and redirect), the page's cue to ask for the permission.
 pub fn fetch(url: &str, dir: &Path, id: u64, link: bool, granted: bool) -> Result<(PathBuf, Fetched, String), String> {
-    // The grant is for the address that was opened: a redirect to another host must be a public one.
-    let home = url.parse::<ureq::http::Uri>().ok().and_then(|u| u.host().map(str::to_string));
-    let resp = match build(link, LocalNetwork { granted, link, typed: None, home }).get(url).call() {
+    let resp = match agent(url, link, granted).get(url).call() {
         Ok(r) => r,
         // "blocked <code>:" is the page's cue to offer the browser view (app.js).
         Err(ureq::Error::StatusCode(code)) if offers_browser_view(code) => {
@@ -111,9 +109,11 @@ pub fn fetch_typed(url: &str, dir: &Path, name: &str) -> Result<PathBuf, String>
 }
 
 /// The one agent for every fetch: `link` is https only and never this phone itself; the resolver
-/// checks every connection, redirects included.
-fn agent(link: bool, granted: bool) -> ureq::Agent {
-    build(link, LocalNetwork { granted, link, typed: None, home: None })
+/// checks every connection, redirects included. The grant is for `url`'s host: a redirect to
+/// another host must be a public one.
+fn agent(url: &str, link: bool, granted: bool) -> ureq::Agent {
+    let home = url.parse::<ureq::http::Uri>().ok().and_then(|u| u.host().map(str::to_string));
+    build(link, LocalNetwork { granted, link, typed: None, home })
 }
 
 fn build(https_only: bool, resolver: LocalNetwork) -> ureq::Agent {
@@ -133,7 +133,7 @@ fn build(https_only: bool, resolver: LocalNetwork) -> ureq::Agent {
 pub const IMAGE_MAX: u64 = 25 * 1024 * 1024;
 pub fn fetch_image(url: &str, link: bool, granted: bool) -> Result<(Vec<u8>, String), String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) { return Err("not a web address".into()); }
-    let resp = match agent(link, granted).get(url).call() {
+    let resp = match agent(url, link, granted).get(url).call() {
         Ok(r) => r,
         Err(ureq::Error::StatusCode(code)) => return Err(format!("HTTP {code}")),
         Err(ureq::Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(e.to_string()),
@@ -308,7 +308,8 @@ mod tests {
         });
         let e = fetch_image(&format!("http://127.0.0.1:{port}/a.png"), false, false).unwrap_err();
         server.join().expect("the server saw the client connect");
-        assert!(e.starts_with("local-network 10.0.0.1 "), "{e}");
+        // Refused, not asked about: the grant is for the host that was opened, and the permission would not change this.
+        assert!(e.contains("redirect to 10.0.0.1") && !e.starts_with("local-network "), "{e}");
     }
 
     /// A server that answers the next connection with `reply`, for a fetch test; it never outlasts 10 s.
@@ -341,6 +342,19 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let server = serve_once(l, format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{far_port}/b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         let e = fetch(&format!("http://127.0.0.1:{port}/a"), &dir, 1, false, true).unwrap_err();
+        server.join().unwrap();
+        assert!(!touched(&far), "the redirect reached a host the grant was not given for: {e}");
+        assert!(e.contains("redirect") && e.contains("localhost"), "{e}");
+    }
+
+    /// The gallery's Download follows the same rule: a granted image fetch does not follow a redirect to another host that is this phone or the local network.
+    #[test]
+    fn an_image_redirect_leaves_its_host_only_for_a_public_address() {
+        let (far, far_port) = listener();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = serve_once(l, format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{far_port}/b.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let e = fetch_image(&format!("http://127.0.0.1:{port}/a.png"), false, true).unwrap_err();
         server.join().unwrap();
         assert!(!touched(&far), "the redirect reached a host the grant was not given for: {e}");
         assert!(e.contains("redirect") && e.contains("localhost"), "{e}");

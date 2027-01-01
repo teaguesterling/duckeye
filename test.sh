@@ -4499,6 +4499,13 @@ _ws=$(DUCKEYE_JOBS=1 $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/b.md" "$MF/
 _wp=$(BASH_ENV="$MF/wn/env.sh" WN_LOG="$MF/wn/log" PATH="$MF/wn/bin:$PATH" DUCKEYE_JOBS=2 $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/b.md" "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
 [[ -n $_ws && $_wp == "$_ws" && $(wc -l <"$MF/wn/log") -ge 1 ]] && { pass=$((pass+1)); echo '  ok   a FILE list runs in parallel when `wait -n` is missing (bash before 4.3)'; } ||
   { fail=$((fail+1)); printf '  FAIL no wait -n: output equal %s, sleeps %s\n' "$([[ $_wp == "$_ws" ]] && echo yes || echo no)" "$(wc -l <"$MF/wn/log")"; }
+# The html header cut works with a sed that has no `0,/re/` address (BSD sed): a shim sed fails on that address.
+mkdir -p "$MF/bsd/bin"
+printf '#!/bin/sh\nfor a in "$@"; do case $a in 0,*) echo "sed: bad address" >&2; exit 1;; esac; done\nexec %s "$@"\n' "$(command -v sed)" >"$MF/bsd/bin/sed"; chmod +x "$MF/bsd/bin/sed"
+_hg=$(DUCKEYE_JOBS=1 $DUCKEYE -d -t html "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+_hb=$(PATH="$MF/bsd/bin:$PATH" DUCKEYE_JOBS=1 $DUCKEYE -d -t html "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+[[ $_hg == *'b.md'* && $_hb == "$_hg" ]] && { pass=$((pass+1)); echo '  ok   html over a FILE list is the same with a sed that has no 0,/re/ address'; } ||
+  { fail=$((fail+1)); printf '  FAIL html join with a BSD-style sed: same as GNU %s, b.md rows in GNU run %s\n' "$([[ $_hb == "$_hg" ]] && echo yes || echo no)" "$([[ $_hg == *b.md* ]] && echo yes || echo no)"; }
 # #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"

@@ -2360,7 +2360,7 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
       _child "$_a" >"$_of"; _r=$?
       if grep -q . "$_of"; then
         if [[ -z $_hdrdone ]]; then cat "$_of"
-        elif [[ $_hk == html ]]; then sed '0,/<\/tr>$/d' "$_of"
+        elif [[ $_hk == html ]]; then awk 'f{print} /<\/tr>$/{f=1}' "$_of"
         elif [[ $_hk == md ]]; then tail -n +3 "$_of"
         else tail -n +2 "$_of"; fi
         _hdrdone=1

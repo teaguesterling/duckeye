@@ -101,7 +101,11 @@ pub enum ShareIn {
 impl From<ShareIn> for Share {
     fn from(s: ShareIn) -> Share {
         match s {
-            ShareIn::Text { text } => Share::Text { text },
+            // A web address among other words is a link, as in selected text; one typed alone is the reader's own.
+            ShareIn::Text { text } => match address_in(&text).filter(|_| text.split_whitespace().count() > 1) {
+                Some(url) => Share::Link { url: url.to_string() },
+                None => Share::Text { text },
+            },
             ShareIn::File { path, mime, name } => Share::File { path, mime, name },
             ShareIn::Page { path, url } => Share::Page { path, url },
             // open_share runs a typed expression itself, before it classifies a share.
@@ -110,11 +114,26 @@ impl From<ShareIn> for Share {
             ShareIn::Read { path } => Share::Text { text: path },
             ShareIn::Link { url } => Share::Link { url },
             // Selected text: a web address in it is a link (guarded); otherwise it is text.
-            ShareIn::Selected { text } => match text.split_whitespace().find(|t| t.to_ascii_lowercase().starts_with("http://") || t.to_ascii_lowercase().starts_with("https://")) {
+            ShareIn::Selected { text } => match address_in(&text) {
                 Some(url) => Share::Link { url: url.to_string() },
                 None => Share::Text { text },
             },
         }
+    }
+}
+
+/// The first web address in `text`.
+fn address_in(text: &str) -> Option<&str> {
+    text.split_whitespace().find(|t| t.to_ascii_lowercase().starts_with("http://") || t.to_ascii_lowercase().starts_with("https://"))
+}
+
+/// Whether a share carries the link guard (https only, never this phone itself): a link, selected
+/// text, or text with a web address among other words (only an address typed alone is the reader's own).
+fn is_link(share: &ShareIn) -> bool {
+    match share {
+        ShareIn::Link { .. } | ShareIn::Selected { .. } => true,
+        ShareIn::Text { text } => address_in(text).is_some() && text.split_whitespace().count() > 1,
+        _ => false,
     }
 }
 
@@ -1097,7 +1116,7 @@ pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String
     let mut db_label = None;
     // A link or selected text: https only (Teague, 2026-11-12). Any host, the local network
     // included, once Android's permission is held (`local_network`, #78; Teague 2026-11-23).
-    let from_link = matches!(share, ShareIn::Link { .. } | ShareIn::Selected { .. });
+    let from_link = is_link(&share);
     let current_doc = st.db.lock().unwrap().clone().filter(|d| d.kind == source::DbKind::Document);
     let opened = if let (ShareIn::Table { path, table, .. }, Some(db)) = (&share, current_doc.filter(|d| matches!(&share, ShareIn::Table { path, .. } if *path == d.path))) {
         let _ = path;
@@ -2074,5 +2093,31 @@ mod lock_reads {
         let (root, _) = setup("off");
         assert!(check_read(&root.join("outside/out.py"), None).is_ok());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod typed_text_guard {
+    use super::*;
+
+    /// A web address among other words is text someone typed or pasted around it: it opens as a
+    /// link does (https only, never this phone itself), not with the reader's own reach.
+    #[test]
+    fn an_address_inside_text_opens_as_a_link() {
+        for text in ["see http://127.0.0.1:9/x", "Title\nhttps://example.test/a", "http://localhost:9/x please"] {
+            let share = ShareIn::Text { text: text.into() };
+            assert!(is_link(&share), "{text}");
+            assert!(matches!(Share::from(share), Share::Link { .. }), "{text}");
+        }
+    }
+
+    /// An address typed alone is the reader's own: it keeps its reach (a page they opened may be on their network).
+    #[test]
+    fn an_address_typed_alone_is_not_a_link() {
+        for text in ["https://example.test/a", "  http://192.0.2.1/x\n", "just words"] {
+            let share = ShareIn::Text { text: text.into() };
+            assert!(!is_link(&share), "{text}");
+            assert!(matches!(Share::from(share), Share::Text { .. }), "{text}");
+        }
     }
 }

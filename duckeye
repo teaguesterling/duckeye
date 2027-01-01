@@ -2320,7 +2320,7 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
       _n=$((_n+1))
       [[ $_a == -?* ]] && _a=./$_a
       [[ $_a != *://* && ! -r $_a ]] && continue
-      while (( $(jobs -rp | wc -l) >= _jobs )); do wait -n; done
+      while (( $(jobs -rp | wc -l) >= _jobs )); do wait -n 2>/dev/null || sleep 0.1; done
       ( DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" ${_tab:+-t jsonl} "$_a" \
           2>"$_pd/$_n.err" >"$_pd/$_n.out" </dev/null; echo $? >"$_pd/$_n.rc" ) &
     done

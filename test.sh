@@ -4489,6 +4489,16 @@ for _s in TERM INT; do
   if (( _held >= 3 && _left == 0 )); then pass=$((pass+1)); printf '  ok   SIG%s in a FILE list under -x leaves no duckeye-many.* file\n' "$_s"
   else fail=$((fail+1)); printf '  FAIL SIG%s in a FILE list under -x: %s temp files held, %s left\n' "$_s" "$_held" "$_left"; fi
 done
+# The parallel FILE list waits for a free slot without `wait -n` (bash 4.3). A BASH_ENV file makes `wait -n` fail as it does on
+# bash 4.0 to 4.2, and a sleep shim counts the waits. The run must give the serial output, and it must have slept, not spun.
+mkdir -p "$MF/wn/bin"; _real_sleep=$(command -v sleep)
+printf '#!/bin/sh\necho s >>"$WN_LOG"\nexec %s "$@"\n' "$_real_sleep" >"$MF/wn/bin/sleep"; chmod +x "$MF/wn/bin/sleep"
+printf 'wait() { if [[ ${1:-} == -n ]]; then return 2; fi; builtin wait "$@"; }\n' >"$MF/wn/env.sh"
+: >"$MF/wn/log"
+_ws=$(DUCKEYE_JOBS=1 $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/b.md" "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+_wp=$(BASH_ENV="$MF/wn/env.sh" WN_LOG="$MF/wn/log" PATH="$MF/wn/bin:$PATH" DUCKEYE_JOBS=2 $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/b.md" "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+[[ -n $_ws && $_wp == "$_ws" && $(wc -l <"$MF/wn/log") -ge 1 ]] && { pass=$((pass+1)); echo '  ok   a FILE list runs in parallel when `wait -n` is missing (bash before 4.3)'; } ||
+  { fail=$((fail+1)); printf '  FAIL no wait -n: output equal %s, sleeps %s\n' "$([[ $_wp == "$_ws" ]] && echo yes || echo no)" "$(wc -l <"$MF/wn/log")"; }
 # #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"

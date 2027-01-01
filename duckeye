@@ -2219,7 +2219,7 @@ need_tmp() {
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/duckeye.XXXXXX") || die 'cannot create temp directory'
 }
 _pd=
-trap '[[ -n $tmp ]] && rm -rf "$tmp"; [[ -n $_pd ]] && rm -rf "$_pd"; rm -f "${_ef:-}" "${_of:-}"' EXIT
+trap '[[ -n $tmp ]] && rm -rf "$tmp"; [[ -n $_pd ]] && rm -rf "$_pd"; rm -f "${_ef:-}" "${_of:-}" "${_acc:-}"' EXIT
 # -F and -R write their payloads from inside $(...), so they get the folder up front.
 [[ -n ${find_query:-} || -n ${rank_criterion:-} ]] && need_tmp
 

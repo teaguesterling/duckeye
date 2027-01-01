@@ -4471,6 +4471,24 @@ _jb=$(PATH="$MF/sig/bin:$PATH" STUB_END=$'\n' DUCKEYE_JOBS=1 $DUCKEYE -d -t json
 _jw=$'[\n{"a":1}\n,\n\n{"a":1}\n]\nrc=0'
 [[ $_ja == "$_jw" && $_jb == "$_jw" ]] && { pass=$((pass+1)); echo '  ok   #175: json over a FILE list is the same whether a child ends in a newline or not'; } ||
   { fail=$((fail+1)); printf '  FAIL #175: json join, no trailing newline %q, trailing newline %q\n' "${_ja:0:80}" "${_jb:0:80}"; }
+# Follow-ups to #173/#175 (CISO, v0.30.0 screen): SIGINT and SIGTERM under -x in a serial FILE list leave no
+# duckeye-many.* file either. -x adds a third file, the one that holds the rows read so far.
+for _s in TERM INT; do
+  _sd=$MF/sig/x-$_s; mkdir -p "$_sd/tmp"; : >"$_sd/log"
+  printf '#!/bin/sh\necho x >>"$SIG_LOG"\nexec sleep 30\n' >"$MF/sig/bin/duckdb"; chmod +x "$MF/sig/bin/duckdb"
+  env --default-signal=INT PATH="$MF/sig/bin:$PATH" SIG_LOG="$_sd/log" TMPDIR="$_sd/tmp" DUCKEYE_JOBS=1 \
+    setsid $DUCKEYE -x -t csv "$MF/a.md" "$MF/b.md" >"$_sd/out" 2>"$_sd/err" &
+  _pid=$!
+  for _i in $(seq 100); do (( $(ls "$_sd/tmp" | grep -c '^duckeye-many\.') >= 3 )) && [[ -s $_sd/log ]] && break; sleep 0.1; done
+  _held=$(ls "$_sd/tmp" | grep -c '^duckeye-many\.')
+  _pg=$(ps -o pgid= -p "$_pid" | tr -d ' ')
+  kill -$_s -- "-$_pg" 2>/dev/null
+  for _i in $(seq 50); do kill -0 "$_pid" 2>/dev/null || break; sleep 0.1; done
+  wait "$_pid" 2>/dev/null; _left=$(ls "$_sd/tmp" | grep -c '^duckeye-many\.')
+  kill -KILL -- "-$_pg" 2>/dev/null
+  if (( _held >= 3 && _left == 0 )); then pass=$((pass+1)); printf '  ok   SIG%s in a FILE list under -x leaves no duckeye-many.* file\n' "$_s"
+  else fail=$((fail+1)); printf '  FAIL SIG%s in a FILE list under -x: %s temp files held, %s left\n' "$_s" "$_held" "$_left"; fi
+done
 # #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"

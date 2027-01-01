@@ -768,13 +768,36 @@ needs a new file in a read-only folder.
 - An external write in the short window before the rename is lost. (inferred)
 - `touch` on a writable view returns success and has no effect. (measured)
 
-## Folder layouts (`--layout a|b|c`, experimental)
+## Folder layouts (`--layout ab|a|b|c`)
 
-For a direct mount only. `a` is the default: `DIR/.@/FILE/`. `b` uses `DIR/_views/FILE/`, with the folder's own views in
-`_views/folder/`. `c` uses `DIR/FILE.views/`, with the folder's views in the hidden `DIR/.views/`. `b` and `c` use plain folder
-names (`sections/`, `functions/`, `query/`), do not list `as/`, and have a `README.md` in every folder. The entries are links,
-so `ls` and `tree` show them, and `rg --files`, `find` and `grep -r` do not enter them.
+For a direct mount; `serve`, `link` and `mount` use `a`. `ab` is the default.
+
+**`ab`** (default) shows the same companions twice. `DIR/.@/FILE/` is the short, hidden name. `DIR/@parsed/FILE/` is a visible
+name for the same folders, with the same names inside. The mount root also shows a generated `AGENTS.md`, so an agent that
+reads that file first learns where the parsed copies are. A real `AGENTS.md` or a real `@parsed` in the source wins: the
+generated one is not listed (a real `@parsed` does not turn `.@` off). The reason: in the naming test (2026-12-23) a visible
+folder name made no measured difference, while a root `AGENTS.md` and one told sentence raised discovery. The `AGENTS.md` text
+(109 words):
+
+> # Parsed copies of files
+>
+> Every folder here has an `@parsed/` entry. For each raw file it holds a folder of parsed copies, for example `@parsed/FILE/`. The parts of the file are plain text: sections of a document, sheets of a workbook, levels of a log, functions of a source file. Read `@parsed/FILE/outline.tsv` first.
+>
+> The raw file may be hard to read, or read-only. Read the parsed copy instead. To change a file, edit its parsed copy, not the raw file. The change is applied to the raw file for you. If the mount is read-only, the write is refused.
+>
+> `.@/` is a short name for the same folders.
+
+**`a`** is `.@/` only, as before. **`b`** uses `DIR/_views/FILE/`, with the folder's own views in `_views/folder/`. **`c`** uses
+`DIR/FILE.views/`, with the folder's views in the hidden `DIR/.views/`. `b` and `c` (experimental) use plain folder names
+(`sections/`, `functions/`, `query/`), do not list `as/`, and have a `README.md` in every folder.
 
 In `b`, a real entry named `folder` wins that name, as a real `README.md` does: `_views/folder/` then holds the views of that file or
 folder, and the folder's own tables are at `.@/.@/`. `.@` answers by name in `b`, and is not listed. In `c`, a real file `X.views` hides the
 views of `X`, as a real `.@` does in `a`.
+
+### Known limits of the layouts
+
+- `@parsed` (and `.@`, and every entry of `b` and `c`) is a link, so `ls` and `tree` show it, but `rg --files`, `find` and
+  `grep -r` do not enter it. Name the folder to search it: `rg TEXT @parsed` works. (measured: `rg --files` listed the
+  root `AGENTS.md` and the source files, no file below `@parsed`.)
+- `AGENTS.md` is a plain file, so file lists show it. It sits at the mount root only.

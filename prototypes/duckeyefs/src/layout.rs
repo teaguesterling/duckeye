@@ -1,20 +1,33 @@
-//! `--layout a|b|c`: where the companions sit and what their folders are called. A node always
+//! `--layout ab|a|b|c`: where the companions sit and what their folders are called. A node always
 //! holds the path of layout a; only lookups, listings and READMEs use the plain names.
 
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Layout {
+    /// `.@/` and a visible `@parsed/` for the same views, and a root `AGENTS.md`. The default.
+    AB,
     A,
     B,
     C,
 }
 
+/// Layout ab: the visible name of the same companions as `.@`, and the guide at the root.
+pub const PARSED: &str = "@parsed";
+pub const GUIDE_NAME: &str = "AGENTS.md";
+pub const GUIDE: &str = "# Parsed copies of files\n\n\
+Every folder here has an `@parsed/` entry. For each raw file it holds a folder of parsed copies, for example \
+`@parsed/FILE/`. The parts of the file are plain text: sections of a document, sheets of a workbook, levels of a \
+log, functions of a source file. Read `@parsed/FILE/outline.tsv` first.\n\n\
+The raw file may be hard to read, or read-only. Read the parsed copy instead. To change a file, edit its parsed \
+copy, not the raw file. The change is applied to the raw file for you. If the mount is read-only, the write is refused.\n\n\
+`.@/` is a short name for the same folders.\n";
+
 impl Layout {
     /// The companion entry of a source folder; in c also the suffix of each file's entry.
     pub fn entry(self) -> &'static str {
         match self {
-            Layout::A => DOT,
+            Layout::A | Layout::AB => DOT,
             Layout::B => "_views",
             Layout::C => ".views",
         }
@@ -27,7 +40,7 @@ impl Layout {
         }
     }
     pub fn plain(self) -> bool {
-        self != Layout::A
+        matches!(self, Layout::B | Layout::C)
     }
 }
 
@@ -478,6 +491,82 @@ mod tests {
                     assert_eq!(t.core.do_getattr(i).unwrap().perm, 0o644);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ab_lists_both_entries_and_the_guide_and_a_does_not() {
+        for args in [vec![], vec!["--layout", "ab"]] {
+            let mut t = setup("ab-entries", &args);
+            for d in ["docs", "docs/sub", ""] {
+                let v = t.names(d);
+                assert!(v.contains(&".@".to_string()) && v.contains(&"@parsed".to_string()), "{d}: {v:?}");
+            }
+            assert!(t.names("").contains(&"AGENTS.md".to_string()));
+            assert!(!t.names("docs").contains(&"AGENTS.md".to_string()), "the guide sits at the root only");
+            assert_eq!(t.names("docs/@parsed"), t.names("docs/.@"));
+        }
+        let mut t = setup("ab-a", &["--layout", "a"]);
+        assert!(!t.names("docs").contains(&"@parsed".to_string()));
+        assert!(!t.names("").contains(&"AGENTS.md".to_string()));
+        assert_eq!(t.find("docs/@parsed"), Err(libc::ENOENT));
+        assert_eq!(t.find("AGENTS.md"), Err(libc::ENOENT));
+    }
+
+    #[test]
+    fn at_parsed_serves_the_bytes_of_dot_at() {
+        let mut t = setup("ab-same", &[]);
+        for (f, p) in [("guide.md", "outline.tsv"), ("m.py", "outline.tsv"), ("m.py", "fn/one.py"), ("d.csv", "outline.tsv"), ("guide.md", "sec/setup.md")] {
+            let want = t.read(&format!("docs/.@/{f}/{p}"));
+            assert!(!want.is_empty(), "{f}/{p}");
+            assert_eq!(t.read(&format!("docs/@parsed/{f}/{p}")), want, "{f}/{p}");
+        }
+        // A folder's own views, and the views of a folder inside it.
+        assert_eq!(t.names("docs/@parsed/.@"), t.names("docs/.@/.@"));
+        assert_eq!(t.read("docs/@parsed/sub/s.md/outline.tsv"), t.read("docs/.@/sub/s.md/outline.tsv"));
+        assert_eq!(t.read("docs/sub/@parsed/s.md/outline.tsv"), t.read("docs/sub/.@/s.md/outline.tsv"));
+    }
+
+    #[test]
+    fn the_guide_is_short_and_names_the_folder() {
+        let mut t = setup("ab-guide", &[]);
+        let g = t.read("AGENTS.md");
+        assert!(g.split_whitespace().count() <= 120, "{} words", g.split_whitespace().count());
+        assert!(g.contains("@parsed") && g.contains(".@"), "{g}");
+        assert!(!g.to_lowercase().contains("views"), "{g}");
+        let i = t.find("AGENTS.md").unwrap();
+        assert_eq!(t.core.do_getattr(i).unwrap().size, g.len() as u64);
+    }
+
+    #[test]
+    fn a_source_agents_md_is_never_replaced() {
+        let mut t = setup("ab-agents", &[]);
+        fs::write(t.root.join("AGENTS.md"), "mine\n").unwrap();
+        assert_eq!(t.names("").iter().filter(|n| *n == "AGENTS.md").count(), 1);
+        assert_eq!(t.read("AGENTS.md"), "mine\n");
+    }
+
+    #[test]
+    fn a_real_at_parsed_wins_and_dot_at_still_works() {
+        let mut t = setup("ab-real", &[]);
+        fs::create_dir(t.root.join("docs/@parsed")).unwrap();
+        fs::write(t.root.join("docs/@parsed/mine.txt"), "mine\n").unwrap();
+        assert_eq!(t.names("docs").iter().filter(|n| *n == "@parsed").count(), 1);
+        assert_eq!(t.read("docs/@parsed/mine.txt"), "mine\n");
+        assert!(t.read("docs/.@/m.py/outline.tsv").contains("one"));
+        assert!(t.names("docs/sub").contains(&"@parsed".to_string()), "a folder with no real @parsed keeps the link");
+    }
+
+    #[test]
+    fn a_write_through_at_parsed_changes_the_source_and_a_broken_one_is_refused() {
+        for (mode, p) in [("--write=edit", "edit/fn/one.py"), ("--write=views", "fn/one.py")] {
+            let mut t = setup(&format!("ab-write{}", &mode[8..]), &[mode]);
+            let path = format!("docs/@parsed/m.py/{p}");
+            t.put(&path, "def one():\n    return 10\n").unwrap_or_else(|e| panic!("{path}: errno {e}"));
+            assert_eq!(fs::read_to_string(t.root.join("docs/m.py")).unwrap(), PY.replace("return 1\n", "return 10\n"));
+            let dot = PY.replace("return 1\n", "return 10\n");
+            assert!(t.put(&path, "def one(:\n").is_err(), "a broken write must be refused");
+            assert_eq!(fs::read_to_string(t.root.join("docs/m.py")).unwrap(), dot);
         }
     }
 }

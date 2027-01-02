@@ -16,7 +16,12 @@ pub enum Fetched { Page(Reader), Database(DbKind) }
 /// local-network address fails at once with "local-network <host> <address>" (share::local_network_addrs
 /// as the resolver, on every connection and redirect), the page's cue to ask for the permission.
 /// `alone`: the address was typed alone (no other words): http and the local network stay, but never this phone itself (#160).
-pub fn fetch(url: &str, dir: &Path, id: u64, link: bool, alone: bool, granted: bool) -> Result<(PathBuf, Fetched, String), String> {
+pub fn fetch(url: &str, dir: &Path, id: u64, link: bool, granted: bool) -> Result<(PathBuf, Fetched, String), String> {
+    fetch_as(url, dir, id, link, false, granted)
+}
+
+/// `fetch`, for an address that may have been typed alone (`alone`, above).
+pub fn fetch_as(url: &str, dir: &Path, id: u64, link: bool, alone: bool, granted: bool) -> Result<(PathBuf, Fetched, String), String> {
     let resp = match agent(url, link, alone, granted).get(url).call() {
         Ok(r) => r,
         // "blocked <code>:" is the page's cue to offer the browser view (app.js).
@@ -362,7 +367,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let server = serve_once(l, format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{far_port}/b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
-        let e = fetch(&format!("http://127.0.0.1:{port}/a"), &dir, 1, false, false, true).unwrap_err();
+        let e = fetch(&format!("http://127.0.0.1:{port}/a"), &dir, 1, false, true).unwrap_err();
         server.join().unwrap();
         assert!(!touched(&far), "the redirect reached a host the grant was not given for: {e}");
         assert!(e.contains("redirect") && e.contains("localhost"), "{e}");
@@ -406,7 +411,7 @@ mod tests {
                 s.write_all(reply.as_bytes()).unwrap();
             }
         });
-        let r = fetch(&format!("http://127.0.0.1:{port}/a"), &dir, 2, false, false, true);
+        let r = fetch(&format!("http://127.0.0.1:{port}/a"), &dir, 2, false, true);
         server.join().unwrap();
         let (path, _, final_url) = r.unwrap();
         assert!(final_url.ends_with("/b"), "{final_url}");

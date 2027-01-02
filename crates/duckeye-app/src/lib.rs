@@ -1173,7 +1173,7 @@ pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String
             o
         }
         other => { detach_db(&st)?; match other {
-        Source::Url(url) => match fetch::fetch(&url, &cache.join("fetched"), gen, from_link, alone, local_network)? {
+        Source::Url(url) => match fetch::fetch_as(&url, &cache.join("fetched"), gen, from_link, alone, local_network)? {
             (path, fetch::Fetched::Page(reader), final_url) => Opened::File { path, reader, title: host_of(&final_url), base_url: Some(final_url) },
             // A link to a database opens as a shared copy does (2026-12-04). Its name is the host and the URL's
             // file name, with the database's suffix: a table pick finds the kind by that name.

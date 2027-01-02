@@ -3343,13 +3343,20 @@ doc_select() {
       JOIN __qg g ON g.node_id = m.node_id
       WHERE g.old_id IS NULL;
     ${SELOPT_ON}
+    -- The node's own name, type and lines ride beside the block (#183), NULL on a document's
+    -- blocks. The lines are the code block's own: a block row has no line in the document.
+    ALTER TABLE __qb ADD COLUMN gn VARCHAR;
+    ALTER TABLE __qb ADD COLUMN gt VARCHAR;
+    ALTER TABLE __qb ADD COLUMN gs UINTEGER;
+    ALTER TABLE __qb ADD COLUMN ge UINTEGER;
     INSERT INTO __qb
       SELECT ord, 1, 'code', 'block', coalesce(peek, ''),
              MAP {'language': lang, 'node_type': type},
              {kind: 'block', element_type: 'code', content: coalesce(peek, ''), level: 1,
               encoding: 'text', attributes: MAP {'language': lang, 'node_type': type},
               element_order: 0},
-             (SELECT o.sec FROM __qb o WHERE o.ord + 1 = __qgm.owner)
+             (SELECT o.sec FROM __qb o WHERE o.ord + 1 = __qgm.owner),
+             name, type, start_line, end_line
       FROM __qgm;
     INSERT INTO __qe SELECT ord + 1, ord, NULL, ord + 1 FROM __qgm;
     INSERT INTO __qs SELECT ord + 1 FROM __qgm;
@@ -3661,7 +3668,14 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       doc_select
       data_pre_base=$data_pre
       data_pre+="$premacro"
-      matched="SELECT k.blk AS b, k.ord${m_section:+, k.sec AS section} FROM __qb k WHERE k.ord + 1 IN (SELECT node_id FROM __qs)"
+      # A code-block selection (#112) also has name, type, start_line and end_line (#183), but only
+      # when -c is given: the default columns of a block row stay as they were.
+      m_gcols= m_gsel=
+      if [[ $premacro == *duckeye_graft_code* && -n $columns ]]; then
+        m_gcols=', name, "type", start_line, end_line'
+        m_gsel=', k.gn AS name, k.gt AS "type", k.gs AS start_line, k.ge AS end_line'
+      fi
+      matched="SELECT k.blk AS b, k.ord${m_section:+, k.sec AS section}$m_gsel FROM __qb k WHERE k.ord + 1 IN (SELECT node_id FROM __qs)"
     elif [[ -n $extract_kind ]]; then
       # KIND is an element_type; the HTML names (li, pre, img, ...) alias to one. h1..h6
       # alias to an attribute test, which is a selector, not a type: those go to -Q.
@@ -3722,7 +3736,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       die "-x: $m_n blocks matched and $m_tables of them are tables; a table reads as rows only on its own.
        Pick one, e.g. -E table:1" 1
     else
-      from="(SELECT unnest(b)${m_section:+, section} FROM __duckeye_m ORDER BY ord)"
+      from="(SELECT unnest(b)${m_section:+, section}${m_gcols:-} FROM __duckeye_m ORDER BY ord)"
       # Over many FILEs the matched blocks say which FILE they came from, as -d does (#121).
       # One FILE gets it too when -c names it, so one command form serves a FILE and a glob (#164).
       [[ ( -n ${DUCKEYE_FILE_COLUMN:-} || -n $_fpcol ) && $mode == raw && -z ${as_data:-}${extract_kind:-} ]] &&

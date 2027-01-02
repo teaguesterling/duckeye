@@ -4646,6 +4646,24 @@ nlines 'graft #147: code .func[name*=PART] is one row'        1 $DUCKEYE -d -Q '
 nlines 'graft #147: code .func[name$=SUFFIX] is one row'      1 $DUCKEYE -d -Q 'code .func[name$=_run]' "$TMP/graft147.md"
 # A document-block predicate (no code part) is unchanged.
 has 'graft #147: a document-block predicate is unchanged' 'title: Pin Title' $DUCKEYE -Q 'metadata[role=frontmatter]' "$TMP/graft147.md"
+# #183: a function found inside a code block has name, type and lines, so the column names of a
+# code file work under `code ...`. The lines are the block's own (a block row has no document
+# line). Without -c the columns are the block's, as before.
+_run $DUCKEYE -d -t csv -c name,start_line,end_line -Q 'code .func[name^=alpha]' "$TMP/graft147.md"
+_out=${_out//$'\r'/}
+[[ $_rc == 0 && $_out == $'name,start_line,end_line\nalpha_load,1,2\nalpha_save,4,5' ]] && { pass=$((pass+1)); echo '  ok   #183: -c name,start_line,end_line on a function in a code block'; } ||
+  { fail=$((fail+1)); printf '  FAIL #183: -c name,start_line,end_line (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:120}"; }
+_run $DUCKEYE -d -t csv -c file_path,name -Q 'code .func#beta_run' "$TMP/graft147.md" "$TMP/graft.md"
+_out=${_out//$'\r'/}
+[[ $_rc == 0 && $_out == *graft147.md,beta_run* && $(head -n1 <<<"$_out") == file_path,name ]] && { pass=$((pass+1)); echo '  ok   #183: -c file_path,name over two FILEs'; } ||
+  { fail=$((fail+1)); printf '  FAIL #183: -c file_path,name over two FILEs (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:120}"; }
+_run $DUCKEYE -d -t csv -c '*,name' -Q 'code .func#beta_run' "$TMP/graft147.md"
+_out=${_out//$'\r'/}
+[[ $_rc == 0 && $(head -n1 <<<"$_out") == *,name,* && $_out == *beta_run* ]] && { pass=$((pass+1)); echo '  ok   #183: -c *,name keeps name once'; } ||
+  { fail=$((fail+1)); printf '  FAIL #183: -c *,name (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:120}"; }
+_run $DUCKEYE -d -Q 'code .func#beta_run' "$TMP/graft147.md"
+[[ $_rc == 0 && $_out == *beta_run* && $_out != *'"name"'* && $_out != *start_line* ]] && { pass=$((pass+1)); echo '  ok   #183: the default columns of a code-block selection are unchanged'; } ||
+  { fail=$((fail+1)); printf '  FAIL #183: default columns (rc %s, out %q)\n' "$_rc" "${_out:0:160}"; }
 # #135 (fixture of #112): a document -Q -d row has a section column, and an untagged code
 # block (no language) grafts nothing and matches nothing, whatever its text: no guess of a
 # language, so no false match on other-language text that is valid python.

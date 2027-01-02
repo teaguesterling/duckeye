@@ -101,7 +101,11 @@ pub enum ShareIn {
 impl From<ShareIn> for Share {
     fn from(s: ShareIn) -> Share {
         match s {
-            ShareIn::Text { text } => Share::Text { text },
+            // A web address among other words is a link, as in selected text; one typed alone is the reader's own.
+            ShareIn::Text { text } => match address_in(&text).filter(|_| text.split_whitespace().count() > 1) {
+                Some(url) => Share::Link { url: url.to_string() },
+                None => Share::Text { text },
+            },
             ShareIn::File { path, mime, name } => Share::File { path, mime, name },
             ShareIn::Page { path, url } => Share::Page { path, url },
             // open_share runs a typed expression itself, before it classifies a share.
@@ -110,11 +114,26 @@ impl From<ShareIn> for Share {
             ShareIn::Read { path } => Share::Text { text: path },
             ShareIn::Link { url } => Share::Link { url },
             // Selected text: a web address in it is a link (guarded); otherwise it is text.
-            ShareIn::Selected { text } => match text.split_whitespace().find(|t| t.to_ascii_lowercase().starts_with("http://") || t.to_ascii_lowercase().starts_with("https://")) {
+            ShareIn::Selected { text } => match address_in(&text) {
                 Some(url) => Share::Link { url: url.to_string() },
                 None => Share::Text { text },
             },
         }
+    }
+}
+
+/// The first web address in `text`.
+fn address_in(text: &str) -> Option<&str> {
+    text.split_whitespace().find(|t| t.to_ascii_lowercase().starts_with("http://") || t.to_ascii_lowercase().starts_with("https://"))
+}
+
+/// Whether a share carries the link guard (https only, never this phone itself): a link, selected
+/// text, or text with a web address among other words (only an address typed alone is the reader's own).
+fn is_link(share: &ShareIn) -> bool {
+    match share {
+        ShareIn::Link { .. } | ShareIn::Selected { .. } => true,
+        ShareIn::Text { text } => address_in(text).is_some() && text.split_whitespace().count() > 1,
+        _ => false,
     }
 }
 
@@ -1097,7 +1116,9 @@ pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String
     let mut db_label = None;
     // A link or selected text: https only (Teague, 2026-11-12). Any host, the local network
     // included, once Android's permission is held (`local_network`, #78; Teague 2026-11-23).
-    let from_link = matches!(share, ShareIn::Link { .. } | ShareIn::Selected { .. });
+    let from_link = is_link(&share);
+    // An address typed alone keeps http and the local network, but not this phone itself (#160).
+    let alone = matches!(&share, ShareIn::Text { text } if address_in(text).is_some() && text.split_whitespace().count() == 1);
     let current_doc = st.db.lock().unwrap().clone().filter(|d| d.kind == source::DbKind::Document);
     let opened = if let (ShareIn::Table { path, table, .. }, Some(db)) = (&share, current_doc.filter(|d| matches!(&share, ShareIn::Table { path, .. } if *path == d.path))) {
         let _ = path;
@@ -1152,7 +1173,7 @@ pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String
             o
         }
         other => { detach_db(&st)?; match other {
-        Source::Url(url) => match fetch::fetch(&url, &cache.join("fetched"), gen, from_link, local_network)? {
+        Source::Url(url) => match fetch::fetch_as(&url, &cache.join("fetched"), gen, from_link, alone, local_network)? {
             (path, fetch::Fetched::Page(reader), final_url) => Opened::File { path, reader, title: host_of(&final_url), base_url: Some(final_url) },
             // A link to a database opens as a shared copy does (2026-12-04). Its name is the host and the URL's
             // file name, with the database's suffix: a table pick finds the kind by that name.
@@ -2074,5 +2095,69 @@ mod lock_reads {
         let (root, _) = setup("off");
         assert!(check_read(&root.join("outside/out.py"), None).is_ok());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod typed_text_guard {
+    use super::*;
+
+    /// A web address among other words is text someone typed or pasted around it: it opens as a
+    /// link does (https only, never this phone itself), not with the reader's own reach.
+    #[test]
+    fn an_address_inside_text_opens_as_a_link() {
+        for text in ["see http://127.0.0.1:9/x", "Title\nhttps://example.test/a", "http://localhost:9/x please"] {
+            let share = ShareIn::Text { text: text.into() };
+            assert!(is_link(&share), "{text}");
+            assert!(matches!(Share::from(share), Share::Link { .. }), "{text}");
+        }
+    }
+
+    /// An address typed alone is the reader's own: it keeps its reach (a page they opened may be on their network).
+    #[test]
+    fn an_address_typed_alone_is_not_a_link() {
+        for text in ["https://example.test/a", "  http://192.0.2.1/x\n", "just words"] {
+            let share = ShareIn::Text { text: text.into() };
+            assert!(!is_link(&share), "{text}");
+            assert!(matches!(Share::from(share), Share::Text { .. }), "{text}");
+        }
+    }
+
+    /// open_share's call site decides the guard (`from_link = is_link(&share)`): text with an address
+    /// among other words may not open this phone itself, even with the local-network permission held
+    /// (#160). Nothing leaves the machine: the port is one that was just closed.
+    #[test]
+    fn an_address_among_words_is_refused_on_loopback_through_open_share() {
+        let dir = std::env::temp_dir().join(format!("duckeye-link-site-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(Ok(dir.clone()), None);
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let open = |text: String| dispatch(&state, "open_share", serde_json::json!({
+            "share": { "kind": "text", "text": text }, "held": [], "localNetwork": true,
+            "output": "view", "reading": true, "codeFormat": "view", "logFormat": "view", "codeVariant": "definitions", "logVariant": "sections", "logHide": "",
+            "mode": "doc", "dataOutput": "view", "dataVariant": "table", "vizOutput": "view", "vizChart": "auto", "vizX": "", "vizY": "", "vizS": "", "vizBy": "",
+            "rowLimit": 1000, "more": 0, "style": "deepfield", "theme": "auto", "assetOrigin": "http://tauri.localhost", "query": "", "parseAs": "", "original": false,
+        })).unwrap_err();
+        let e = open(format!("see https://localhost:{port}/x"));
+        assert!(e.contains("this phone itself"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An address typed alone is refused on loopback too (#160 item 2), and keeps http: the refusal
+    /// is this phone itself, not "https only". Nothing leaves the machine.
+    #[test]
+    fn an_address_typed_alone_is_refused_on_loopback_and_keeps_http() {
+        let dir = std::env::temp_dir().join(format!("duckeye-lone-loopback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(Ok(dir.clone()), None);
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let e = dispatch(&state, "open_share", serde_json::json!({
+            "share": { "kind": "text", "text": format!("http://127.0.0.1:{port}/x") }, "held": [], "localNetwork": true,
+            "output": "view", "reading": true, "codeFormat": "view", "logFormat": "view", "codeVariant": "definitions", "logVariant": "sections", "logHide": "",
+            "mode": "doc", "dataOutput": "view", "dataVariant": "table", "vizOutput": "view", "vizChart": "auto", "vizX": "", "vizY": "", "vizS": "", "vizBy": "",
+            "rowLimit": 1000, "more": 0, "style": "deepfield", "theme": "auto", "assetOrigin": "http://tauri.localhost", "query": "", "parseAs": "", "original": false,
+        })).unwrap_err();
+        assert!(e.contains("this phone itself"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

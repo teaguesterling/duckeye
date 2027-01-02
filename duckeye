@@ -2219,7 +2219,7 @@ need_tmp() {
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/duckeye.XXXXXX") || die 'cannot create temp directory'
 }
 _pd=
-trap '[[ -n $tmp ]] && rm -rf "$tmp"; [[ -n $_pd ]] && rm -rf "$_pd"; rm -f "${_ef:-}" "${_of:-}"' EXIT
+trap '[[ -n $tmp ]] && rm -rf "$tmp"; [[ -n $_pd ]] && rm -rf "$_pd"; rm -f "${_ef:-}" "${_of:-}" "${_acc:-}"' EXIT
 # -F and -R write their payloads from inside $(...), so they get the folder up front.
 [[ -n ${find_query:-} || -n ${rank_criterion:-} ]] && need_tmp
 
@@ -2320,7 +2320,7 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
       _n=$((_n+1))
       [[ $_a == -?* ]] && _a=./$_a
       [[ $_a != *://* && ! -r $_a ]] && continue
-      while (( $(jobs -rp | wc -l) >= _jobs )); do wait -n; done
+      while (( $(jobs -rp | wc -l) >= _jobs )); do wait -n 2>/dev/null || sleep 0.1; done
       ( DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" ${_tab:+-t jsonl} "$_a" \
           2>"$_pd/$_n.err" >"$_pd/$_n.out" </dev/null; echo $? >"$_pd/$_n.rc" ) &
     done
@@ -2360,7 +2360,7 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
       _child "$_a" >"$_of"; _r=$?
       if grep -q . "$_of"; then
         if [[ -z $_hdrdone ]]; then cat "$_of"
-        elif [[ $_hk == html ]]; then sed '0,/<\/tr>$/d' "$_of"
+        elif [[ $_hk == html ]]; then awk 'f{print} /<\/tr>$/{f=1}' "$_of"
         elif [[ $_hk == md ]]; then tail -n +3 "$_of"
         else tail -n +2 "$_of"; fi
         _hdrdone=1

@@ -4478,6 +4478,41 @@ _jb=$(PATH="$MF/sig/bin:$PATH" STUB_END=$'\n' DUCKEYE_JOBS=1 $DUCKEYE -d -t json
 _jw=$'[\n{"a":1}\n,\n\n{"a":1}\n]\nrc=0'
 [[ $_ja == "$_jw" && $_jb == "$_jw" ]] && { pass=$((pass+1)); echo '  ok   #175: json over a FILE list is the same whether a child ends in a newline or not'; } ||
   { fail=$((fail+1)); printf '  FAIL #175: json join, no trailing newline %q, trailing newline %q\n' "${_ja:0:80}" "${_jb:0:80}"; }
+# Follow-ups to #173/#175 (CISO, v0.30.0 screen): SIGINT and SIGTERM under -x in a serial FILE list leave no
+# duckeye-many.* file either. -x adds a third file, the one that holds the rows read so far.
+for _s in TERM INT; do
+  _sd=$MF/sig/x-$_s; mkdir -p "$_sd/tmp"; : >"$_sd/log"
+  printf '#!/bin/sh\necho x >>"$SIG_LOG"\nexec sleep 30\n' >"$MF/sig/bin/duckdb"; chmod +x "$MF/sig/bin/duckdb"
+  env --default-signal=INT PATH="$MF/sig/bin:$PATH" SIG_LOG="$_sd/log" TMPDIR="$_sd/tmp" DUCKEYE_JOBS=1 \
+    setsid $DUCKEYE -x -t csv "$MF/a.md" "$MF/b.md" >"$_sd/out" 2>"$_sd/err" &
+  _pid=$!
+  for _i in $(seq 100); do (( $(ls "$_sd/tmp" | grep -c '^duckeye-many\.') >= 3 )) && [[ -s $_sd/log ]] && break; sleep 0.1; done
+  _held=$(ls "$_sd/tmp" | grep -c '^duckeye-many\.')
+  _pg=$(ps -o pgid= -p "$_pid" | tr -d ' ')
+  kill -$_s -- "-$_pg" 2>/dev/null
+  for _i in $(seq 50); do kill -0 "$_pid" 2>/dev/null || break; sleep 0.1; done
+  wait "$_pid" 2>/dev/null; _left=$(ls "$_sd/tmp" | grep -c '^duckeye-many\.')
+  kill -KILL -- "-$_pg" 2>/dev/null
+  if (( _held >= 3 && _left == 0 )); then pass=$((pass+1)); printf '  ok   SIG%s in a FILE list under -x leaves no duckeye-many.* file\n' "$_s"
+  else fail=$((fail+1)); printf '  FAIL SIG%s in a FILE list under -x: %s temp files held, %s left\n' "$_s" "$_held" "$_left"; fi
+done
+# The parallel FILE list waits for a free slot without `wait -n` (bash 4.3). A BASH_ENV file makes `wait -n` fail as it does on
+# bash 4.0 to 4.2, and a sleep shim counts the waits. The run must give the serial output, and it must have slept, not spun.
+mkdir -p "$MF/wn/bin"; _real_sleep=$(command -v sleep)
+printf '#!/bin/sh\necho s >>"$WN_LOG"\nexec %s "$@"\n' "$_real_sleep" >"$MF/wn/bin/sleep"; chmod +x "$MF/wn/bin/sleep"
+printf 'wait() { if [[ ${1:-} == -n ]]; then return 2; fi; builtin wait "$@"; }\n' >"$MF/wn/env.sh"
+: >"$MF/wn/log"
+_ws=$(DUCKEYE_JOBS=1 $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/b.md" "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+_wp=$(BASH_ENV="$MF/wn/env.sh" WN_LOG="$MF/wn/log" PATH="$MF/wn/bin:$PATH" DUCKEYE_JOBS=2 $DUCKEYE -d -t csv -c file_path "$MF/a.md" "$MF/b.md" "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+[[ -n $_ws && $_wp == "$_ws" && $(wc -l <"$MF/wn/log") -ge 1 ]] && { pass=$((pass+1)); echo '  ok   a FILE list runs in parallel when `wait -n` is missing (bash before 4.3)'; } ||
+  { fail=$((fail+1)); printf '  FAIL no wait -n: output equal %s, sleeps %s\n' "$([[ $_wp == "$_ws" ]] && echo yes || echo no)" "$(wc -l <"$MF/wn/log")"; }
+# The html header cut works with a sed that has no `0,/re/` address (BSD sed): a shim sed fails on that address.
+mkdir -p "$MF/bsd/bin"
+printf '#!/bin/sh\nfor a in "$@"; do case $a in 0,*) echo "sed: bad address" >&2; exit 1;; esac; done\nexec %s "$@"\n' "$(command -v sed)" >"$MF/bsd/bin/sed"; chmod +x "$MF/bsd/bin/sed"
+_hg=$(DUCKEYE_JOBS=1 $DUCKEYE -d -t html "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+_hb=$(PATH="$MF/bsd/bin:$PATH" DUCKEYE_JOBS=1 $DUCKEYE -d -t html "$MF/a.md" "$MF/b.md" 2>&1; echo rc=$?)
+[[ $_hg == *'b.md'* && $_hb == "$_hg" ]] && { pass=$((pass+1)); echo '  ok   html over a FILE list is the same with a sed that has no 0,/re/ address'; } ||
+  { fail=$((fail+1)); printf '  FAIL html join with a BSD-style sed: same as GNU %s, b.md rows in GNU run %s\n' "$([[ $_hb == "$_hg" ]] && echo yes || echo no)" "$([[ $_hg == *b.md* ]] && echo yes || echo no)"; }
 # #122: -E over many FILEs puts file_path first.
 printf '# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >"$MF/t1.md"; printf '# T\n\n| a | b |\n|---|---|\n| 3 | 4 |\n' >"$MF/t2.md"
 printf '# T\n\n| a | c |\n|---|---|\n| 5 | 6 |\n' >"$MF/t3.md"

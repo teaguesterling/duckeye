@@ -2120,4 +2120,24 @@ mod typed_text_guard {
             assert!(matches!(Share::from(share), Share::Text { .. }), "{text}");
         }
     }
+
+    /// open_share's call site decides the guard (`from_link = is_link(&share)`): text with an address
+    /// among other words may not open this phone itself, even with the local-network permission held
+    /// (#160). Nothing leaves the machine: the port is one that was just closed.
+    #[test]
+    fn an_address_among_words_is_refused_on_loopback_through_open_share() {
+        let dir = std::env::temp_dir().join(format!("duckeye-link-site-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(Ok(dir.clone()), None);
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let open = |text: String| dispatch(&state, "open_share", serde_json::json!({
+            "share": { "kind": "text", "text": text }, "held": [], "localNetwork": true,
+            "output": "view", "reading": true, "codeFormat": "view", "logFormat": "view", "codeVariant": "definitions", "logVariant": "sections", "logHide": "",
+            "mode": "doc", "dataOutput": "view", "dataVariant": "table", "vizOutput": "view", "vizChart": "auto", "vizX": "", "vizY": "", "vizS": "", "vizBy": "",
+            "rowLimit": 1000, "more": 0, "style": "deepfield", "theme": "auto", "assetOrigin": "http://tauri.localhost", "query": "", "parseAs": "", "original": false,
+        })).unwrap_err();
+        let e = open(format!("see https://localhost:{port}/x"));
+        assert!(e.contains("this phone itself"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

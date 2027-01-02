@@ -2315,12 +2315,18 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
   [[ -z ${DUCKEYE_JOBS:-} ]] && (( _jobs > 8 )) && _jobs=8
   for _a in "$@"; do [[ $_a == - ]] && _jobs=1; done
   if (( _jobs > 1 && $# > 1 )) && [[ ! -t 1 ]] && _pd=$(mktemp -d "${TMPDIR:-/tmp}/duckeye-many.XXXXXX"); then
-    _n=0
+    _n=0 _n1= _cprobed=
     for _a in "$@"; do
       _n=$((_n+1))
       [[ $_a == -?* ]] && _a=./$_a
       [[ $_a != *://* && ! -r $_a ]] && continue
       while (( $(jobs -rp | wc -l) >= _jobs )); do wait -n 2>/dev/null || sleep 0.1; done
+      # -c may name a column that is not there: the first FILE finds out alone, and the rest
+      # are not read if it does (#185).
+      if [[ -n $_n1 && -n $columns && -z $_cprobed ]]; then
+        wait; _cprobed=1; [[ $(<"$_pd/$_n1.rc") == 64 ]] && break
+      fi
+      [[ -z $_n1 && -n $columns ]] && _n1=$_n
       ( DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" ${_tab:+-t jsonl} "$_a" \
           2>"$_pd/$_n.err" >"$_pd/$_n.out" </dev/null; echo $? >"$_pd/$_n.rc" ) &
     done
@@ -2370,6 +2376,8 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
     fi
     cat "$_ef" >&2
     _first=
+    # A -c column that is no column stops the run at the first FILE: the rest would say the same (#185).
+    (( _r == 64 )) && [[ -n $columns && $(<"$_ef") == *'-c: no column'* ]] && exit 64
     # A child exits 1 for "no match", and also when DuckDB itself fails on its FILE. A DuckDB
     # error line (Binder Error:, IO Error:, ...) on stderr tells the two apart: that FILE is
     # named and the run exits non-zero, so a lost FILE is never a quiet success (#118).
@@ -3768,6 +3776,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
   target_query="SELECT *${ast_safe} FROM $from"
   [[ -n $where ]] && target_query+=" WHERE $where"
   [[ -n $limit ]] && target_query+=" LIMIT $limit"
+  cols_asked=$columns cols_base=$target_query
   # An AST selection (-Q, -F) on source code defaults to five columns: the full 28 are
   # mostly nested structs and always-NULL fields. `-c '*'` keeps them all.
   [[ -z $columns && $mode != summary && $mode != profile && $from == ast_select\(* ]] &&
@@ -4037,6 +4046,22 @@ FROM __duckeye_src"
   load="${no_autoload:-}"
   load+=$(duckeye_load_sql $exts $DUCKEYE_EXTS)
   load+=" ${data_pre:-}"
+  # A -c name that is no column: one refusal, before the rows are made, naming the name and the
+  # columns there are (#184, #185). Without this a name after * was dropped with no word, and
+  # over many FILEs every FILE failed on its own. The columns come from DESCRIBE, so a data file's
+  # own headers count. A DESCRIBE that fails is left to the query itself to report.
+  if [[ -n $cols_asked && $mode != profile ]]; then
+    cap duckdb -noheader -list -c "$load SELECT column_name FROM (DESCRIBE SELECT * FROM ($cols_base));"
+    if (( cap_rc == 0 )) && [[ -n $cap_out ]]; then
+      cols_have=$'\n'"${cap_out,,}"$'\n' cols_bad=
+      IFS=, read -ra _cl <<<"$cols_asked"
+      for c in "${_cl[@]}"; do
+        c=${c#"${c%%[![:space:]]*}"} c=${c%"${c##*[![:space:]]}"}
+        [[ -z $c || $c == '*' || $cols_have == *$'\n'"${c,,}"$'\n'* ]] || cols_bad+="${cols_bad:+, }\"$c\""
+      done
+      [[ -z $cols_bad ]] || die "-c: no column ${cols_bad}. Columns: $(grep . <<<"$cap_out" | paste -sd, | sed 's/,/, /g')" 64
+    fi
+  fi
   # Piped output is read by programs, not people, so it leaves the box behind. JSONL
   # rather than CSV/TSV because duckeye's cells routinely hold document text: .mode tabs
   # emits an embedded tab or newline RAW, silently turning one row into extra columns or

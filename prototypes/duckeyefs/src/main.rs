@@ -733,8 +733,9 @@ const IMAGES_DIRECT: &str = "SELECT content AS alt, attributes['src'] AS address
 FROM b WHERE element_type = 'image' ORDER BY element_order";
 /// Panduck 0.17 gives metadata rows for a markdown file only when its first line is `---`: not
 /// for `+++` front matter, a leading blank line, or a `---` rule in the body (the test checks).
+/// A UTF-8 BOM before the `---` does not count against it: panduck reads past it.
 fn has_front_matter(lines: &[&str]) -> bool {
-    lines.first().is_some_and(|l| l.trim_end() == "---")
+    lines.first().is_some_and(|l| l.trim_start_matches('\u{FEFF}').trim_end() == "---")
 }
 const CODE_SQL: &str = "SELECT element_order::BIGINT, coalesce(attributes['language'], ''), content FROM READER(?) \
 WHERE kind = 'block' AND element_type = 'code' ORDER BY element_order";
@@ -5034,6 +5035,59 @@ mod tests {
         // Equal empty results prove nothing: the fixtures must give rows on each side.
         assert!(link_rows >= 5 && image_rows >= 3, "links {link_rows}, images {image_rows}: too few rows for the comparison to prove anything");
         assert_eq!(meta_rows, 2, "metadata rows of the fixtures (m.md title and author)");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A UTF-8 BOM before `---` front matter: `has_front_matter` must agree with panduck, which
+    /// decides whether the `metadata` view has rows (panduck reads past the BOM: one row).
+    #[test]
+    fn a_bom_before_front_matter_gives_the_gate_and_panduck_the_same_answer() {
+        let dir = std::env::temp_dir().join(format!("dkf-bom-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("bom.md");
+        let text = "\u{FEFF}---\ntitle: Hello\n---\n\n# T\n";
+        fs::write(&f, text).unwrap();
+        assert_eq!(&fs::read(&f).unwrap()[..6], b"\xEF\xBB\xBF---", "the fixture starts with the BOM bytes");
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        let p = f.to_string_lossy().to_string();
+        db.execute_batch(&format!("ATTACH {} AS dkf_bom (TYPE panduck, READ_ONLY)", lit(&p))).unwrap();
+        let m = query(&db, "SELECT count(*)::VARCHAR FROM dkf_bom.metadata").unwrap().1[0][0].clone();
+        // The control: the same text with no BOM gives metadata rows, so the BOM is the only
+        // difference between the two files.
+        let g = dir.join("plain.md");
+        fs::write(&g, text.trim_start_matches('\u{FEFF}')).unwrap();
+        db.execute_batch(&format!("ATTACH {} AS dkf_plain (TYPE panduck, READ_ONLY)", lit(&g.to_string_lossy()))).unwrap();
+        let ctl = query(&db, "SELECT count(*)::VARCHAR FROM dkf_plain.metadata").unwrap().1[0][0].clone();
+        assert_eq!(ctl.as_deref(), Some("1"), "the control without a BOM has one metadata row");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(has_front_matter(&lines), m.as_deref() != Some("0"), "BOM file: the gate disagrees with panduck's metadata view ({m:?} rows)");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `*`, `?`, `[` and `]` in a markdown file's name are not a glob for `read_markdown_blocks`:
+    /// each views its own links and metadata, never those of the decoy `ab.md` that the name
+    /// would match as a pattern.
+    #[test]
+    fn glob_characters_in_a_markdown_name_read_only_that_file() {
+        let dir = std::env::temp_dir().join(format!("dkf-globmd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let md = |w: &str| format!("---\ntitle: {w}\n---\n\n# H{w}\n\n[{w}](http://{w}.example)\n");
+        fs::write(dir.join("ab.md"), md("other")).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        for e in ["markdown", "duck_block_utils", "panduck", "json"] {
+            db.execute_batch(&format!("LOAD {e};")).unwrap();
+        }
+        for name in ["a*.md", "a?.md", "a[bc].md", "a[.md", "a].md"] {
+            fs::write(dir.join(name), md("own")).unwrap();
+            let c = build_doc(&db, "read_markdown_blocks", &dir.join(name).to_string_lossy()).unwrap();
+            let all: String = c.files.iter().filter(|(k, _)| k.starts_with("doc/")).map(|(k, v)| format!("{k}\n{}\n", String::from_utf8_lossy(v))).collect();
+            assert!(all.contains("own.example"), "{name}: its own link is missing:\n{all}");
+            assert!(!all.contains("other"), "{name}: the decoy ab.md was read as a glob match:\n{all}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

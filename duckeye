@@ -2315,12 +2315,18 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
   [[ -z ${DUCKEYE_JOBS:-} ]] && (( _jobs > 8 )) && _jobs=8
   for _a in "$@"; do [[ $_a == - ]] && _jobs=1; done
   if (( _jobs > 1 && $# > 1 )) && [[ ! -t 1 ]] && _pd=$(mktemp -d "${TMPDIR:-/tmp}/duckeye-many.XXXXXX"); then
-    _n=0
+    _n=0 _n1= _cprobed=
     for _a in "$@"; do
       _n=$((_n+1))
       [[ $_a == -?* ]] && _a=./$_a
       [[ $_a != *://* && ! -r $_a ]] && continue
       while (( $(jobs -rp | wc -l) >= _jobs )); do wait -n 2>/dev/null || sleep 0.1; done
+      # -c may name a column that is not there: the first FILE finds out alone, and the rest
+      # are not read if it does (#185).
+      if [[ -n $_n1 && -n $columns && -z $_cprobed ]]; then
+        wait; _cprobed=1; [[ $(<"$_pd/$_n1.rc") == 64 ]] && break
+      fi
+      [[ -z $_n1 && -n $columns ]] && _n1=$_n
       ( DUCKEYE_FILE_COLUMN=1 "${BASH:-bash}" "$0" "${keep[@]}" ${_tab:+-t jsonl} "$_a" \
           2>"$_pd/$_n.err" >"$_pd/$_n.out" </dev/null; echo $? >"$_pd/$_n.rc" ) &
     done
@@ -2370,6 +2376,8 @@ if (( $# > 1 )) || [[ -n ${_lone:-} ]]; then
     fi
     cat "$_ef" >&2
     _first=
+    # A -c column that is no column stops the run at the first FILE: the rest would say the same (#185).
+    (( _r == 64 )) && [[ -n $columns && $(<"$_ef") == *'-c: no column'* ]] && exit 64
     # A child exits 1 for "no match", and also when DuckDB itself fails on its FILE. A DuckDB
     # error line (Binder Error:, IO Error:, ...) on stderr tells the two apart: that FILE is
     # named and the run exits non-zero, so a lost FILE is never a quiet success (#118).
@@ -3343,13 +3351,20 @@ doc_select() {
       JOIN __qg g ON g.node_id = m.node_id
       WHERE g.old_id IS NULL;
     ${SELOPT_ON}
+    -- The node's own name, type and lines ride beside the block (#183), NULL on a document's
+    -- blocks. The lines are the code block's own: a block row has no line in the document.
+    ALTER TABLE __qb ADD COLUMN gn VARCHAR;
+    ALTER TABLE __qb ADD COLUMN gt VARCHAR;
+    ALTER TABLE __qb ADD COLUMN gs UINTEGER;
+    ALTER TABLE __qb ADD COLUMN ge UINTEGER;
     INSERT INTO __qb
       SELECT ord, 1, 'code', 'block', coalesce(peek, ''),
              MAP {'language': lang, 'node_type': type},
              {kind: 'block', element_type: 'code', content: coalesce(peek, ''), level: 1,
               encoding: 'text', attributes: MAP {'language': lang, 'node_type': type},
               element_order: 0},
-             (SELECT o.sec FROM __qb o WHERE o.ord + 1 = __qgm.owner)
+             (SELECT o.sec FROM __qb o WHERE o.ord + 1 = __qgm.owner),
+             name, type, start_line, end_line
       FROM __qgm;
     INSERT INTO __qe SELECT ord + 1, ord, NULL, ord + 1 FROM __qgm;
     INSERT INTO __qs SELECT ord + 1 FROM __qgm;
@@ -3661,7 +3676,14 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       doc_select
       data_pre_base=$data_pre
       data_pre+="$premacro"
-      matched="SELECT k.blk AS b, k.ord${m_section:+, k.sec AS section} FROM __qb k WHERE k.ord + 1 IN (SELECT node_id FROM __qs)"
+      # A code-block selection (#112) also has name, type, start_line and end_line (#183), but only
+      # when -c is given: the default columns of a block row stay as they were.
+      m_gcols= m_gsel=
+      if [[ $premacro == *duckeye_graft_code* && -n $columns ]]; then
+        m_gcols=', name, "type", start_line, end_line'
+        m_gsel=', k.gn AS name, k.gt AS "type", k.gs AS start_line, k.ge AS end_line'
+      fi
+      matched="SELECT k.blk AS b, k.ord${m_section:+, k.sec AS section}$m_gsel FROM __qb k WHERE k.ord + 1 IN (SELECT node_id FROM __qs)"
     elif [[ -n $extract_kind ]]; then
       # KIND is an element_type; the HTML names (li, pre, img, ...) alias to one. h1..h6
       # alias to an attribute test, which is a selector, not a type: those go to -Q.
@@ -3722,7 +3744,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
       die "-x: $m_n blocks matched and $m_tables of them are tables; a table reads as rows only on its own.
        Pick one, e.g. -E table:1" 1
     else
-      from="(SELECT unnest(b)${m_section:+, section} FROM __duckeye_m ORDER BY ord)"
+      from="(SELECT unnest(b)${m_section:+, section}${m_gcols:-} FROM __duckeye_m ORDER BY ord)"
       # Over many FILEs the matched blocks say which FILE they came from, as -d does (#121).
       # One FILE gets it too when -c names it, so one command form serves a FILE and a glob (#164).
       [[ ( -n ${DUCKEYE_FILE_COLUMN:-} || -n $_fpcol ) && $mode == raw && -z ${as_data:-}${extract_kind:-} ]] &&
@@ -3754,6 +3776,7 @@ if [[ $mode == raw || $mode == summary || $mode == profile ]]; then
   target_query="SELECT *${ast_safe} FROM $from"
   [[ -n $where ]] && target_query+=" WHERE $where"
   [[ -n $limit ]] && target_query+=" LIMIT $limit"
+  cols_asked=$columns cols_base=$target_query
   # An AST selection (-Q, -F) on source code defaults to five columns: the full 28 are
   # mostly nested structs and always-NULL fields. `-c '*'` keeps them all.
   [[ -z $columns && $mode != summary && $mode != profile && $from == ast_select\(* ]] &&
@@ -4023,6 +4046,22 @@ FROM __duckeye_src"
   load="${no_autoload:-}"
   load+=$(duckeye_load_sql $exts $DUCKEYE_EXTS)
   load+=" ${data_pre:-}"
+  # A -c name that is no column: one refusal, before the rows are made, naming the name and the
+  # columns there are (#184, #185). Without this a name after * was dropped with no word, and
+  # over many FILEs every FILE failed on its own. The columns come from DESCRIBE, so a data file's
+  # own headers count. A DESCRIBE that fails is left to the query itself to report.
+  if [[ -n $cols_asked && $mode != profile ]]; then
+    cap duckdb -noheader -list -c "$load SELECT column_name FROM (DESCRIBE SELECT * FROM ($cols_base));"
+    if (( cap_rc == 0 )) && [[ -n $cap_out ]]; then
+      cols_have=$'\n'"${cap_out,,}"$'\n' cols_bad=
+      IFS=, read -ra _cl <<<"$cols_asked"
+      for c in "${_cl[@]}"; do
+        c=${c#"${c%%[![:space:]]*}"} c=${c%"${c##*[![:space:]]}"}
+        [[ -z $c || $c == '*' || $cols_have == *$'\n'"${c,,}"$'\n'* ]] || cols_bad+="${cols_bad:+, }\"$c\""
+      done
+      [[ -z $cols_bad ]] || die "-c: no column ${cols_bad}. Columns: $(grep . <<<"$cap_out" | paste -sd, | sed 's/,/, /g')" 64
+    fi
+  fi
   # Piped output is read by programs, not people, so it leaves the box behind. JSONL
   # rather than CSV/TSV because duckeye's cells routinely hold document text: .mode tabs
   # emits an embedded tab or newline RAW, silently turning one row into extra columns or

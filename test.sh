@@ -4438,6 +4438,25 @@ _run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t md -c file_path,sectio
 _run bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -t html -c file_path,section -Q 'code .func[name^=refresh]' '*.md'"
 [[ $_rc == 0 && $(grep -c "<th>file_path" <<<"$_out") == 1 && $_out == *one.md* && $_out == *zzz.md* ]] && { pass=$((pass+1)); echo '  ok   #168: -t html over a glob is one header'; } ||
   { fail=$((fail+1)); printf '  FAIL #168: -t html over a glob (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:200}" "${_err:0:120}"; }
+# #185, #184: a -c name that is no column fails ONCE, before any FILE is read, and names the column and
+# the valid ones (exit 64). `*,name` is checked too: a name after * that does not exist is an error.
+printf 'def refresh_a():\n    pass\n' >"$MF/h163/a.py"; printf 'def refresh_b():\n    pass\n' >"$MF/h163/b.py"
+_c185() { local n=$1 want=$2; shift 2
+  _run "$@"
+  [[ $_rc == 64 && $_err == *'no column "bogus"'* && $_err == *"$want"* && $(grep -c . <<<"$_err") == 1 ]] && { pass=$((pass+1)); echo "  ok   #185: $n"; } ||
+    { fail=$((fail+1)); printf '  FAIL #185: %s (rc %s, err %q)\n' "$n" "$_rc" "${_err:0:200}"; }
+}
+_c185 'unknown -c on one document' element_type $DUCKEYE -d -c bogus "$MF/h163/one.md"
+_c185 'unknown -c on a document glob with -Q' element_type bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -c bogus -Q code '[oz]*.md'"
+_c185 'unknown -c on a FILE list with -Q' element_type $DUCKEYE -d -c bogus -Q code "$MF/h163/one.md" "$MF/h163/zzz.md"
+_c185 'unknown -c on a code block selection' start_line $DUCKEYE -d -c bogus -Q 'code .func' "$MF/h163/one.md"
+_c185 'unknown -c on one code file' start_line $DUCKEYE -d -c bogus -Q '.func' "$MF/h163/a.py"
+_c185 'unknown -c on a code glob' start_line bash -c "cd '$MF/h163' && ${SCRIPT/#.\//$PWD/} -d -c bogus -Q '.func' '*.py'"
+_c185 'unknown name after * on a document' element_type $DUCKEYE -d -c '*,bogus' "$MF/h163/one.md"
+_c185 'unknown name after * on code' start_line $DUCKEYE -d -c '*,bogus' -Q '.func' "$MF/h163/a.py"
+_run $DUCKEYE -d -t csv -c file_path,name -Q 'code .func' "$MF/h163/one.md" "$MF/h163/zzz.md"
+[[ $_rc == 0 && $_err != *'no column'* ]] && { pass=$((pass+1)); echo '  ok   #185: a valid -c still runs'; } ||
+  { fail=$((fail+1)); printf '  FAIL #185: a valid -c (rc %s, err %q)\n' "$_rc" "${_err:0:200}"; }
 # per-FILE buffering: the shell holds no FILE's whole output. -d -t csv and -d -t json over two FILEs peak near a one-FILE run,
 # where each FILE's output once sat in a $(...) (4x the peak and 4x the time at 63 MB a FILE). The peak is the largest process.
 if [[ -x /usr/bin/time ]] && command -v duckdb >/dev/null; then
@@ -4646,6 +4665,24 @@ nlines 'graft #147: code .func[name*=PART] is one row'        1 $DUCKEYE -d -Q '
 nlines 'graft #147: code .func[name$=SUFFIX] is one row'      1 $DUCKEYE -d -Q 'code .func[name$=_run]' "$TMP/graft147.md"
 # A document-block predicate (no code part) is unchanged.
 has 'graft #147: a document-block predicate is unchanged' 'title: Pin Title' $DUCKEYE -Q 'metadata[role=frontmatter]' "$TMP/graft147.md"
+# #183: a function found inside a code block has name, type and lines, so the column names of a
+# code file work under `code ...`. The lines are the block's own (a block row has no document
+# line). Without -c the columns are the block's, as before.
+_run $DUCKEYE -d -t csv -c name,start_line,end_line -Q 'code .func[name^=alpha]' "$TMP/graft147.md"
+_out=${_out//$'\r'/}
+[[ $_rc == 0 && $_out == $'name,start_line,end_line\nalpha_load,1,2\nalpha_save,4,5' ]] && { pass=$((pass+1)); echo '  ok   #183: -c name,start_line,end_line on a function in a code block'; } ||
+  { fail=$((fail+1)); printf '  FAIL #183: -c name,start_line,end_line (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:120}"; }
+_run $DUCKEYE -d -t csv -c file_path,name -Q 'code .func#beta_run' "$TMP/graft147.md" "$TMP/graft.md"
+_out=${_out//$'\r'/}
+[[ $_rc == 0 && $_out == *graft147.md,beta_run* && $(head -n1 <<<"$_out") == file_path,name ]] && { pass=$((pass+1)); echo '  ok   #183: -c file_path,name over two FILEs'; } ||
+  { fail=$((fail+1)); printf '  FAIL #183: -c file_path,name over two FILEs (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:120}"; }
+_run $DUCKEYE -d -t csv -c '*,name' -Q 'code .func#beta_run' "$TMP/graft147.md"
+_out=${_out//$'\r'/}
+[[ $_rc == 0 && $(head -n1 <<<"$_out") == *,name,* && $_out == *beta_run* ]] && { pass=$((pass+1)); echo '  ok   #183: -c *,name keeps name once'; } ||
+  { fail=$((fail+1)); printf '  FAIL #183: -c *,name (rc %s, out %q, err %q)\n' "$_rc" "${_out:0:120}" "${_err:0:120}"; }
+_run $DUCKEYE -d -Q 'code .func#beta_run' "$TMP/graft147.md"
+[[ $_rc == 0 && $_out == *beta_run* && $_out != *'"name"'* && $_out != *start_line* ]] && { pass=$((pass+1)); echo '  ok   #183: the default columns of a code-block selection are unchanged'; } ||
+  { fail=$((fail+1)); printf '  FAIL #183: default columns (rc %s, out %q)\n' "$_rc" "${_out:0:160}"; }
 # #135 (fixture of #112): a document -Q -d row has a section column, and an untagged code
 # block (no language) grafts nothing and matches nothing, whatever its text: no guess of a
 # language, so no false match on other-language text that is valid python.

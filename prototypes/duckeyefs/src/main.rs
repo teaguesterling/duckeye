@@ -733,8 +733,9 @@ const IMAGES_DIRECT: &str = "SELECT content AS alt, attributes['src'] AS address
 FROM b WHERE element_type = 'image' ORDER BY element_order";
 /// Panduck 0.17 gives metadata rows for a markdown file only when its first line is `---`: not
 /// for `+++` front matter, a leading blank line, or a `---` rule in the body (the test checks).
+/// A UTF-8 BOM before the `---` does not count against it: panduck reads past it.
 fn has_front_matter(lines: &[&str]) -> bool {
-    lines.first().is_some_and(|l| l.trim_end() == "---")
+    lines.first().is_some_and(|l| l.trim_start_matches('\u{FEFF}').trim_end() == "---")
 }
 const CODE_SQL: &str = "SELECT element_order::BIGINT, coalesce(attributes['language'], ''), content FROM READER(?) \
 WHERE kind = 'block' AND element_type = 'code' ORDER BY element_order";
@@ -5037,9 +5038,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A UTF-8 BOM before `---` front matter: `has_front_matter` says no, and this pins that it
-    /// agrees with panduck, which is what decides whether the `metadata` view exists. If panduck
-    /// starts to read the BOM, this fails, and the gate must follow it.
+    /// A UTF-8 BOM before `---` front matter: `has_front_matter` must agree with panduck, which
+    /// decides whether the `metadata` view has rows (panduck reads past the BOM: one row).
     #[test]
     fn a_bom_before_front_matter_gives_the_gate_and_panduck_the_same_answer() {
         let dir = std::env::temp_dir().join(format!("dkf-bom-{}", std::process::id()));

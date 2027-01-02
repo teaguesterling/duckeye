@@ -114,7 +114,13 @@ pub fn fetch_typed(url: &str, dir: &Path, name: &str) -> Result<PathBuf, String>
 /// another host must be a public one.
 fn agent(url: &str, link: bool, alone: bool, granted: bool) -> ureq::Agent {
     // `alone` takes the link's refusal of this phone itself, not its https rule.
-    build(link, LocalNetwork { granted, link: link || alone, typed: None, home: url.parse::<ureq::http::Uri>().ok().and_then(|u| u.host().map(str::to_string)) })
+    build(link, LocalNetwork { granted, link: link || alone, typed: None, home: Some(home_of(url)) })
+}
+
+/// The host a grant covers. An address that does not parse has none, and no host equals "": every
+/// host then has to be public (fail closed).
+fn home_of(url: &str) -> String {
+    url.parse::<ureq::http::Uri>().ok().and_then(|u| u.host().map(str::to_string)).unwrap_or_default()
 }
 
 fn build(https_only: bool, resolver: LocalNetwork) -> ureq::Agent {
@@ -206,6 +212,20 @@ mod tests {
         let e = resolve("https://b.invalid/x");
         assert!(e.contains("a.invalid") && e.contains("b.invalid") && e.contains("redirect"), "{e}");
         for same in ["https://a.invalid/other", "https://A.INVALID:8443/x"] { assert!(!resolve(same).contains("redirect"), "{same}"); }
+    }
+
+    /// An address that does not parse covers no host (fail closed): every host must be public.
+    #[test]
+    fn an_unparsable_address_grants_no_host() {
+        let home = home_of("http://[not an address");
+        assert_eq!(home, "");
+        let resolve = |url: &str| LocalNetwork { granted: true, link: false, typed: None, home: Some(home.clone()) }
+            .resolve(&url.parse().unwrap(), &Default::default(), NextTimeout { after: time::Duration::NotHappening, reason: ureq::Timeout::Global, per_read: None, per_write: None })
+            .err().map(|e| e.to_string());
+        for private in ["http://127.0.0.1:9/x", "http://10.0.0.1/x", "http://192.168.1.1/x"] {
+            assert!(resolve(private).is_some_and(|e| e.contains("redirect")), "{private}");
+        }
+        assert_eq!(home_of("http://example.test/a"), "example.test");
     }
 
     // fetch_image's guard (#95, from the #93 review F5). Every refusal is shown by a listener on

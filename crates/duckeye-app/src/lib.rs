@@ -1117,6 +1117,8 @@ pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String
     // A link or selected text: https only (Teague, 2026-11-12). Any host, the local network
     // included, once Android's permission is held (`local_network`, #78; Teague 2026-11-23).
     let from_link = is_link(&share);
+    // An address typed alone keeps http and the local network, but not this phone itself (#160).
+    let alone = matches!(&share, ShareIn::Text { text } if address_in(text).is_some() && text.split_whitespace().count() == 1);
     let current_doc = st.db.lock().unwrap().clone().filter(|d| d.kind == source::DbKind::Document);
     let opened = if let (ShareIn::Table { path, table, .. }, Some(db)) = (&share, current_doc.filter(|d| matches!(&share, ShareIn::Table { path, .. } if *path == d.path))) {
         let _ = path;
@@ -1171,7 +1173,7 @@ pub fn open_share(state: &AppState, share: ShareIn, output: String, mode: String
             o
         }
         other => { detach_db(&st)?; match other {
-        Source::Url(url) => match fetch::fetch(&url, &cache.join("fetched"), gen, from_link, local_network)? {
+        Source::Url(url) => match fetch::fetch(&url, &cache.join("fetched"), gen, from_link, alone, local_network)? {
             (path, fetch::Fetched::Page(reader), final_url) => Opened::File { path, reader, title: host_of(&final_url), base_url: Some(final_url) },
             // A link to a database opens as a shared copy does (2026-12-04). Its name is the host and the URL's
             // file name, with the database's suffix: a table pick finds the kind by that name.
@@ -2137,6 +2139,24 @@ mod typed_text_guard {
             "rowLimit": 1000, "more": 0, "style": "deepfield", "theme": "auto", "assetOrigin": "http://tauri.localhost", "query": "", "parseAs": "", "original": false,
         })).unwrap_err();
         let e = open(format!("see https://localhost:{port}/x"));
+        assert!(e.contains("this phone itself"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An address typed alone is refused on loopback too (#160 item 2), and keeps http: the refusal
+    /// is this phone itself, not "https only". Nothing leaves the machine.
+    #[test]
+    fn an_address_typed_alone_is_refused_on_loopback_and_keeps_http() {
+        let dir = std::env::temp_dir().join(format!("duckeye-lone-loopback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(Ok(dir.clone()), None);
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let e = dispatch(&state, "open_share", serde_json::json!({
+            "share": { "kind": "text", "text": format!("http://127.0.0.1:{port}/x") }, "held": [], "localNetwork": true,
+            "output": "view", "reading": true, "codeFormat": "view", "logFormat": "view", "codeVariant": "definitions", "logVariant": "sections", "logHide": "",
+            "mode": "doc", "dataOutput": "view", "dataVariant": "table", "vizOutput": "view", "vizChart": "auto", "vizX": "", "vizY": "", "vizS": "", "vizBy": "",
+            "rowLimit": 1000, "more": 0, "style": "deepfield", "theme": "auto", "assetOrigin": "http://tauri.localhost", "query": "", "parseAs": "", "original": false,
+        })).unwrap_err();
         assert!(e.contains("this phone itself"), "{e}");
         std::fs::remove_dir_all(&dir).ok();
     }
